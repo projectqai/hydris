@@ -537,7 +537,7 @@ func positionToEntity(position *SatellitePosition, tle *sgp4.TLE, entityID, labe
 		Label:   &label,
 		Routing: &pb.Routing{Channels: []*pb.Channel{{}}},
 		Lifetime: &pb.Lifetime{
-			From:  timestamppb.Now(),
+			From:  timestamppb.New(time.Now()),
 			Until: timestamppb.New(time.Now().Add(expires * 2)),
 		},
 		Geo: &pb.GeoSpatialComponent{
@@ -638,7 +638,7 @@ func orbitMissionEntity(tle *sgp4.TLE, satelliteEntityID string, controllerName 
 		Id:      missionID,
 		Routing: &pb.Routing{Channels: []*pb.Channel{{}}},
 		Lifetime: &pb.Lifetime{
-			From:  timestamppb.Now(),
+			From:  timestamppb.New(time.Now()),
 			Until: timestamppb.New(time.Now().Add(expires * 2)),
 		},
 		Controller: &pb.Controller{

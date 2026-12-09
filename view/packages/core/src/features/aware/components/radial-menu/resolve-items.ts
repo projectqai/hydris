@@ -1,7 +1,12 @@
 import type { RadialMenuItem } from "@hydris/ui/radial-menu/types";
 import type { Entity } from "@projectqai/proto/world";
 
-import { getTaskableLabel, isRepositionable } from "../../../../lib/api/use-track-utils";
+import {
+  getTaskableLabel,
+  isDetectionEntity,
+  isRepositionable,
+} from "../../../../lib/api/use-track-utils";
+import { canFollow } from "../../store/selection-store";
 import { isDrawn, readDrawing } from "../../utils/transform-entities";
 
 const MAX_SLICES = 6;
@@ -22,13 +27,15 @@ export function resolveRadialItems(
   const builtIns: RadialMenuItem[] = [];
   const drawing = readDrawing(entity);
   if (entity.device) builtIns.push({ id: "built-in:configure", label: "Configure" });
-  if (entity.geo) builtIns.push({ id: "built-in:follow", label: "Follow" });
+
+  if (canFollow(entity)) builtIns.push({ id: "built-in:follow", label: "Follow" });
   if (isRepositionable(entity) && canPlace) {
     builtIns.push({ id: "built-in:reposition", label: "Reposition" });
   }
   if (drawing && canPlace) builtIns.push({ id: "built-in:move", label: "Move" });
   if (drawing) builtIns.push({ id: "built-in:edit", label: "Edit" });
-  if (entity.device?.parent || isDrawn(entity)) {
+
+  if (entity.device?.parent || isDrawn(entity) || isDetectionEntity(entity)) {
     builtIns.push({ id: "built-in:delete", label: "Delete", variant: "destructive" });
   }
 

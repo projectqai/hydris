@@ -86,7 +86,12 @@ func (s *Server) get(ctx context.Context, entityID string) *tileset {
 	if ts, ok := s.tilesets[entityID]; ok {
 		return ts
 	}
-	ts, err := openTileset(s.store.Path(artID))
+	path, err := s.store.Path(artID)
+	if err != nil {
+		slog.Warn("tileserver: open", "entity", entityID, "error", err)
+		return nil
+	}
+	ts, err = openTileset(path)
 	if err != nil {
 		slog.Warn("tileserver: open", "entity", entityID, "error", err)
 		return nil

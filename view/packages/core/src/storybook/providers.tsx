@@ -1,10 +1,12 @@
 import { KeyboardProvider } from "@hydris/ui/keyboard";
-import { PanelProvider } from "@hydris/ui/panels";
 import type { Decorator } from "@storybook/react-native-web-vite";
+import type { ReactNode } from "react";
+import { View } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { fn } from "storybook/test";
 
 import { CameraPaneProvider } from "../features/aware/camera-pane-context";
+import { useEscapeHandler } from "../features/aware/hooks/use-escape-handler";
 import type { PaletteContextValue } from "../features/aware/palette-context";
 import { PaletteContext } from "../features/aware/palette-context";
 import { PaneEntityProvider } from "../features/aware/pane-entity-context";
@@ -15,8 +17,6 @@ import { PlacementContext } from "../features/aware/placement-context";
 export function placement(overrides?: Partial<PlacementContextValue>): PlacementContextValue {
   return {
     enterPlacement: fn().mockName("enterPlacement"),
-    exitPlacement: fn().mockName("exitPlacement"),
-    isPlacing: false,
     canPlace: true,
     ...overrides,
   };
@@ -42,15 +42,34 @@ export function coreProviders(value: PlacementContextValue = placement()): Decor
   return (Story) => (
     <SafeAreaProvider initialMetrics={METRICS}>
       <KeyboardProvider>
-        <PanelProvider>
+        <View className="flex-1">
           <PIPProvider>
             <PlacementContext.Provider value={value}>
               <Story />
             </PlacementContext.Provider>
           </PIPProvider>
-        </PanelProvider>
+        </View>
       </KeyboardProvider>
     </SafeAreaProvider>
+  );
+}
+
+function ScreenEscape({ children }: { children: ReactNode }) {
+  useEscapeHandler({
+    entityPickerOpen: false,
+    closeEntityPicker: () => {},
+    widgetPickerOpen: false,
+    closeWidgetPicker: () => {},
+  });
+
+  return children;
+}
+
+export function screenEscape(): Decorator {
+  return (Story) => (
+    <ScreenEscape>
+      <Story />
+    </ScreenEscape>
   );
 }
 

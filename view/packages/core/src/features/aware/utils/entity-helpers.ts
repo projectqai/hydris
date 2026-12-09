@@ -1,5 +1,3 @@
-"use no memo";
-
 import type { BadgeVariant } from "@hydris/ui/badge";
 import type { Entity } from "@projectqai/proto/world";
 import { ConfigurableState } from "@projectqai/proto/world";

@@ -11,6 +11,7 @@ import {
   Gauge,
   ListTodo,
   MapPin,
+  Package,
   Paperclip,
   Radar,
   RulerDimensionLine,
@@ -24,6 +25,7 @@ import { Text, View } from "react-native";
 import { formatDeviceState } from "../../utils/format-entity";
 import { TOOL } from "../../utils/map-paths";
 import { readDrawing } from "../../utils/transform-entities";
+import { getCameraFeeds } from "../video-stream/camera-feeds";
 
 type ComponentsTabProps = {
   entity: Entity;
@@ -66,7 +68,7 @@ function getActiveComponents(entity: Entity): ComponentDef[] {
     components.push({ icon: Compass, label: "Bearing", description: "Azimuth & elevation" });
   }
   if (entity.camera) {
-    const count = entity.camera.streams?.length ?? 0;
+    const count = getCameraFeeds(entity).length;
     components.push({ icon: Camera, label: "Camera", description: `${count} feed(s)` });
   }
   if (entity.detection) {
@@ -93,6 +95,11 @@ function getActiveComponents(entity: Entity): ComponentDef[] {
   if (entity.device) {
     const stateLabel = formatDeviceState(entity.device.state).label;
     components.push({ icon: Cpu, label: "Device", description: `Device (${stateLabel})` });
+  }
+
+  if (entity.device?.software?.software.length) {
+    const count = entity.device.software.software.length;
+    components.push({ icon: Package, label: "Software", description: `${count} entry(s)` });
   }
   if (entity.geo?.covariance) {
     components.push({ icon: Radar, label: "Position Covariance", description: "Covariance data" });

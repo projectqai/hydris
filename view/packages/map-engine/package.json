@@ -6,6 +6,8 @@
     "@deck.gl/extensions": "^9.3.4",
     "@deck.gl/layers": "^9.3.4",
     "@deck.gl/mapbox": "^9.3.4",
+    "@ngageoint/grid-js": "2.1.0",
+    "@ngageoint/mgrs-js": "1.0.0",
     "geographiclib-geodesic": "^2.2.0",
     "maplibre-gl": "^5.24.0",
     "milsymbol": "^3.0.4",
@@ -19,12 +21,16 @@
     "@types/react": "catalog:",
     "@types/supercluster": "^7.1.3",
     "eslint": "catalog:",
+    "jsdom": "^30.1.0",
     "typescript": "catalog:",
     "vitest": "^3.2.4"
   },
   "exports": {
     "./adapters/maplibre": "./src/adapters/maplibre/index.tsx",
     "./constants": "./src/constants.ts",
+    "./engine": "./src/engine/map-engine.ts",
+    "./engine/json": "./src/engine/json.ts",
+    "./engine/map-delta": "./src/engine/map-delta.ts",
     "./geometry/drawing-preview": "./src/geometry/drawing-preview.ts",
     "./geometry/rendered-paths": "./src/geometry/rendered-paths.ts",
     "./geometry/path-geometry": "./src/geometry/path-geometry.ts",
@@ -34,6 +40,7 @@
     "./utils/geodesic-circle": "./src/utils/geodesic-circle.ts",
     "./utils/geodesic-path": "./src/utils/geodesic-path.ts",
     "./utils/geodesy": "./src/utils/geodesy.ts",
+    "./utils/shape-visibility": "./src/utils/shape-visibility.ts",
     "./utils/symbol-atlas": "./src/utils/symbol-atlas.ts"
   },
   "peerDependencies": {

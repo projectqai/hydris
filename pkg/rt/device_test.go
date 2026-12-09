@@ -22,6 +22,7 @@ type mockBLEConn struct {
 	writeCapture []byte
 	writeUUID    string
 	writeErr     error
+	writeResp    bool
 	subCh        chan []byte
 	unsubCalled  bool
 	closed       bool
@@ -46,6 +47,15 @@ func (m *mockBLEConn) WriteCharacteristic(uuid string, data []byte) error {
 	defer m.mu.Unlock()
 	m.writeUUID = uuid
 	m.writeCapture = append([]byte(nil), data...)
+	return m.writeErr
+}
+
+func (m *mockBLEConn) WriteCharacteristicWithResponse(uuid string, data []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.writeUUID = uuid
+	m.writeCapture = append([]byte(nil), data...)
+	m.writeResp = true
 	return m.writeErr
 }
 
@@ -104,7 +114,7 @@ func runAsync(t *testing.T, mock *mockBLEConn, js string) (result chan goja.Valu
 	result = make(chan goja.Value, 1)
 
 	loop.RunOnLoop(func(vm *goja.Runtime) {
-		setupGlobals(loop, vm)
+		setupGlobals(loop, vm, nil)
 		vm.Set("__done", func(call goja.FunctionCall) goja.Value {
 			if len(call.Arguments) > 0 {
 				result <- call.Argument(0)
@@ -113,6 +123,7 @@ func runAsync(t *testing.T, mock *mockBLEConn, js string) (result chan goja.Valu
 			}
 			return goja.Undefined()
 		})
+		vm.Set("__ready", func(goja.FunctionCall) goja.Value { return goja.Undefined() })
 		vm.Set("__fail", func(call goja.FunctionCall) goja.Value {
 			msg := "JS error"
 			if len(call.Arguments) > 0 {
@@ -263,6 +274,60 @@ func TestDeviceDisconnectEventOnce(t *testing.T) {
 	}
 }
 
+func TestDeviceRemoveEventListener(t *testing.T) {
+	mock := newMockBLEConn()
+	ch, _ := runAsync(t, mock, `
+		const d = Hydris.bluetooth.requestDevice("addr");
+		await d.gatt.connect();
+		const calls = [];
+		const removed = () => calls.push("removed");
+		d.addEventListener("gattserverdisconnected", removed);
+		d.removeEventListener("gattserverdisconnected", removed);
+		d.removeEventListener("gattserverdisconnected", () => calls.push("unknown"));
+		d.addEventListener("gattserverdisconnected", () => {
+			calls.push("kept");
+			__done(calls.join(","));
+		});
+	`)
+
+	time.Sleep(100 * time.Millisecond)
+	close(mock.disconnected)
+
+	v := awaitResult(t, ch)
+	if v.String() != "kept" {
+		t.Errorf("calls = %q, want %q", v.String(), "kept")
+	}
+}
+
+func TestDeviceListenerRemovedWhileFiring(t *testing.T) {
+	mock := newMockBLEConn()
+	ch, _ := runAsync(t, mock, `
+		const d = Hydris.bluetooth.requestDevice("addr");
+		await d.gatt.connect();
+		const calls = [];
+		const second = () => calls.push("second");
+		const first = () => {
+			calls.push("first");
+			d.removeEventListener("gattserverdisconnected", first);
+			d.removeEventListener("gattserverdisconnected", second);
+		};
+		d.addEventListener("gattserverdisconnected", first);
+		d.addEventListener("gattserverdisconnected", second);
+		d.addEventListener("gattserverdisconnected", () => {
+			calls.push("third");
+			__done(calls.join(","));
+		});
+	`)
+
+	time.Sleep(100 * time.Millisecond)
+	close(mock.disconnected)
+
+	v := awaitResult(t, ch)
+	if v.String() != "first,third" {
+		t.Errorf("calls = %q, want %q", v.String(), "first,third")
+	}
+}
+
 func TestGetPrimaryServiceAndCharacteristic(t *testing.T) {
 	mock := newMockBLEConn()
 	ch, _ := runAsync(t, mock, `
@@ -342,6 +407,33 @@ func TestCharNotifications(t *testing.T) {
 	}
 }
 
+func TestCharRemoveEventListener(t *testing.T) {
+	mock := newMockBLEConn()
+	ch, _ := runAsync(t, mock, `
+		const d = Hydris.bluetooth.requestDevice("addr");
+		const server = await d.gatt.connect();
+		const svc = await server.getPrimaryService("svc");
+		const char = await svc.getCharacteristic("notify-char");
+		await char.startNotifications();
+		const calls = [];
+		const removed = () => calls.push("removed");
+		char.addEventListener("characteristicvaluechanged", removed);
+		char.removeEventListener("characteristicvaluechanged", removed);
+		char.addEventListener("characteristicvaluechanged", () => {
+			calls.push("kept");
+			__done(calls.join(","));
+		});
+	`)
+
+	time.Sleep(100 * time.Millisecond)
+	mock.subCh <- []byte{0x01}
+
+	v := awaitResult(t, ch)
+	if v.String() != "kept" {
+		t.Errorf("calls = %q, want %q", v.String(), "kept")
+	}
+}
+
 func TestCharStopNotifications(t *testing.T) {
 	mock := newMockBLEConn()
 	ch, _ := runAsync(t, mock, `
@@ -405,7 +497,7 @@ func TestSerialOpen(t *testing.T) {
 
 	result := make(chan string, 1)
 	loop.RunOnLoop(func(vm *goja.Runtime) {
-		setupGlobals(loop, vm)
+		setupGlobals(loop, vm, nil)
 		vm.Set("__done", func(call goja.FunctionCall) goja.Value {
 			result <- call.Argument(0).String()
 			return goja.Undefined()
@@ -441,7 +533,7 @@ func TestSerialPortDataEvent(t *testing.T) {
 
 	result := make(chan string, 1)
 	loop.RunOnLoop(func(vm *goja.Runtime) {
-		setupGlobals(loop, vm)
+		setupGlobals(loop, vm, nil)
 		vm.Set("__done", func(call goja.FunctionCall) goja.Value {
 			result <- call.Argument(0).String()
 			return goja.Undefined()
@@ -486,7 +578,7 @@ func TestSerialPortWrite(t *testing.T) {
 
 	jsReady := make(chan struct{}, 1)
 	loop.RunOnLoop(func(vm *goja.Runtime) {
-		setupGlobals(loop, vm)
+		setupGlobals(loop, vm, nil)
 		vm.Set("__ready", func(goja.FunctionCall) goja.Value {
 			jsReady <- struct{}{}
 			return goja.Undefined()
@@ -532,7 +624,7 @@ func TestSerialPortClose(t *testing.T) {
 
 	result := make(chan string, 1)
 	loop.RunOnLoop(func(vm *goja.Runtime) {
-		setupGlobals(loop, vm)
+		setupGlobals(loop, vm, nil)
 		vm.Set("__done", func(call goja.FunctionCall) goja.Value {
 			result <- call.Argument(0).String()
 			return goja.Undefined()
@@ -553,5 +645,74 @@ func TestSerialPortClose(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out")
+	}
+}
+
+func TestCharWriteValueWithResponse(t *testing.T) {
+	mock := newMockBLEConn()
+	ch, _ := runAsync(t, mock, `
+		const d = Hydris.bluetooth.requestDevice("addr");
+		const server = await d.gatt.connect();
+		const svc = await server.getPrimaryService("svc");
+		const char = await svc.getCharacteristic("char-w");
+		await char.writeValueWithResponse(new Uint8Array([9]));
+		__done("ok");
+	`)
+	awaitResult(t, ch)
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	if !mock.writeResp || !bytes.Equal(mock.writeCapture, []byte{9}) {
+		t.Errorf("writeResp=%v capture=%v", mock.writeResp, mock.writeCapture)
+	}
+}
+
+func TestDeviceAdvertisementReceived(t *testing.T) {
+	var pushMu sync.Mutex
+	var push func(hal.BLEDevice)
+	getPush := func() func(hal.BLEDevice) {
+		pushMu.Lock()
+		defer pushMu.Unlock()
+		return push
+	}
+	saved := WatchBLEAdvertisementsFunc
+	WatchBLEAdvertisementsFunc = func(cb func(hal.BLEDevice)) func() {
+		pushMu.Lock()
+		push = cb
+		pushMu.Unlock()
+		return func() {}
+	}
+	defer func() { WatchBLEAdvertisementsFunc = saved }()
+
+	ch, _ := runAsync(t, nil, `
+		const d = Hydris.bluetooth.requestDevice("aa:bb");
+		d.addEventListener("advertisementreceived", (evt) => {
+			const m = new Uint8Array(evt.manufacturerData.get(0x004c));
+			const s = new Uint8Array(evt.serviceData.get("fe95"));
+			__done(JSON.stringify([evt.rssi, Array.from(m), Array.from(s), d.watchingAdvertisements]));
+		});
+		await d.watchAdvertisements();
+		__ready();
+	`)
+	_ = ch
+	// wait for push to be wired by watchAdvertisements
+	deadline := time.Now().Add(2 * time.Second)
+	for getPush() == nil && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	push = getPush()
+	if push == nil {
+		t.Fatal("watchAdvertisements never subscribed")
+	}
+	// Other device must be filtered out; matching one is delivered.
+	push(hal.BLEDevice{Address: "cc:dd", RSSI: -1})
+	push(hal.BLEDevice{
+		Address:          "AA:BB",
+		RSSI:             -50,
+		ManufacturerData: []hal.BLEManufacturerData{{CompanyID: 0x4c, Data: []byte{1, 2}}},
+		ServiceData:      []hal.BLEServiceData{{UUID: "fe95", Data: []byte{3}}},
+	})
+	v := awaitResult(t, ch)
+	if v.String() != "[-50,[1,2],[3],true]" {
+		t.Errorf("got %s", v.String())
 	}
 }

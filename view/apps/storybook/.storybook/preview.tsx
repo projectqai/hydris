@@ -1,3 +1,4 @@
+import "./js-cols-global";
 import "../../foss/global.css";
 
 import type { Preview } from "@storybook/react-native-web-vite";
@@ -15,7 +16,7 @@ sb.mock(import("../../../packages/core/src/lib/download.ts"));
 sb.mock(import("../../../packages/core/src/lib/location-search.ts"));
 sb.mock(import("../../../packages/core/src/features/sensors/use-alarm-audio.ts"));
 sb.mock(
-  import("../../../packages/core/src/features/aware/components/video-stream/use-whep-connection.ts"),
+  import("../../../packages/core/src/features/aware/components/video-stream/use-media-subscription.ts"),
 );
 sb.mock(import("../../../packages/ui/src/hooks/hold-to-confirm-flag.ts"));
 sb.mock(import("expo-clipboard"));
@@ -49,7 +50,7 @@ const preview: Preview = {
   ],
   decorators: [
     (Story, { globals }) => (
-      <ThemeFrame scheme={globals.scheme}>
+      <ThemeFrame scheme={globals.scheme === "light" ? "light" : "dark"}>
         <Story />
       </ThemeFrame>
     ),

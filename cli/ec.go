@@ -11,11 +11,13 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/x/term"
+	"github.com/fatih/color"
 	"github.com/mattn/go-runewidth"
 	"github.com/projectqai/hydris/goclient"
 	pb "github.com/projectqai/proto/go"
@@ -465,6 +467,95 @@ func termWidth() int {
 	return 0
 }
 
+// fitTable makes the table fit within width display cells. Columns up to and
+// including idCol are always kept: squeezeCol is elided first (down to
+// minSqueeze cells), then idCol. Columns after idCol are dropped from the
+// right, except that the first one not fitting is elided if it still has
+// minElide cells of room. A width <= 0 means unknown and leaves the table
+// untouched.
+func fitTable(headers []string, rows [][]string, width, idCol, squeezeCol int) ([]string, [][]string) {
+	if width <= 0 {
+		return headers, rows
+	}
+	const padding = 2  // rodaine/table default
+	const minElide = 8 // narrower than this, drop the column instead
+	const minSqueeze = 5
+
+	widths := make([]int, len(headers))
+	for col := range headers {
+		widths[col] = runewidth.StringWidth(headers[col])
+		for _, row := range rows {
+			widths[col] = max(widths[col], runewidth.StringWidth(row[col]))
+		}
+	}
+
+	remaining := width
+	for col := 0; col <= idCol; col++ {
+		remaining -= widths[col] + padding
+	}
+	if remaining < 0 {
+		cut := min(-remaining, max(widths[squeezeCol]-minSqueeze, 0))
+		widths[squeezeCol] -= cut
+		remaining += cut
+	}
+	if remaining < 0 {
+		widths[idCol] = max(widths[idCol]+remaining, 1)
+		remaining = 0
+	}
+
+	numCols := idCol + 1
+	for col := idCol + 1; col < len(headers); col++ {
+		if widths[col]+padding <= remaining {
+			remaining -= widths[col] + padding
+			numCols++
+			continue
+		}
+		if room := remaining - padding; room >= minElide {
+			widths[col] = room
+			numCols++
+		}
+		break
+	}
+
+	fit := func(cells []string) []string {
+		out := make([]string, numCols)
+		for col := range out {
+			out[col] = runewidth.Truncate(cells[col], widths[col], "…")
+		}
+		return out
+	}
+	outRows := make([][]string, len(rows))
+	for i, row := range rows {
+		outRows[i] = fit(row)
+	}
+	return fit(headers), outRows
+}
+
+var ansiEscape = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+func displayWidth(s string) int {
+	return runewidth.StringWidth(ansiEscape.ReplaceAllString(s, ""))
+}
+
+// stateColor returns the color for the CH column of an entity in the given
+// state, or nil for no color. fatih/color disables itself when stdout is not
+// a color terminal or NO_COLOR is set.
+func stateColor(state string) *color.Color {
+	switch {
+	case state == "active":
+		return color.New(color.FgGreen)
+	case strings.HasPrefix(state, "failed"):
+		return color.New(color.FgRed)
+	case state == "conflict":
+		return color.New(color.FgMagenta)
+	case state == "starting", state == "scheduled":
+		return color.New(color.FgYellow)
+	case state == "inactive":
+		return color.New(color.Faint)
+	}
+	return nil
+}
+
 func printEntitiesTable(entities []*pb.Entity, localNodeID string) {
 	if len(entities) == 0 {
 		fmt.Println("No entities found")
@@ -473,9 +564,11 @@ func printEntitiesTable(entities []*pb.Entity, localNodeID string) {
 
 	now := time.Now()
 
-	// All columns in display order; rightmost are dropped first.
-	headers := []string{"CH", "ID", "Label", "State", "Seen", "Expire", "Latitude", "Longitude"}
+	// All columns in display order; see fitTable for how they are shrunk.
+	// CH is colored by state.
+	headers := []string{"CH", "Label", "ID", "Seen", "State", "Expire", "Latitude", "Longitude"}
 	var rows [][]string
+	var chColors []*color.Color
 
 	for _, entity := range entities {
 		if entity == nil {
@@ -523,8 +616,8 @@ func printEntitiesTable(entities []*pb.Entity, localNodeID string) {
 		label := ""
 		if entity.Label != nil {
 			label = *entity.Label
-			if runewidth.StringWidth(label) > 16 {
-				label = runewidth.Truncate(label, 15, "…")
+			if runewidth.StringWidth(label) > 12 {
+				label = runewidth.Truncate(label, 12, "…")
 			}
 		}
 
@@ -560,49 +653,27 @@ func printEntitiesTable(entities []*pb.Entity, localNodeID string) {
 		}
 		ch = prefix + ch
 
-		rows = append(rows, []string{ch, entity.Id, label, state, fresh, until, lat, lon})
+		rows = append(rows, []string{ch, label, entity.Id, fresh, state, until, lat, lon})
+		chColors = append(chColors, stateColor(state))
 	}
 
-	// Calculate how many columns fit in the terminal.
-	// Drop columns from the right until the table fits.
-	width := termWidth()
-	padding := 2
-	numCols := len(headers)
-
-	// Precompute max display width per column.
-	colWidths := make([]int, len(headers))
-	for col := 0; col < len(headers); col++ {
-		colWidths[col] = runewidth.StringWidth(headers[col])
-		for _, row := range rows {
-			if rw := runewidth.StringWidth(row[col]); rw > colWidths[col] {
-				colWidths[col] = rw
-			}
+	headers, rows = fitTable(headers, rows, termWidth(), 2, 1)
+	for i, row := range rows {
+		if chColors[i] != nil {
+			row[0] = chColors[i].Sprint(row[0])
 		}
 	}
 
-	if width > 0 {
-		for numCols > 1 {
-			total := 0
-			for col := 0; col < numCols; col++ {
-				total += colWidths[col] + padding
-			}
-			if total <= width {
-				break
-			}
-			numCols--
-		}
+	ifaces := make([]interface{}, len(headers))
+	for i, h := range headers {
+		ifaces[i] = h
 	}
-
-	ifaces := make([]interface{}, numCols)
-	for i := 0; i < numCols; i++ {
-		ifaces[i] = headers[i]
-	}
-	tbl := table.New(ifaces...)
+	tbl := table.New(ifaces...).WithWidthFunc(displayWidth)
 
 	for _, row := range rows {
-		vals := make([]interface{}, numCols)
-		for i := 0; i < numCols; i++ {
-			vals[i] = row[i]
+		vals := make([]interface{}, len(row))
+		for i, v := range row {
+			vals[i] = v
 		}
 		tbl.AddRow(vals...)
 	}

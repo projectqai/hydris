@@ -12,7 +12,7 @@ buildGoModule {
   # proxyVendor keeps the local `replace => ./proto/go` out of the module
   # download, so only go.sum changes require bumping this hash.
   proxyVendor = true;
-  vendorHash = "sha256-eCQJ6lkeIE3KO6MMRck0QGBnSGbaTbl3aynOw9hxdBM=";
+  vendorHash = "sha256-f9rhkpPPpxtn+Ml/eKju8yJl8S7CTKrGHaYG59+hfLo=";
 
   # Same name for every package of the root module so they share one module download.
   overrideModAttrs = _: {name = "hydris-go-modules";};

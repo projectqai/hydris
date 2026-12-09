@@ -1,5 +1,3 @@
-"use no memo";
-
 import type { Entity } from "@projectqai/proto/world";
 import { useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";

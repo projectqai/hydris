@@ -5,7 +5,7 @@ import { useShallow } from "zustand/react/shallow";
 import type { Timestamp } from "../../lib/api/use-track-utils";
 import { timestampToMs } from "../../lib/api/use-track-utils";
 import { useNowUntil } from "../../lib/use-now-until";
-import { useEntityStore } from "../aware/store/entity-store";
+import { selectIsConnected, useEntityStore } from "../aware/store/entity-store";
 import type { CategoryState } from "./provider-state";
 import {
   getDeviceState,
@@ -32,7 +32,7 @@ export function useStateLabel(
 }
 
 function useVouched(entity: Entity | undefined): boolean {
-  return useEntityStore((s) => vouchesFor(s.entities, entity, s.isConnected));
+  return useEntityStore((s) => vouchesFor(s.entities, entity, selectIsConnected(s)));
 }
 
 export function useOwnState(entity: Entity) {
@@ -63,7 +63,7 @@ export function useDeviceState(device: Entity) {
 }
 
 export function useGroupsState<T>(get: (groups: DeviceGroups, isConnected: boolean) => T): T {
-  return useEntityStore(useShallow((s) => get(selectDeviceGroups(s), s.isConnected)));
+  return useEntityStore(useShallow((s) => get(selectDeviceGroups(s), selectIsConnected(s))));
 }
 
 export function useMissionState(): CommandTriggerStatus | undefined {

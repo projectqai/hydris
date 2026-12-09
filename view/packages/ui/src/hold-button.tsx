@@ -16,7 +16,7 @@ import { PulseLayer, type PulseLook, ShakeFrame } from "./hold-motion";
 import { holdToConfirmEnabled } from "./hooks/hold-to-confirm-flag";
 import { useConfirmPress } from "./hooks/use-confirm-press";
 import { useKeyboardShortcut } from "./keyboard/use-keyboard-shortcut";
-import { useOnGreenColor, useThemeColors } from "./lib/theme";
+import { useThemeColors } from "./lib/theme";
 import { cn } from "./lib/utils";
 import { Progress, ProgressIndicator, ProgressTrack } from "./progress";
 import { RefusePressCatcher } from "./refuse-press-catcher";
@@ -270,9 +270,8 @@ export function HoldButtonIcon({
   className?: string;
 }) {
   const t = useThemeColors();
-  const onGreen = useOnGreenColor();
   const { look } = useHoldButton();
-  const colors: Partial<Record<Look, string>> = { locked: t.iconMuted, done: onGreen };
+  const colors: Partial<Record<Look, string>> = { locked: t.iconMuted, done: t.onGreen };
 
   return (
     <View aria-hidden className={className}>

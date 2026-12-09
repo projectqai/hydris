@@ -1,3 +1,4 @@
+import { toast } from "@hydris/ui/lib/sonner";
 import { useIsScreenLocked } from "@hydris/ui/screen-lock";
 import type { Entity } from "@projectqai/proto/world";
 import type { LucideIcon } from "lucide-react-native";
@@ -10,6 +11,7 @@ import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import { runOnJS } from "react-native-reanimated";
 
 import { useCameraPan } from "../../../../lib/api/use-camera-pan";
+import { NotShowingLiveError } from "../../store/entity-store";
 import { ManualControlOverlay } from "./manual-control-overlay";
 
 const CHEVRON_OPACITY = 0.55;
@@ -47,10 +49,14 @@ function ChevronHint({ Icon, side }: { Icon: LucideIcon; side: "left" | "right" 
   );
 }
 
+// The video's own controls (the synced/live switch) keep the bottom of the picture. The video draws
+// them inside itself, so they cannot rise above the strips, which would take their taps.
+const CONTROLS_BAND = 44;
+
 const stripStyleBase = {
   position: "absolute" as const,
   top: 0,
-  bottom: 0,
+  bottom: CONTROLS_BAND,
   width: `${STRIP_WIDTH_PCT}%` as const,
   cursor: (Platform.OS === "web" ? "ew-resize" : undefined) as never,
 };
@@ -81,7 +87,11 @@ function TapPanOverlay({ camera, children }: { camera: Entity | undefined; child
     const fire = (x: number) => {
       const w = widthRef.current;
       if (w <= 0) return;
-      void pan((x - w / 2) / (w / 2));
+      pan((x - w / 2) / (w / 2)).catch((err) => {
+        if (!(err instanceof NotShowingLiveError)) throw err;
+
+        toast.error(err.message);
+      });
     };
     return Gesture.Tap()
       .enabled(!isScreenLocked)
@@ -99,7 +109,11 @@ function TapPanOverlay({ camera, children }: { camera: Entity | undefined; child
       const w = widthRef.current;
       if (w <= 0) return;
       const absX = xInStrip + RIGHT_STRIP_OFFSET * w;
-      void pan((absX - w / 2) / (w / 2));
+      pan((absX - w / 2) / (w / 2)).catch((err) => {
+        if (!(err instanceof NotShowingLiveError)) throw err;
+
+        toast.error(err.message);
+      });
     };
     return Gesture.Tap()
       .enabled(!isScreenLocked)
@@ -119,6 +133,7 @@ function TapPanOverlay({ camera, children }: { camera: Entity | undefined; child
       {children}
       <GestureDetector gesture={leftGesture}>
         <View
+          role="button"
           accessibilityLabel="Tap left to pan camera left"
           style={{ ...stripStyleBase, left: 0 }}
         >
@@ -127,6 +142,7 @@ function TapPanOverlay({ camera, children }: { camera: Entity | undefined; child
       </GestureDetector>
       <GestureDetector gesture={rightGesture}>
         <View
+          role="button"
           accessibilityLabel="Tap right to pan camera right"
           style={{ ...stripStyleBase, right: 0 }}
         >

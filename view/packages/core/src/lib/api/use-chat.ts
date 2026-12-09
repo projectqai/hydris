@@ -77,39 +77,31 @@ async function pushChatEntity(
   }
 }
 
+type SendChatState = { phase: "idle" } | { phase: "sending" } | { phase: "failed"; error: Error };
+
 export function useSendChat() {
-  const [isPending, setIsPending] = useState(false);
-  const [error, setError] = useState<Error | null>(null);
+  const [state, setState] = useState<SendChatState>({ phase: "idle" });
 
-  const sendMessage = async (text: string, recipientId?: string) => {
+  const send = async (text: string, opts: { recipientId?: string; replyTo?: string }) => {
     const trimmed = text.trim();
+
     if (!trimmed) return;
 
-    setIsPending(true);
-    setError(null);
+    setState({ phase: "sending" });
 
     try {
-      await pushChatEntity(trimmed, { recipientId });
+      await pushChatEntity(trimmed, opts);
     } catch (err) {
-      setError(err instanceof Error ? err : new Error(String(err)));
+      const error = err instanceof Error ? err : new Error(String(err));
+      setState({ phase: "failed", error });
+      throw error;
     }
-    setIsPending(false);
+
+    setState({ phase: "idle" });
   };
 
-  const sendReply = async (text: string, replyToId: string) => {
-    const trimmed = text.trim();
-    if (!trimmed) return;
+  const sendMessage = (text: string, recipientId?: string) => send(text, { recipientId });
+  const sendReply = (text: string, replyToId: string) => send(text, { replyTo: replyToId });
 
-    setIsPending(true);
-    setError(null);
-
-    try {
-      await pushChatEntity(trimmed, { replyTo: replyToId });
-    } catch (err) {
-      setError(err instanceof Error ? err : new Error(String(err)));
-    }
-    setIsPending(false);
-  };
-
-  return { sendMessage, sendReply, isPending, error };
+  return { sendMessage, sendReply, state, isPending: state.phase === "sending" };
 }

@@ -97,6 +97,37 @@ function complementPolygon(rings: GeoPosition[][]): Extract<ShapeGeometry, { typ
   return { type: "polygon", outer, holes };
 }
 
+export function closedRing(ring: GeoPosition[]): GeoPosition[] {
+  const first = ring[0];
+  const last = ring.at(-1);
+
+  return first && (first.lat !== last?.lat || first.lng !== last.lng) ? [...ring, first] : ring;
+}
+
+// No piece has an edge across the antimeridian, so a planar test in degrees
+// holds. A point on the seam belongs to both sides, so it cannot decide.
+function holeInside(hole: GeoPosition[], outer: GeoPosition[]): boolean {
+  const probe = hole.find((point) => Math.abs(point.lng) !== 180);
+
+  if (!probe) return false;
+
+  let inside = false;
+
+  for (let i = 0, j = outer.length - 1; i < outer.length; j = i++) {
+    const a = outer[i]!;
+    const b = outer[j]!;
+
+    if (
+      a.lat > probe.lat !== b.lat > probe.lat &&
+      probe.lng < ((b.lng - a.lng) * (probe.lat - a.lat)) / (b.lat - a.lat) + a.lng
+    ) {
+      inside = !inside;
+    }
+  }
+
+  return inside;
+}
+
 function collectFeatures(
   id: string,
   shape: ShapeGeometry,
@@ -112,28 +143,40 @@ function collectFeatures(
     }
   } else {
     const feature = shapeToSingleFeature(id, shape, affiliation);
+
     if (collectionMember) feature.properties.collectionMember = true;
+
     if (drawn) feature.properties.drawn = true;
-    if (shape.type === "polygon" && (split || shape.enclosedPoles) && !shape.holes?.length) {
-      const first = shape.outer[0];
-      const last = shape.outer.at(-1);
-      const ring =
-        first && (first.lat !== last?.lat || first.lng !== last.lng)
-          ? [...shape.outer, first]
-          : shape.outer;
-      const outlines = splitAtAntimeridian(ring);
-      if (outlines.length > 1 || shape.enclosedPoles) {
+
+    if (shape.type === "polygon" && (split || shape.enclosedPoles)) {
+      const ring = closedRing(shape.outer);
+      const holes = (shape.holes ?? []).map(closedRing);
+      const crossings = splitAtAntimeridian(ring);
+
+      if (crossings.length > 1 || shape.enclosedPoles) {
         const pole = shape.enclosedPoles === "both" ? undefined : shape.enclosedPoles;
         const rings = splitRingAtAntimeridian(ring, pole);
-        const polygons =
+        const holePieces = holes.flatMap((hole) => splitRingAtAntimeridian(hole));
+        const outlines = [...crossings, ...holes.flatMap((hole) => splitAtAntimeridian(hole))];
+
+        const polygons = (
           shape.enclosedPoles === "both"
             ? [complementPolygon(rings)]
-            : rings.map((outer) => ({ ...shape, outer }));
+            : rings.map((outer) => ({ ...shape, outer, holes: [] }))
+        ).map((polygon) => ({
+          ...polygon,
+          holes: [
+            ...(polygon.holes ?? []),
+            ...holePieces.filter((piece) => holeInside(piece, polygon.outer)),
+          ],
+        }));
+
         for (const polygon of polygons) {
           const fill = shapeToSingleFeature(id, polygon, affiliation);
           fill.properties = { ...feature.properties, fillOnly: true };
           out.push(fill);
         }
+
         for (const outline of outlines) {
           out.push({
             type: "Feature",
@@ -144,9 +187,11 @@ function collectFeatures(
             },
           });
         }
+
         return;
       }
     }
+
     if (split && shape.type === "polyline") {
       for (const piece of splitAtAntimeridian(shape.points)) {
         out.push({
@@ -157,8 +202,10 @@ function collectFeatures(
           },
         });
       }
+
       return;
     }
+
     out.push(feature);
   }
 }

@@ -1,5 +1,5 @@
 import type { WidgetGroup } from "@hydris/ui/layout/types";
-import { Video } from "lucide-react-native";
+import { ScanLine, Video } from "lucide-react-native";
 
 export const CAMERA_WIDGETS: WidgetGroup[] = [
   {
@@ -12,7 +12,16 @@ export const CAMERA_WIDGETS: WidgetGroup[] = [
         description: "Live video feed",
         icon: Video,
       },
+      {
+        id: "cameraCalibration",
+        label: "Calibration",
+        description: "Patterns to film: latency clock, checkerboard, focus, levels",
+        icon: ScanLine,
+      },
     ],
-    createContent: () => ({ type: "camera" }),
+    createContent: (widgetId) =>
+      widgetId === "cameraCalibration"
+        ? { type: "component", componentId: "cameraCalibration" }
+        : { type: "camera" },
   },
 ];

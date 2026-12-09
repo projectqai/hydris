@@ -143,7 +143,7 @@ export const NoPosition: Story = {
 export const DistanceFromOwnPosition: Story = {
   beforeEach: () =>
     seedEntities([], {
-      selfGeo: create(GeoSpatialComponentSchema, { latitude: 51.5309, longitude: 13.3847 }),
+      selfGeo: create(GeoSpatialComponentSchema, { latitude: 51.5309, longitude: 3.8847 }),
     }),
   play: async ({ canvas }) => {
     await expect(canvas.getByText("111.3km")).toBeVisible();

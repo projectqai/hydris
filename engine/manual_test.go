@@ -37,13 +37,40 @@ func sendFrame(w *WorldServer, e ...*pb.Entity) error {
 	return err
 }
 
-// the frame as a driver sees it, nil if there is none
+// the frame as a driver sees it, nil if there is none: frames do not reach
+// head, a driver reads them through a session and gets the retained one
 func current(w *WorldServer) *pb.TargetManualControlComponent {
-	return w.GetHead(testVehicle).GetTargetManualControl()
+	if w.GetHead(testVehicle).GetTargetManualControl() != nil {
+		panic("a manual control frame reached head")
+	}
+	r, err := w.attach([]sbKey{{testVehicle, manualFrameProtoNum}}, "test", false, 1)
+	if err != nil {
+		panic(err)
+	}
+	defer w.detach(r)
+	values, _ := r.pop(1)
+	if len(values) == 0 {
+		return nil
+	}
+	return values[0].GetTargetManualControl()
 }
 
+// lapse lets the retained frame run out, as if its 500 ms had passed.
 func lapse(w *WorldServer) {
-	w.head[testVehicle].lifetimes[manualFrameProtoNum] = meta.Component{Until: time.Now().Add(-time.Second)}
+	h := w.sb()
+	h.mu.Lock()
+	if st := h.streams[sbKey{testVehicle, manualFrameProtoNum}]; st != nil {
+		st.mu.Lock()
+		for i, v := range st.kept {
+			e := proto.Clone(v.e).(*pb.Entity)
+			e.Lifetime.Until = timestamppb.New(time.Now().Add(-time.Second))
+			nv := *v
+			nv.e = e
+			st.kept[i] = &nv
+		}
+		st.mu.Unlock()
+	}
+	h.mu.Unlock()
 	w.GC()
 }
 

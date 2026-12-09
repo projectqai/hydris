@@ -11,7 +11,7 @@ import { MetricTile, type MetricTileConfig } from "../../aware/widgets/metric-ti
 import { getSensorKind } from "../adapter";
 import { RAD_DOSE_RATE_IDS } from "../metric-ids";
 import { LevelsWidget } from "./levels-widget";
-import { sensorHeaderContent, SensorWidgetShell } from "./sensor-widget-shell";
+import { SensorWidgetShell } from "./sensor-widget-shell";
 
 // only the cbrn hazard metrics show on the tile. Count-kind masks
 // (errors/warnings) map to "general" and stay off.
@@ -26,13 +26,7 @@ const RADIATION_CONFIG: MetricTileConfig = {
 function RadiationSensorWidget({ entityId }: { entityId: string }) {
   return (
     <SensorWidgetShell entityId={entityId} headerless>
-      {(data) => (
-        <MetricTile
-          config={RADIATION_CONFIG}
-          entityId={entityId}
-          header={sensorHeaderContent(data)}
-        />
-      )}
+      {(_, header) => <MetricTile config={RADIATION_CONFIG} entityId={entityId} header={header} />}
     </SensorWidgetShell>
   );
 }

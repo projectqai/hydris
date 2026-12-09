@@ -9,6 +9,7 @@ import (
 
 	"github.com/projectqai/hydris/builtin"
 	pb "github.com/projectqai/proto/go"
+	"github.com/projectqai/proto/go/_goconnect"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -576,5 +577,100 @@ func TestCheck_CancelTaskIsTasking(t *testing.T) {
 		if (err != nil) != tc.deny {
 			t.Errorf("%T: denied=%v, want %v (%v)", tc.req.Any(), err != nil, tc.deny, err)
 		}
+	}
+}
+
+// Recorded history lists entities, expired ones included: a policy that
+// restricts listing must cover it.
+func TestHistoryProceduresAreListing(t *testing.T) {
+	for _, proc := range []string{
+		_goconnect.HistoryServiceReplayProcedure,
+		_goconnect.HistoryServiceLanesProcedure,
+		_goconnect.HistoryServiceRangeProcedure,
+		_goconnect.HistoryServiceHistogramProcedure,
+	} {
+		f := isReadFlags(proc)
+		if !f["list"] || !f["read"] || f["write"] {
+			t.Errorf("%s: flags %v", proc, f)
+		}
+	}
+	// deleting it is a reset, like HardReset
+	if f := isReadFlags(_goconnect.HistoryServiceClearProcedure); !f["reset"] || !f["changehistory"] || !f["write"] || f["read"] {
+		t.Errorf("clear: flags %v", f)
+	}
+}
+
+// fakeStreamConn is a streaming handler connection that receives one
+// request message.
+type fakeStreamConn struct {
+	connect.StreamingHandlerConn
+	proc string
+	msg  proto.Message
+}
+
+func (f *fakeStreamConn) Spec() connect.Spec { return connect.Spec{Procedure: f.proc} }
+func (f *fakeStreamConn) Peer() connect.Peer { return connect.Peer{Addr: "10.0.0.2:1234"} }
+func (f *fakeStreamConn) Receive(m any) error {
+	proto.Merge(m.(proto.Message), f.msg)
+	return nil
+}
+
+// Streaming RPCs are authorized on their first message as their unary
+// counterparts are: a rule that keeps a caller from listing keeps it from
+// WatchEntities too.
+func TestStreamingHandler_AuthorizesFirstMessage(t *testing.T) {
+	pe := testPolicyEvaluator(nil)
+	pe.rules = pe.compileChain(&pb.PolicyComponent{Rules: []*pb.PolicyRule{
+		{Action: pb.PolicyAction_PolicyActionDeny, Cel: celStr(`is.list || is.watch`)},
+		{Action: pb.PolicyAction_PolicyActionAllow},
+	}})
+	for _, tc := range []struct {
+		proc string
+		msg  proto.Message
+		deny bool
+	}{
+		{_goconnect.WorldServiceWatchEntitiesProcedure, &pb.ListEntitiesRequest{}, true},
+		// authorized per entity and component by their handlers
+		{_goconnect.HistoryServiceReadStreamProcedure, &pb.HistoryReadStreamRequest{}, false},
+		{_goconnect.StreamServiceOpenReadProcedure, &pb.OpenStream{}, false},
+	} {
+		c := &policyStreamConn{StreamingHandlerConn: &fakeStreamConn{proc: tc.proc, msg: tc.msg}, pe: pe, ctx: context.Background()}
+		err := c.Receive(tc.msg.ProtoReflect().New().Interface())
+		if (err != nil) != tc.deny {
+			t.Errorf("%s: denied=%v, want %v (%v)", tc.proc, err != nil, tc.deny, err)
+		}
+	}
+}
+
+// TestDefaultPolicy_ExperimentalModeAdminOnly: only admin may write experimental.service,
+// whose config turns EXPERIMENTAL mode on.
+func TestDefaultPolicy_ExperimentalModeAdminOnly(t *testing.T) {
+	pe := testPolicyEvaluator(map[string]*pb.Entity{
+		"admin.actor":          defaultEntity(t, "admin.actor"),
+		"auth:anonymous":       defaultEntity(t, "auth:anonymous"),
+		"experimental.service": {Id: "experimental.service"},
+	})
+	rules := pe.compileChain(defaultPolicy(t))
+
+	verdictFor := func(actor string, flags map[string]bool, change *pb.Entity) policyVerdict {
+		ec := evalCtx{peer: peerContext{address: "10.0.0.1", port: "5000"}, actor: actor}
+		return pe.evalChain(rules, buildGRPCActivation(ec, testIsFlags(flags), change), 0)
+	}
+
+	push := map[string]bool{"grpc": true, "write": true, "push": true}
+	expire := map[string]bool{"grpc": true, "write": true, "expire": true}
+	experimental := &pb.Entity{Id: "experimental.service"}
+
+	if v := verdictFor("auth:anonymous", push, experimental); v != verdictDeny {
+		t.Errorf("anonymous must not switch EXPERIMENTAL mode, got %v", v)
+	}
+	if v := verdictFor("auth:anonymous", expire, experimental); v != verdictDeny {
+		t.Errorf("anonymous must not expire experimental.service, got %v", v)
+	}
+	if v := verdictFor("admin.actor", push, experimental); v != verdictAllow {
+		t.Errorf("admin.actor must switch EXPERIMENTAL mode, got %v", v)
+	}
+	if v := verdictFor("auth:anonymous", push, &pb.Entity{Id: "sensor.1"}); v != verdictAllow {
+		t.Errorf("the rule must not affect ordinary writes, got %v", v)
 	}
 }

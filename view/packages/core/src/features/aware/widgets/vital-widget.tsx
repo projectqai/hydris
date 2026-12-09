@@ -1,7 +1,8 @@
-import { TileFrame } from "@hydris/ui/tile-frame";
+import { Tile, TileContent } from "@hydris/ui/tile";
 import { MetricKind } from "@projectqai/proto/metrics";
 import { HeartPulse } from "lucide-react-native";
 
+import { RecordedFooter } from "../components/recorded-footer";
 import { MetricTile, type MetricTileConfig } from "./metric-tile";
 
 export const VITAL_CONFIG: MetricTileConfig = {
@@ -22,8 +23,11 @@ export const VITAL_CONFIG: MetricTileConfig = {
 
 export function VitalWidget() {
   return (
-    <TileFrame>
-      <MetricTile config={VITAL_CONFIG} />
-    </TileFrame>
+    <Tile>
+      <TileContent>
+        <MetricTile config={VITAL_CONFIG} />
+      </TileContent>
+      <RecordedFooter />
+    </Tile>
   );
 }

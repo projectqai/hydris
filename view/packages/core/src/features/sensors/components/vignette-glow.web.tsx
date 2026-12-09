@@ -60,7 +60,7 @@ export function VignetteGlow({ color, intensity }: VignetteGlowProps) {
     const gl = canvas.getContext("webgl2", { preserveDrawingBuffer: true, alpha: true });
     if (!gl) return;
 
-    const program = gl.createProgram()!;
+    const program = gl.createProgram();
     const vs = compileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER);
     const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER);
     gl.attachShader(program, vs);

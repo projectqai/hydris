@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 	"os"
 	"runtime"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/projectqai/hydris/builtin/artifacts"
+	"github.com/projectqai/hydris/engine/history"
 	"github.com/projectqai/hydris/pkg/missionpkg"
 	"github.com/projectqai/hydris/pkg/version"
 	pb "github.com/projectqai/proto/go"
@@ -30,6 +32,13 @@ type exportOpts struct {
 	// subset. Used by the diagnostics dump; a mission pack leaves it false.
 	AllEntities bool   `json:"all_entities,omitempty"`
 	UserNote    string `json:"user_note,omitempty"`
+
+	// the recorded history a diagnostic dump carries (history.ExportOptions):
+	// Foxglove types, the routing channels selected (all when unset) and
+	// whether internal entities are (default: yes)
+	HistoryFoxglove bool     `json:"history_foxglove,omitempty"`
+	HistoryChannels []string `json:"history_channels,omitempty"`
+	HistoryInternal *bool    `json:"history_internal,omitempty"`
 
 	WithArtifacts *bool `json:"with_artifacts,omitempty"`
 	WithDefaults  *bool `json:"with_defaults,omitempty"`
@@ -89,7 +98,7 @@ func handleMissionExport(s *WorldServer, ring *LogRing, forced exportOpts) http.
 				NodeID:      s.nodeID,
 				EntityCount: len(entities),
 				Args:        os.Args,
-				Uptime:      now.Sub(s.startTime).Round(time.Second).String(),
+				Uptime:      time.Since(s.startTime).Round(time.Second).String(),
 				Goroutines:  runtime.NumGoroutine(),
 				UserNote:    body.UserNote,
 			}
@@ -105,32 +114,85 @@ func handleMissionExport(s *WorldServer, ring *LogRing, forced exportOpts) http.
 
 		idx.Manifest = ComputeManifest(entities, idx)
 
-		filename := fmt.Sprintf("%s_hydris-%s_%s.zip",
+		// A diagnostic dump is one MCAP: the recorded history merged into it,
+		// the pack's files as attachments. A mission pack stays a zip.
+		ext, contentType := ".zip", "application/zip"
+		if includeDiagnostic {
+			ext, contentType = ".mcap", "application/x-mcap"
+		}
+		filename := fmt.Sprintf("%s_hydris-%s_%s%s",
 			nodeIDShort(s.nodeID),
 			safeForFilename(version.Version),
 			now.Format("20060102T150405Z"),
+			ext,
 		)
+		// headers before the body: the pack streams
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
 
-		p := missionpkg.NewPacker(w, now)
+		var p packWriter
+		if includeDiagnostic {
+			meta := map[string]string{"node": s.nodeID, "hydris_version": version.Version}
+			if s.history != nil {
+				meta["recording"] = s.history.LocalID()
+			}
+			mp := missionpkg.NewMCAPPacker(w, now, historyChannels(), meta)
+			p = mp
+		} else {
+			p = missionpkg.NewPacker(w, now)
+		}
 		p.WriteWorld(worldYAML)
 		p.WriteIndex(idx)
-		if includeDiagnostic && ring != nil {
+		// the logs are in the history (otel/logs, as OTLP); the ring's last
+		// lines stand in only where nothing is recorded
+		if includeDiagnostic && ring != nil && s.history == nil {
 			p.WriteLogs(ring)
 		}
 		packArtifacts(r.Context(), p, entities)
+		// the history (the files of the live artifacts are packed above)
+		if mp, ok := p.(*missionpkg.MCAPPacker); ok && s.history != nil {
+			if err := s.history.Export(r.Context(), mp, body.historyOptions()); err != nil {
+				slog.Warn("diagnostic export: history", "error", err)
+			}
+		}
 		if err := p.Close(); err != nil {
 			slog.Warn("mission pack: close writer", "error", err)
 			return
 		}
-
-		w.Header().Set("Content-Type", "application/zip")
-		w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
 	})
 }
 
+// historyOptions are the options of the history a dump carries: for
+// support, everything unless the body says otherwise, internal entities
+// included.
+func (o exportOpts) historyOptions() history.ExportOptions {
+	out := history.ExportOptions{Foxglove: o.HistoryFoxglove, Internal: o.HistoryInternal}
+	if out.Internal == nil {
+		all := true
+		out.Internal = &all
+	}
+	if o.HistoryChannels != nil {
+		out.Channels = map[string]bool{}
+		for _, c := range o.HistoryChannels {
+			out.Channels[c] = true
+		}
+	}
+	return out
+}
+
+// The options are the request's JSON body, or, from a form a browser
+// submits to download the pack itself, its "options" field holding the
+// same JSON.
 func parseExportOpts(r *http.Request) (exportOpts, error) {
 	var opts exportOpts
-	body := http.MaxBytesReader(nil, r.Body, exportRequestMaxBytes)
+	var body io.Reader = http.MaxBytesReader(nil, r.Body, exportRequestMaxBytes)
+	if ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); ct == "application/x-www-form-urlencoded" {
+		r.Body = http.MaxBytesReader(nil, r.Body, exportRequestMaxBytes)
+		if err := r.ParseForm(); err != nil {
+			return opts, fmt.Errorf("parse form: %w", err)
+		}
+		body = strings.NewReader(r.PostForm.Get("options"))
+	}
 	err := json.NewDecoder(body).Decode(&opts)
 	if errors.Is(err, io.EOF) {
 		return opts, nil
@@ -141,10 +203,19 @@ func parseExportOpts(r *http.Request) (exportOpts, error) {
 	return opts, nil
 }
 
+// packWriter is a mission pack (zip) or a diagnostic pack (MCAP).
+type packWriter interface {
+	WriteWorld(yaml []byte)
+	WriteIndex(idx missionpkg.Index)
+	WriteLogs(src io.WriterTo)
+	WriteArtifact(id, mediaType string, body io.Reader)
+	Close() error
+}
+
 // packArtifacts copies each entity's referenced artifact blob into the pack.
 // Entries with no Artifact component or whose blob isn't in the local store
 // are skipped — a snapshot may reference artifacts that live on a peer.
-func packArtifacts(ctx context.Context, p *missionpkg.Packer, entities []*pb.Entity) {
+func packArtifacts(ctx context.Context, p packWriter, entities []*pb.Entity) {
 	if artifacts.Server == nil {
 		return
 	}
@@ -167,7 +238,7 @@ func packArtifacts(ctx context.Context, p *missionpkg.Packer, entities []*pb.Ent
 			slog.Warn("mission export: skip artifact", "id", id, "error", err)
 			continue
 		}
-		p.WriteArtifact(id, rc)
+		p.WriteArtifact(id, e.Artifact.ContentType, rc)
 		rc.Close()
 	}
 }

@@ -12,8 +12,8 @@ import {
   camera,
   configDevice,
   equipmentAsset,
+  rtsp,
   track,
-  webrtc,
 } from "../../../../../storybook/entities";
 import { paletteView } from "../../../../../storybook/palette-view";
 import { seedEntities } from "../../../../../storybook/seed";
@@ -76,7 +76,7 @@ const entities = [
   equipmentAsset("radar-1", "Harbour radar"),
   equipmentAsset("radar-2", "North mast radar"),
   asset("gen-1", DeviceState.DeviceStateActive, undefined, { label: "Generator" }),
-  camera("cam-1", [webrtc("Main", "/whep/cam-1")], { label: "Pier camera" }),
+  camera("cam-1", [rtsp("Main", "rtsp://10.0.4.17/cam-1")], { label: "Pier camera" }),
   track("trk-1", ClassificationIdentity.ClassificationIdentityHostile, { label: "TANGO 21" }),
   track("trk-2", ClassificationIdentity.ClassificationIdentityFriend, { label: "EAGLE 04" }),
   configDevice("drv-1", ConfigurableState.ConfigurableStateActive, { label: "Radar driver" }),

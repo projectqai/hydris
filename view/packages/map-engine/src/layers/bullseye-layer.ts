@@ -1,8 +1,9 @@
 import { GeoJsonLayer, ScatterplotLayer, TextLayer } from "@deck.gl/layers";
-import type { Feature, LineString, Polygon } from "geojson";
+import type { Feature, LineString } from "geojson";
 
 import type { BaseLayer, GeoPosition, RGBA } from "../types";
 import { circleToPolygon, destinationDegrees } from "../utils/geodesic-circle";
+import { splitAtAntimeridian } from "../utils/geodesic-path";
 
 const CIRCLE_SEGMENTS = 128;
 const SPOKE_BEARINGS = [0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330];
@@ -45,7 +46,7 @@ const THEMES: Record<BaseLayer, ColorTheme> = {
   street: THEME_STREET,
 };
 
-type RingFeature = Feature<Polygon, { distance: number }>;
+type RingFeature = Feature<LineString, { distance: number }>;
 type SpokeFeature = Feature<LineString, { bearing: number }>;
 type LabelData = { position: [number, number]; text: string };
 
@@ -55,35 +56,31 @@ function formatDistance(meters: number, useKm: boolean): string {
   return `${meters} m`;
 }
 
-function buildRingFeature(center: GeoPosition, radiusM: number): RingFeature {
+const lineFeature = <P>(properties: P, points: GeoPosition[]): Feature<LineString, P> => ({
+  type: "Feature",
+  properties,
+  geometry: { type: "LineString", coordinates: points.map((p) => [p.lng, p.lat]) },
+});
+
+function buildRingFeatures(center: GeoPosition, radiusM: number): RingFeature[] {
   const shape = circleToPolygon(center, radiusM, undefined, CIRCLE_SEGMENTS);
   if (shape.type !== "polygon") throw new Error("Expected polygon");
-  const coords = shape.outer.map((p) => [p.lng, p.lat] as [number, number]);
-  if (coords.length > 0 && coords[0]) coords.push(coords[0]);
-  return {
-    type: "Feature",
-    properties: { distance: radiusM },
-    geometry: { type: "Polygon", coordinates: [coords] },
-  };
+  const first = shape.outer[0];
+  const ring = first ? [...shape.outer, first] : shape.outer;
+
+  return splitAtAntimeridian(ring).map((piece) => lineFeature({ distance: radiusM }, piece));
 }
 
-function buildSpokeFeature(
+function buildSpokeFeatures(
   center: GeoPosition,
   bearingDeg: number,
   maxRadiusM: number,
-): SpokeFeature {
+): SpokeFeature[] {
   const end = destinationDegrees(center, bearingDeg, maxRadiusM);
-  return {
-    type: "Feature",
-    properties: { bearing: bearingDeg },
-    geometry: {
-      type: "LineString",
-      coordinates: [
-        [center.lng, center.lat],
-        [end.lng, end.lat],
-      ],
-    },
-  };
+
+  return splitAtAntimeridian([center, end]).map((piece) =>
+    lineFeature({ bearing: bearingDeg }, piece),
+  );
 }
 
 type BullseyeLayerProps = {
@@ -116,7 +113,7 @@ export function createBullseyeLayers({
 
   for (let i = 1; i <= ringCount; i++) {
     const radiusM = intervalM * i;
-    ringFeatures.push(buildRingFeature(center, radiusM));
+    ringFeatures.push(...buildRingFeatures(center, radiusM));
 
     const pos = destinationDegrees(center, 0, radiusM);
     distanceLabels.push({
@@ -125,8 +122,8 @@ export function createBullseyeLayers({
     });
   }
 
-  const spokeFeatures: SpokeFeature[] = SPOKE_BEARINGS.map((b) =>
-    buildSpokeFeature(center, b, outerRadiusM),
+  const spokeFeatures: SpokeFeature[] = SPOKE_BEARINGS.flatMap((b) =>
+    buildSpokeFeatures(center, b, outerRadiusM),
   );
 
   const bearingLabels: LabelData[] = SPOKE_BEARINGS.map((b) => {

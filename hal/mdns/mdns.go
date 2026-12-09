@@ -236,9 +236,15 @@ func (t *transport) send(msg []byte, ifIndex int) {
 	t.mu.Unlock()
 	for _, ifi := range targets {
 		_ = t.pc.SetMulticastInterface(ifi)
+		// a write on an interface that cannot send (on macOS, some
+		// virtual ones) can block forever: each is given up after a while
+		_ = t.pc.SetWriteDeadline(time.Now().Add(sendTimeout))
 		_, _ = t.pc.WriteTo(msg, nil, mdnsAddr)
 	}
 }
+
+// sendTimeout bounds one multicast write on one interface.
+const sendTimeout = 250 * time.Millisecond
 
 func (t *transport) readLoop() {
 	buf := make([]byte, maxPacket)

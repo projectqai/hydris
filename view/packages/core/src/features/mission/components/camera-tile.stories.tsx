@@ -1,7 +1,7 @@
-import { ConfigurableState, DeviceState, MediaStreamProtocol } from "@projectqai/proto/world";
+import { ConfigurableState, DeviceState, MediaStreamRole } from "@projectqai/proto/world";
 import type { Meta, StoryObj } from "@storybook/react-native-web-vite";
 import { View } from "react-native";
-import { expect, fn, userEvent, within } from "storybook/test";
+import { expect, fn, mocked, userEvent, within } from "storybook/test";
 
 import {
   cameraAwaitingSetup,
@@ -9,16 +9,17 @@ import {
   dockCamera,
   gateCamera,
 } from "../../../storybook/cameras";
-import { camera, webrtc } from "../../../storybook/entities";
+import { camera, rtsp } from "../../../storybook/entities";
 import { coreProviders } from "../../../storybook/providers";
 import { seedEntities } from "../../../storybook/seed";
+import { useMediaSubscription } from "../../aware/components/video-stream/use-media-subscription";
 import { CameraTile } from "./camera-tile";
 
 const parent = { parent: "simcam.service", class: "camera" };
 
 const setUp = { config: { value: { fov_wide: 60 }, version: 1n } };
 
-const webrtcStream = webrtc("Main", "/whep/simcam-3");
+const webrtcStream = rtsp("Main", "rtsp://10.0.4.17/simcam-3");
 
 const meta = {
   title: "Core/Mission/CameraTile",
@@ -27,7 +28,7 @@ const meta = {
   args: { camera: gateCamera, onPress: fn(), highlighted: false },
   argTypes: { camera: { control: false } },
   parameters: { layout: "centered" },
-  beforeEach: () => seedEntities([], { isConnected: true }),
+  beforeEach: () => seedEntities([], { stream: { kind: "connected" } }),
   decorators: [
     (Story) => (
       <View className="h-[198px] w-[270px]">
@@ -98,30 +99,59 @@ export const StreamConnecting: Story = {
 
 export const StreamFailed: Story = {
   args: {
-    camera: camera(
-      "simcam-4",
-      [
-        {
-          label: "Snapshot",
-          url: "/snapshot.jpg",
-          protocol: MediaStreamProtocol.MediaStreamProtocolImage,
-        },
-      ],
-      {
-        label: "Mast camera",
-        device: { ...parent, state: DeviceState.DeviceStateActive },
-        configurable: { state: ConfigurableState.ConfigurableStateActive },
-        ...setUp,
-      },
-    ),
+    camera: camera("simcam-4", [rtsp("Mast", "rtsp://10.0.4.18/mast")], {
+      label: "Mast camera",
+      device: { ...parent, state: DeviceState.DeviceStateActive },
+      configurable: { state: ConfigurableState.ConfigurableStateActive },
+      ...setUp,
+    }),
+  },
+  beforeEach: () => {
+    mocked(useMediaSubscription).mockReturnValue({
+      stream: null,
+      receiver: null,
+      connectionState: "failed",
+      error: "Stream refused",
+      source: { kind: "live" },
+      mode: null,
+      delayMs: null,
+      retry: fn(),
+      frame: fn(),
+    });
   },
   play: async ({ canvas }) => {
     const card = canvas.getByRole("button", { name: /^Mast camera/ });
 
-    await expect(
-      await within(card).findByText("Failed to load image", {}, { timeout: 5_000 }),
-    ).toBeVisible();
+    await expect(await within(card).findByText("Stream refused")).toBeVisible();
     await expect(within(card).queryAllByRole("button")).toEqual([]);
+  },
+};
+
+export const UnlinkedStream: Story = {
+  args: {
+    camera: camera(
+      "simcam-5",
+      [
+        {
+          ...rtsp("Sub", "rtsp://10.0.4.17/simcam-5-sub"),
+          role: MediaStreamRole.MediaStreamRoleSub,
+        },
+      ],
+      {
+        label: "Pier camera",
+        device: { ...parent, state: DeviceState.DeviceStateActive },
+        configurable: { state: ConfigurableState.ConfigurableStateActive },
+        ...setUp,
+        // its only stream is written to simcam-5.sub, which does not exist
+        video: undefined,
+      },
+    ),
+  },
+  play: async ({ canvas }) => {
+    const card = canvas.getByRole("button", { name: /^Pier camera/ });
+
+    await expect(within(card).getByText("No stream")).toBeVisible();
+    await expect(within(card).queryByText("Connecting…")).toBeNull();
   },
 };
 

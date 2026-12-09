@@ -25,7 +25,7 @@ class MainActivity : Activity() {
         toggleButton = findViewById(R.id.toggleButton)
 
         toggleButton.setOnClickListener {
-            if (HydrisManager.isRunning()) {
+            if (HydrisManager.isRunning(this)) {
                 HydrisManager.stopService(this)
             } else {
                 HydrisManager.startService(this)
@@ -37,7 +37,7 @@ class MainActivity : Activity() {
         HydrisManager.setActivity(this)
 
         // Auto-start engine
-        if (!HydrisManager.isRunning()) {
+        if (!HydrisManager.isRunning(this)) {
             HydrisManager.startService(this)
         }
 
@@ -69,7 +69,7 @@ class MainActivity : Activity() {
     }
 
     private fun updateUI() {
-        val running = HydrisManager.isRunning()
+        val running = HydrisManager.isRunning(this)
         statusText.text = if (running) "Engine: running" else "Engine: stopped"
         toggleButton.text = if (running) "Stop" else "Start"
         addressText.text = if (running) "http://${getLocalIp()}:50051" else ""

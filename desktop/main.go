@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"os/signal"
 	"strings"
 	"syscall"
 	"time"
@@ -49,7 +48,8 @@ func run() {
 	defer cancel()
 
 	serverAddr, err := engine.StartEngine(ctx, engine.EngineConfig{
-		LogRing: logging.Ring,
+		LogRing:    logging.Ring,
+		LogRecords: logging.Records,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "failed to start engine:", err)
@@ -78,14 +78,6 @@ func run() {
 
 	w := NewWebview("Hydris", 1280, 800, true)
 	defer w.Destroy()
-
-	go func() {
-		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-		<-sig
-		cancel()
-		w.Shutdown()
-	}()
 
 	w.Navigate("http://" + serverAddr)
 	w.Run()

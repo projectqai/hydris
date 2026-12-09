@@ -1,12 +1,13 @@
 import type { PageTab, PaletteAction } from "@hydris/ui/command-palette/palette-reducer";
 import { Empty, EmptyDescription, EmptyMedia, EmptyTitle } from "@hydris/ui/empty-state";
+import { toast } from "@hydris/ui/lib/sonner";
 import type { Entity } from "@projectqai/proto/world";
 import { Plus } from "lucide-react-native";
 import { View } from "react-native";
 
+import { errorMessage } from "../../../../../lib/api/error-message";
 import { useEntityMutation } from "../../../../../lib/api/use-entity-mutation";
 import { getDeviceName } from "../../../../../lib/api/use-track-utils";
-import { toast } from "../../../../../lib/sonner";
 import { MissionTile } from "../../../../mission/components/mission-tile";
 import {
   MissionTileGrid,
@@ -87,7 +88,7 @@ export function SourceServiceView({
     try {
       openSetup(await createDevice(providerId, deviceClass), true);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to create device");
+      toast.error(errorMessage(err) || "Failed to create device");
     }
   };
 

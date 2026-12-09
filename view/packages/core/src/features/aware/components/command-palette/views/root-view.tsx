@@ -204,6 +204,7 @@ function ConfigurableRow({
   ref?: React.Ref<View>;
 }) {
   const t = useThemeColors();
+
   return (
     <PaletteRow ref={ref} icon={Settings} highlighted={isHighlighted} onPress={onPress}>
       <View className="flex-1 gap-1">
@@ -236,6 +237,7 @@ function CommandGroupDrilldownRow({
   ref?: React.Ref<View>;
 }) {
   const t = useThemeColors();
+
   return (
     <PaletteRow ref={ref} icon={Eye} highlighted={isHighlighted} onPress={onPress}>
       <View className="flex-1">
@@ -296,6 +298,7 @@ export function RootView({
   const handleCommandExecute = (command: Command) => {
     if (command.mode) {
       dispatch({ type: "push", mode: command.mode });
+
       return;
     }
     command.action();
@@ -315,6 +318,7 @@ export function RootView({
   if (showCommands) {
     for (const id of PINNED_COMMAND_IDS) {
       const cmd = commands.find((c) => c.id === id);
+
       if (cmd) {
         items.push({ type: "command", command: cmd, ranges: [], key: cmd.id });
       }
@@ -323,6 +327,7 @@ export function RootView({
       const group = commands.filter(
         (c) => c.category === sub.id && !PINNED_COMMAND_IDS.includes(c.id),
       );
+
       if (group.length === 0) continue;
       if (DRILLDOWN_SUBCATEGORIES.has(sub.id)) {
         items.push({ type: "section-header", title: sub.label, key: `hdr-cmd-${sub.id}` });
@@ -337,6 +342,7 @@ export function RootView({
         continue;
       }
       items.push({ type: "section-header", title: sub.label, key: `hdr-cmd-${sub.id}` });
+
       for (const cmd of group) {
         items.push({ type: "command", command: cmd, ranges: [], key: cmd.id });
       }
@@ -344,6 +350,7 @@ export function RootView({
   } else if (!showMission && !showTracksList) {
     if (commandResults.length > 0) {
       items.push({ type: "section-header", title: "Commands", key: "hdr-commands" });
+
       for (const r of commandResults) {
         items.push({ type: "command", command: r.item, ranges: r.ranges, key: r.item.id });
       }
@@ -351,6 +358,7 @@ export function RootView({
 
     if (isSearching && configurableResults.length > 0) {
       items.push({ type: "section-header", title: "Configurables", key: "hdr-configurables" });
+
       for (const r of configurableResults) {
         items.push({
           type: "configurable",
@@ -372,17 +380,21 @@ export function RootView({
       }
     } else {
       const byType = new Map<string, { entity: Entity; ranges: number[] }[]>();
+
       for (const r of entityResults) {
         const cat = classifyEntity(r.item);
+
         if (!cat) continue;
         const label = CATEGORIES.find((c) => c.id === cat)?.label ?? CATEGORY_LABEL[cat] ?? "Other";
         const arr = byType.get(label);
+
         if (arr) arr.push({ entity: r.item, ranges: r.ranges });
         else byType.set(label, [{ entity: r.item, ranges: r.ranges }]);
       }
 
       for (const [label, ents] of byType) {
         items.push({ type: "section-header", title: label, key: `hdr-${label}` });
+
         for (const e of ents) {
           items.push({ type: "entity", entity: e.entity, ranges: e.ranges, key: e.entity.id });
         }
@@ -390,6 +402,7 @@ export function RootView({
 
       const shown = commandResults.length + entityResults.length;
       const total = commandTotal + entityTotal;
+
       if (shown < total) {
         items.push({ type: "truncation-hint", shown, total, key: "truncation-hint" });
       }
@@ -460,6 +473,7 @@ export function RootView({
     return (
       <ScrollShadow size="lg" className="flex-1">
         <FlashList
+          key={query}
           ref={listRef}
           data={items}
           onScroll={handleScroll}

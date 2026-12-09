@@ -91,6 +91,8 @@ func entityHasComponent(entity *pb.Entity, field uint32) bool {
 		return entity.MapLayer != nil
 	case pb.EntityComponent_EntityComponentMeasurement:
 		return entity.Measurement != nil
+	case pb.EntityComponent_EntityComponentStream:
+		return entity.Stream != nil
 	case pb.EntityComponent_EntityComponentManualControl:
 		return entity.ManualControl != nil
 	case pb.EntityComponent_EntityComponentTargetManualControl:
@@ -428,6 +430,16 @@ func (s *WorldServer) matchesEntityFilter(entity *pb.Entity, filter *pb.EntityFi
 			return false
 		}
 		if filter.Track.Tracker != nil && entity.Track.GetTracker() != *filter.Track.Tracker {
+			return false
+		}
+	}
+
+	// Detection filter
+	if filter.Detection != nil {
+		if entity.Detection == nil {
+			return false
+		}
+		if filter.Detection.Detector != nil && entity.Detection.GetDetectorEntityId() != *filter.Detection.Detector {
 			return false
 		}
 	}

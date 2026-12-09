@@ -1,10 +1,12 @@
+import { EntityComponent } from "@projectqai/proto/components";
 import type { Entity } from "@projectqai/proto/world";
-import { EntityChange, EntityComponent } from "@projectqai/proto/world";
+import { EntityChange } from "@projectqai/proto/world";
 import { create } from "zustand";
 
 import { ensureLocalNode } from "../../../lib/api/use-chat";
 import { worldClient } from "../../../lib/api/world-client";
 import { createBackoff } from "../../../lib/backoff";
+import { startStreamDeadline } from "../../../lib/stream-deadline";
 import type { ChatMessage } from "./process-chat";
 import { entityToChatMessage } from "./process-chat";
 
@@ -30,6 +32,8 @@ type ChatState = {
 type ChatActions = {
   startStream: () => void;
   stopStream: () => void;
+  /** Keeps the stream open for a chat pane. The returned release closes it after the last pane. */
+  holdStream: () => () => void;
   markRead: () => void;
   reset: () => void;
   setReplyTo: (msg: ChatMessage | null) => void;
@@ -42,6 +46,26 @@ let pinToBottomFn: (() => void) | null = null;
 let abortController: AbortController | null = null;
 let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
 let flushTimeout: ReturnType<typeof setTimeout> | null = null;
+
+// The app allows the stream while it is shown. Only a mounted chat pane reads the messages, so the
+// stream is open only while one holds it.
+let streamAllowed = false;
+let holders = 0;
+
+function closeStream() {
+  abortController?.abort();
+  abortController = null;
+
+  if (reconnectTimeout) {
+    clearTimeout(reconnectTimeout);
+    reconnectTimeout = null;
+  }
+
+  if (flushTimeout) {
+    clearTimeout(flushTimeout);
+    flushTimeout = null;
+  }
+}
 
 function sortByTimestamp(a: ChatMessage, b: ChatMessage): number {
   return a.timestamp - b.timestamp;
@@ -58,7 +82,7 @@ function deriveState(messages: Map<string, ChatMessage>) {
   return { sortedMessages: sorted };
 }
 
-export const useChatStore = create<ChatState & ChatActions>()((set) => ({
+export const useChatStore = create<ChatState & ChatActions>()((set, get) => ({
   messages: new Map(),
   sortedMessages: [],
   unreadCount: 0,
@@ -78,9 +102,12 @@ export const useChatStore = create<ChatState & ChatActions>()((set) => ({
   },
 
   startStream: () => {
-    if (abortController) return;
+    streamAllowed = true;
+
+    if (abortController || holders === 0) return;
 
     abortController = new AbortController();
+    const controller = abortController;
 
     const backoff = createBackoff(250, 5000);
     const pendingUpdates = new Map<string, Entity>();
@@ -120,12 +147,13 @@ export const useChatStore = create<ChatState & ChatActions>()((set) => ({
     };
 
     function handleStreamError() {
-      const signal = abortController?.signal;
-      if (signal?.aborted) return;
+      const signal = controller.signal;
+
+      if (signal.aborted) return;
 
       const delay = backoff.next();
       reconnectTimeout = setTimeout(() => {
-        if (signal?.aborted) return;
+        if (signal.aborted) return;
 
         pendingUpdates.clear();
         if (flushTimeout) {
@@ -134,69 +162,77 @@ export const useChatStore = create<ChatState & ChatActions>()((set) => ({
         }
         flushScheduled = false;
 
-        stream();
+        void stream();
       }, delay);
     }
 
     async function stream() {
-      if (!abortController) return;
-      const signal = abortController.signal;
+      const signal = controller.signal;
+
+      if (signal.aborted) return;
+
+      const deadline = startStreamDeadline(signal);
 
       try {
         await ensureLocalNode();
 
-        const { entities: initial } = await worldClient.listEntities(
-          { filter: CHAT_STREAM_FILTER },
-          { signal },
-        );
         if (signal.aborted) return;
 
-        if (initial.length > 0) {
-          set((state) => {
-            const messages = new Map(state.messages);
-            for (const entity of initial) {
-              const msg = entityToChatMessage(entity);
-              if (msg) messages.set(entity.id, msg);
-            }
-
-            return { messages, ...deriveState(messages) };
-          });
-        }
-        backoff.reset();
+        let opened = false;
 
         for await (const event of worldClient.watchEntities(
           { filter: CHAT_STREAM_FILTER, behaviour: { maxRateHz: 10000 } },
-          { signal },
+          { signal: deadline.signal },
         )) {
           if (signal.aborted) break;
+
+          deadline.heard();
+
+          if (!opened) {
+            opened = true;
+            backoff.reset();
+          }
 
           const { entity, t } = event;
           if (!entity?.id) continue;
 
-          if (t === EntityChange.EntityChangeUpdated) {
+          if (t === EntityChange.EntityChangeUpdated || t === EntityChange.EntityChangeReplaced) {
             pendingUpdates.set(entity.id, entity);
             scheduleFlush();
           }
         }
+
+        handleStreamError();
       } catch {
         handleStreamError();
+      } finally {
+        deadline.stop();
       }
     }
 
-    stream();
+    void stream();
   },
 
   stopStream: () => {
-    abortController?.abort();
-    abortController = null;
-    if (reconnectTimeout) {
-      clearTimeout(reconnectTimeout);
-      reconnectTimeout = null;
-    }
-    if (flushTimeout) {
-      clearTimeout(flushTimeout);
-      flushTimeout = null;
-    }
+    streamAllowed = false;
+    closeStream();
+  },
+
+  holdStream: () => {
+    holders++;
+
+    if (streamAllowed) get().startStream();
+
+    let released = false;
+
+    return () => {
+      if (released) return;
+
+      released = true;
+      holders--;
+
+      if (holders === 0) closeStream();
+    };
   },
 
   markRead: () => {
@@ -204,16 +240,8 @@ export const useChatStore = create<ChatState & ChatActions>()((set) => ({
   },
 
   reset: () => {
-    abortController?.abort();
-    abortController = null;
-    if (reconnectTimeout) {
-      clearTimeout(reconnectTimeout);
-      reconnectTimeout = null;
-    }
-    if (flushTimeout) {
-      clearTimeout(flushTimeout);
-      flushTimeout = null;
-    }
+    streamAllowed = false;
+    closeStream();
     set({
       messages: new Map(),
       sortedMessages: [],

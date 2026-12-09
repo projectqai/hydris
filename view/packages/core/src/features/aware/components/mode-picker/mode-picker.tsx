@@ -17,6 +17,7 @@ import { Text, View } from "react-native";
 import { useRunTaskable } from "../../../../lib/api/use-run-task";
 import { formatTime, getTaskableLabel, timestampToMs } from "../../../../lib/api/use-track-utils";
 import { useNowUntil } from "../../../../lib/use-now-until";
+import { useRefusalUntilAvailable } from "../../hooks/use-refusal-until-available";
 import { useFailureDismissal } from "../../hooks/use-task-feedback";
 import { formatTaskExecutionState, formatUntil } from "../../utils/format-entity";
 import type { ModeOutcome, ModeRow } from "../../utils/mode-picker-state";
@@ -131,10 +132,14 @@ export function ModePicker({ taskable }: { taskable: Entity }) {
   const [requested, setRequested] = useState<string>();
   const label = getTaskableLabel(taskable);
   const disabledReason = taskable.taskable?.disabled;
+  const effect = taskable.taskable?.effect;
   const picker = deriveModePicker(taskable, isStarting ? requested : undefined);
 
   const { rows } = picker;
-  const [refusedRow, setRefusedRow] = useState<string>();
+
+  const [refusedRow, setRefusedRow] = useRefusalUntilAvailable<string>(
+    (row) => refusalNotice(rows, row) === undefined,
+  );
   const failed = failureNotice(rows, timestampToMs(taskable.lifetime?.fresh));
   const failure = useFailureDismissal(failed?.key, taskable.id);
   const refused = refusalNotice(rows, refusedRow);
@@ -150,13 +155,16 @@ export function ModePicker({ taskable }: { taskable: Entity }) {
 
   const dismissNotice = () => {
     if (notice?.kind === "refusal") setRefusedRow(undefined);
-    else failure.dismiss();
+    else void failure.dismiss();
   };
 
   const request = (option: string) => {
     setRequested(option);
     setRefusedRow(undefined);
-    run(taskable.id, create(TaskExecutionTargetSchema, { kind: { case: "mode", value: option } }));
+    void run(
+      taskable.id,
+      create(TaskExecutionTargetSchema, { kind: { case: "mode", value: option } }),
+    );
   };
 
   return (
@@ -174,6 +182,12 @@ export function ModePicker({ taskable }: { taskable: Entity }) {
         onRefusedChange={setRefusedRow}
         onCancel={cancellable ? cancel : undefined}
         disabled={disabledReason !== undefined}
+        placeholder={
+          <FieldContent>
+            <FieldTitle>Not available</FieldTitle>
+            {effect && <FieldDescription>{effect}</FieldDescription>}
+          </FieldContent>
+        }
         accessibilityLabel={label}
       >
         {rows.map((row) => {

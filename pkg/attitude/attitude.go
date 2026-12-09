@@ -1,13 +1,15 @@
 // Package attitude converts between heading/pitch/roll and the
 // OrientationComponent quaternion.
 //
-// The quaternion rotates the local ENU frame (x east, y north, z up), as the
-// docs specify. At identity a body faces north (forward = +y) with its right
-// side to the east (+x). A heading is a compass bearing, clockwise from
-// north, which is a negative rotation about up: heading 030 is
-// z = sin(-15°), not sin(15°). Attitude composes as yaw ⊗ pitch ⊗ roll, with
-// pitch positive nose up (about +x) and roll positive right wing down (about
-// +y), so aviation and MAVLink angles map across directly.
+// ENU world, RFU (right-forward-up) body. The quaternion rotates the body
+// frame into the local ENU frame (x east, y north, z up). The body axes are
+// x right, y forward and z up, so at identity a body faces north with its
+// right side to the east. Angles are right-handed about the body axes, with
+// the same signs as AngularVelocity: pitch about x (positive nose up), roll
+// about y (positive right wing down), yaw about z (positive turning left).
+// The quaternion is yaw ⊗ pitch ⊗ roll. A heading is a compass bearing,
+// clockwise from north, so yaw = -heading: heading 030 is z = sin(-15°), not
+// sin(15°). Aviation and MAVLink pitch and roll map across directly.
 package attitude
 
 import (

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -172,7 +173,11 @@ func (s *ArtifactServer) WriteArtifact(ctx context.Context, entityID string, bod
 
 	hw := &hashSizeWriter{h: sha256.New()}
 	if err := s.getStore().Put(ctx, artID, io.TeeReader(body, hw)); err != nil {
-		return "", connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("store artifact: %w", err))
+		code := connect.CodeResourceExhausted
+		if errors.Is(err, ErrInvalidID) {
+			code = connect.CodeInvalidArgument
+		}
+		return "", connect.NewError(code, fmt.Errorf("store artifact: %w", err))
 	}
 
 	sum := hex.EncodeToString(hw.h.Sum(nil))

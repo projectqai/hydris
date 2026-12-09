@@ -1,6 +1,4 @@
-"use no memo";
-
-import type { JsonObject } from "@bufbuild/protobuf";
+import type { JsonObject, JsonValue } from "@bufbuild/protobuf";
 import {
   Accordion,
   AccordionContent,
@@ -22,6 +20,7 @@ import {
   FieldContent,
   FieldDescription,
   FieldError,
+  FieldGroup,
   FieldLabel,
   FieldTextContext,
   FieldTitle,
@@ -31,8 +30,21 @@ import { cn } from "@hydris/ui/lib/utils";
 import { RadioGroup, RadioGroupItem } from "@hydris/ui/radio-group";
 import { Eye, EyeOff } from "lucide-react-native";
 import type { ReactNode } from "react";
-import { Fragment, use, useCallback, useMemo, useRef, useState } from "react";
+import {
+  createContext,
+  Fragment,
+  use,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Platform, Pressable, Text, View } from "react-native";
+import { KeyboardController } from "react-native-keyboard-controller";
+
+import { bool, num, str } from "../../../lib/json-field";
+import { toastPushFailure } from "../hooks/use-config-handshake";
 
 type BaseField = {
   key: string;
@@ -86,16 +98,6 @@ type GroupDef = { key: string; title: string; collapsed?: boolean };
 
 type ParsedSchema = { fields: FieldDescriptor[]; groups: GroupDef[] };
 
-function str(v: unknown): string | undefined {
-  return typeof v === "string" ? v : undefined;
-}
-function num(v: unknown): number | undefined {
-  return typeof v === "number" ? v : undefined;
-}
-function bool(v: unknown): boolean | undefined {
-  return typeof v === "boolean" ? v : undefined;
-}
-
 // Returns undefined if the pattern is missing or not a valid regex. Schemas
 // come from external sources so we can't crash validation over a bad pattern.
 function compilePattern(pattern: string | undefined): RegExp | undefined {
@@ -109,6 +111,7 @@ function compilePattern(pattern: string | undefined): RegExp | undefined {
 
 function parseJsonSchema(schema: JsonObject): ParsedSchema {
   const properties = schema.properties;
+
   if (!properties || typeof properties !== "object" || Array.isArray(properties))
     return { fields: [], groups: [] };
 
@@ -116,12 +119,13 @@ function parseJsonSchema(schema: JsonObject): ParsedSchema {
   const requiredSet = new Set(requiredArr);
 
   const groups: GroupDef[] = [];
+
   if (Array.isArray(schema["ui:groups"])) {
     for (const g of schema["ui:groups"] as Record<string, unknown>[]) {
       if (typeof g === "object" && g && typeof g.key === "string") {
         groups.push({
-          key: g.key as string,
-          title: str(g.title) ?? (g.key as string),
+          key: g.key,
+          title: str(g.title) ?? g.key,
           collapsed: bool(g.collapsed),
         });
       }
@@ -149,7 +153,6 @@ function parseJsonSchema(schema: JsonObject): ParsedSchema {
       patternRegex: compilePattern(str(p.pattern)),
     };
 
-    // oneOf takes priority — works on any type
     if (Array.isArray(p.oneOf)) {
       const options = (p.oneOf as Record<string, unknown>[]).map((o) => ({
         value: (o.const ?? "") as string | number,
@@ -167,6 +170,7 @@ function parseJsonSchema(schema: JsonObject): ParsedSchema {
     // bare enum → convert to oneOf shape
     if (Array.isArray(p.enum)) {
       const options: { value: string; label: string }[] = [];
+
       for (const v of p.enum as unknown[]) {
         if (typeof v === "string") options.push({ value: v, label: v || "None" });
       }
@@ -240,6 +244,7 @@ function groupAndSort(fields: FieldDescriptor[], groups: GroupDef[]): SchemaSect
   const sortByOrder = (a: FieldDescriptor, b: FieldDescriptor) => {
     const oa = a.order ?? 999;
     const ob = b.order ?? 999;
+
     if (oa !== ob) return oa - ob;
     return a.key.localeCompare(b.key);
   };
@@ -253,6 +258,7 @@ function groupAndSort(fields: FieldDescriptor[], groups: GroupDef[]): SchemaSect
   // known groups in declared order
   for (const g of groups) {
     const arr = byGroup.get(g.key);
+
     if (arr) {
       sections.push({ group: g, fields: arr.sort(sortByOrder) });
       byGroup.delete(g.key);
@@ -261,6 +267,7 @@ function groupAndSort(fields: FieldDescriptor[], groups: GroupDef[]): SchemaSect
 
   // leftover groups alphabetically for stable order
   const leftoverKeys = [...byGroup.keys()].sort((a, b) => a.localeCompare(b));
+
   for (const key of leftoverKeys) {
     sections.push({
       group: { key, title: key.charAt(0).toUpperCase() + key.slice(1) },
@@ -391,7 +398,7 @@ function StringFieldComponent({
         textAlignVertical={isTextarea ? "top" : undefined}
         accessibilityLabel={field.label}
         onSubmitEditing={!isTextarea ? onSubmitEditing : undefined}
-        className={cn(isTextarea && "min-h-20 p-3 text-xs", field.readOnly && "cursor-not-allowed")}
+        className={cn(isTextarea && "h-32 p-3 text-xs", field.readOnly && "cursor-not-allowed")}
         suffix={
           isPassword ? (
             <Pressable
@@ -429,6 +436,7 @@ function NumberFieldComponent({
   if (field.widget === "stepper") {
     const numVal =
       typeof value === "number" ? value : ((Number(value) || field.defaultValue) ?? field.min ?? 0);
+
     return (
       <Field
         className={cn("py-3", field.hideLabel && "py-0", field.readOnly && "cursor-not-allowed")}
@@ -457,6 +465,7 @@ function NumberFieldComponent({
   if (field.widget === "slider") {
     const numVal =
       typeof value === "number" ? value : ((Number(value) || field.defaultValue) ?? field.min ?? 0);
+
     return (
       <Field
         className={cn("py-3", field.hideLabel && "py-0", field.readOnly && "cursor-not-allowed")}
@@ -521,6 +530,7 @@ function NumberFieldComponent({
 function getFieldHint(field: NumberField): string | undefined {
   const lo = field.exclusiveMin ?? field.min;
   const hi = field.exclusiveMax ?? field.max;
+
   if (lo != null && hi != null) return `${lo}–${hi}`;
   if (lo != null) return `min ${lo}`;
   if (hi != null) return `max ${hi}`;
@@ -529,6 +539,7 @@ function getFieldHint(field: NumberField): string | undefined {
 
 function numberHelper(description?: string, hint?: string, unit?: string): string | undefined {
   const parts: string[] = [];
+
   if (description) parts.push(description);
   if (hint) parts.push(unit ? `${hint} ${unit}` : hint);
   return parts.length > 0 ? parts.join(" · ") : undefined;
@@ -592,7 +603,7 @@ function UnknownFieldComponent({
         multiline
         textAlignVertical="top"
         accessibilityLabel={field.label}
-        className="min-h-20 p-3 text-xs"
+        className="h-32 p-3 text-xs"
       />
       <FieldError>{error}</FieldError>
     </Field>
@@ -616,7 +627,7 @@ function buildInitialDraft(
     const current = currentValue?.[field.key];
 
     if (current !== undefined) {
-      draft[field.key] = current;
+      draft[field.key] = field.type === "unknown" ? jsonFieldText(current) : current;
     } else if ("defaultValue" in field && field.defaultValue !== undefined) {
       draft[field.key] = field.defaultValue;
     }
@@ -648,11 +659,8 @@ function draftToJsonObject(fields: FieldDescriptor[], draft: DraftValue): JsonOb
     if (field.type === "number") {
       result[field.key] = Number(v);
     } else if (field.type === "unknown") {
-      try {
-        result[field.key] = JSON.parse(v as string);
-      } catch {
-        result[field.key] = v as string;
-      }
+      // SAFETY: the draft holds JSON text that validateDraft parsed, and any JSON fits an unknown field
+      if (typeof v === "string" && v.trim()) result[field.key] = JSON.parse(v) as JsonValue;
     } else {
       result[field.key] = v as string | boolean;
     }
@@ -662,7 +670,34 @@ function draftToJsonObject(fields: FieldDescriptor[], draft: DraftValue): JsonOb
 }
 
 function jsonFieldText(v: unknown): string {
-  return typeof v === "string" ? v : (JSON.stringify(v, null, 2) ?? "");
+  return JSON.stringify(v, null, 2) ?? "";
+}
+
+function draftInFieldLayout(v: unknown): string {
+  const text = String(v ?? "");
+
+  if (!text.trim()) return "";
+
+  try {
+    return jsonFieldText(JSON.parse(text));
+  } catch {
+    return text;
+  }
+}
+
+function differs(field: FieldDescriptor, draftVal: unknown, currentVal: JsonValue | undefined) {
+  if (field.type === "number") {
+    const draftNum = isUnset(draftVal) ? undefined : Number(draftVal);
+    const currentNum = typeof currentVal === "number" ? currentVal : undefined;
+
+    return draftNum !== currentNum;
+  }
+
+  if (field.type === "boolean") return draftVal !== currentVal;
+
+  if (field.type === "unknown") return draftInFieldLayout(draftVal) !== jsonFieldText(currentVal);
+
+  return String(draftVal ?? "") !== String(currentVal ?? "");
 }
 
 function isDirty(
@@ -670,25 +705,28 @@ function isDirty(
   draft: DraftValue,
   currentValue: JsonObject | undefined,
 ): boolean {
+  return fields.some((field) => differs(field, draft[field.key], currentValue?.[field.key]));
+}
+
+function keptEdits(
+  fields: FieldDescriptor[],
+  edits: DraftValue,
+  before: JsonObject | undefined,
+  after: JsonObject | undefined,
+): DraftValue {
+  const kept: DraftValue = {};
+
   for (const field of fields) {
-    const draftVal = draft[field.key];
-    const currentVal = currentValue?.[field.key];
+    if (!(field.key in edits)) continue;
 
-    if (field.type === "number") {
-      const draftNum = isUnset(draftVal) ? undefined : Number(draftVal);
-      const currentNum = typeof currentVal === "number" ? currentVal : undefined;
+    const edit = edits[field.key];
 
-      if (draftNum !== currentNum) return true;
-    } else if (field.type === "boolean") {
-      if (draftVal !== currentVal) return true;
-    } else if (field.type === "unknown") {
-      if (jsonFieldText(draftVal) !== jsonFieldText(currentVal)) return true;
-    } else {
-      if (String(draftVal ?? "") !== String(currentVal ?? "")) return true;
+    if (differs(field, edit, before?.[field.key]) && differs(field, edit, after?.[field.key])) {
+      kept[field.key] = edit;
     }
   }
 
-  return false;
+  return kept;
 }
 
 function numberRangeError(n: number, field: NumberField): string | undefined {
@@ -717,9 +755,11 @@ function numberRangeError(n: number, field: NumberField): string | undefined {
 
 function validateDraft(fields: FieldDescriptor[], draft: DraftValue): Record<string, string> {
   const errors: Record<string, string> = {};
+
   for (const field of fields) {
     if (field.required) {
       const v = draft[field.key];
+
       if (v === "" || v === undefined || v === null) {
         errors[field.key] = "required";
         continue;
@@ -728,8 +768,10 @@ function validateDraft(fields: FieldDescriptor[], draft: DraftValue): Record<str
 
     if (field.type === "number") {
       const v = draft[field.key];
+
       if (v === "" || v === undefined) continue;
       const n = Number(v);
+
       if (Number.isNaN(n)) {
         errors[field.key] = "not a valid number";
         continue;
@@ -739,6 +781,7 @@ function validateDraft(fields: FieldDescriptor[], draft: DraftValue): Record<str
         continue;
       }
       const rangeError = numberRangeError(n, field);
+
       if (rangeError) {
         errors[field.key] = rangeError;
         continue;
@@ -746,18 +789,22 @@ function validateDraft(fields: FieldDescriptor[], draft: DraftValue): Record<str
       if (field.multipleOf != null && field.multipleOf !== 0) {
         const remainder = Math.abs(n % field.multipleOf);
         const epsilon = 1e-9;
+
         if (remainder > epsilon && Math.abs(remainder - Math.abs(field.multipleOf)) > epsilon) {
           errors[field.key] = `must be a multiple of ${field.multipleOf}`;
         }
       }
     } else if (field.type === "oneOf") {
       const v = draft[field.key];
+
       if (v !== "" && v !== undefined) {
         const valid = field.options.some((o) => String(o.value) === String(v));
+
         if (!valid) errors[field.key] = "not a valid option";
       }
     } else if (field.type === "string") {
       const v = draft[field.key];
+
       if (typeof v === "string") {
         if (field.minLength != null && v.length > 0 && v.length < field.minLength) {
           errors[field.key] = `minimum ${field.minLength} characters`;
@@ -769,6 +816,7 @@ function validateDraft(fields: FieldDescriptor[], draft: DraftValue): Record<str
       }
     } else if (field.type === "unknown") {
       const v = draft[field.key];
+
       if (typeof v === "string" && v.trim()) {
         try {
           JSON.parse(v);
@@ -791,6 +839,7 @@ function renderField(
 ) {
   const error = errors[field.key];
   const effectiveField = formDisabled ? ({ ...field, readOnly: true } as FieldDescriptor) : field;
+
   switch (effectiveField.type) {
     case "boolean":
       return (
@@ -834,7 +883,7 @@ function renderField(
       return (
         <UnknownFieldComponent
           field={effectiveField}
-          value={jsonFieldText(draft[effectiveField.key])}
+          value={String(draft[effectiveField.key] ?? "")}
           onChange={(v) => updateField(effectiveField.key, v)}
           error={error}
         />
@@ -906,21 +955,103 @@ export function sectionTitle(fields: FieldDescriptor[], groupTitle: string): Rea
   );
 }
 
-export function SchemaSections({
-  sections,
-  draft,
-  updateField,
-  errors,
-  onSubmitEditing,
-  disabled,
-}: {
+type SchemaFormContextValue = {
+  fields: FieldDescriptor[];
   sections: SchemaSection[];
+  value: JsonObject | undefined;
   draft: DraftValue;
   updateField: (key: string, v: unknown) => void;
   errors: Record<string, string>;
-  onSubmitEditing?: () => void;
+  visibleErrors: Record<string, string>;
+  setSubmitted: (submitted: boolean) => void;
+  disabled: boolean;
+  sending: boolean;
+  setSending: (sending: boolean) => void;
+  submitFromField: () => void;
+  registerSubmit: (submit: (() => void) | undefined) => void;
+};
+
+const SchemaFormContext = createContext<SchemaFormContextValue | null>(null);
+
+function useSchemaForm() {
+  const context = use(SchemaFormContext);
+
+  if (!context) throw new Error("SchemaForm parts must be rendered inside a SchemaForm");
+
+  return context;
+}
+
+export function SchemaForm({
+  schema,
+  value,
+  disabled = false,
+  className,
+  children,
+}: {
+  schema: JsonObject;
+  value: JsonObject | undefined;
   disabled?: boolean;
+  className?: string;
+  children: ReactNode;
 }) {
+  const { parsed, sections, draft, updateField, errors, visibleErrors, setSubmitted } =
+    useSchemaDraft(schema, value);
+  const [sending, setSending] = useState(false);
+
+  // The actions own submitting. A form without them ignores Enter.
+  const submitRef = useRef<(() => void) | undefined>(undefined);
+  const submitFromField = useCallback(() => submitRef.current?.(), []);
+
+  const registerSubmit = useCallback((submit: (() => void) | undefined) => {
+    submitRef.current = submit;
+  }, []);
+
+  const context = useMemo(
+    () => ({
+      fields: parsed.fields,
+      sections,
+      value,
+      draft,
+      updateField,
+      errors,
+      visibleErrors,
+      setSubmitted,
+      disabled,
+      sending,
+      setSending,
+      submitFromField,
+      registerSubmit,
+    }),
+    [
+      parsed.fields,
+      sections,
+      value,
+      draft,
+      updateField,
+      errors,
+      visibleErrors,
+      setSubmitted,
+      disabled,
+      sending,
+      submitFromField,
+      registerSubmit,
+    ],
+  );
+
+  if (parsed.fields.length === 0) return null;
+
+  return (
+    <SchemaFormContext value={context}>
+      <View className={cn("px-4 py-2", className)}>{children}</View>
+    </SchemaFormContext>
+  );
+}
+
+export function SchemaFormFields({ className }: { className?: string }) {
+  const { sections, draft, updateField, visibleErrors, disabled, sending, submitFromField } =
+    useSchemaForm();
+  const onSubmitEditing = Platform.OS === "web" ? submitFromField : undefined;
+
   // field and group keys share one value space, so prefix them apart
   const items = sections.flatMap((section) =>
     section.group
@@ -941,30 +1072,33 @@ export function SchemaSections({
   );
 
   return (
-    <Accordion
-      type="multiple"
-      defaultValue={items.filter((item) => item.open).map((item) => item.value)}
-    >
-      {items.map((item) => (
-        <AccordionItem key={item.value} value={item.value}>
-          <AccordionTrigger>
-            <AccordionIndicator />
-            <AccordionTitle>{item.title}</AccordionTitle>
-          </AccordionTrigger>
-          <AccordionContent>
-            <SchemaFieldList
-              fields={item.fields}
-              draft={draft}
-              updateField={updateField}
-              errors={errors}
-              onSubmitEditing={onSubmitEditing}
-              disabled={disabled}
-              titled
-            />
-          </AccordionContent>
-        </AccordionItem>
-      ))}
-    </Accordion>
+    <FieldGroup>
+      <Accordion
+        type="multiple"
+        defaultValue={items.filter((item) => item.open).map((item) => item.value)}
+        className={className}
+      >
+        {items.map((item) => (
+          <AccordionItem key={item.value} value={item.value}>
+            <AccordionTrigger>
+              <AccordionIndicator />
+              <AccordionTitle>{item.title}</AccordionTitle>
+            </AccordionTrigger>
+            <AccordionContent>
+              <SchemaFieldList
+                fields={item.fields}
+                draft={draft}
+                updateField={updateField}
+                errors={visibleErrors}
+                onSubmitEditing={onSubmitEditing}
+                disabled={disabled || sending}
+                titled
+              />
+            </AccordionContent>
+          </AccordionItem>
+        ))}
+      </Accordion>
+    </FieldGroup>
   );
 }
 
@@ -976,7 +1110,14 @@ export function useSchemaDraft(schema: JsonObject, value: JsonObject | undefined
   const parsed = useMemo(() => parseJsonSchema(schema), [schema]);
   const sections = useMemo(() => groupAndSort(parsed.fields, parsed.groups), [parsed]);
   const [edits, setEdits] = useState<DraftValue>({});
+  const [lastValue, setLastValue] = useState(value);
   const [submitted, setSubmitted] = useState(false);
+
+  // the push reply can arrive before the stream brings the new value, so edits stay until the value matches
+  if (value !== lastValue) {
+    setLastValue(value);
+    setEdits(keptEdits(parsed.fields, edits, lastValue, value));
+  }
 
   const draft = useMemo(
     () => ({ ...buildInitialDraft(parsed.fields, value), ...edits }),
@@ -987,16 +1128,12 @@ export function useSchemaDraft(schema: JsonObject, value: JsonObject | undefined
     setEdits((prev) => ({ ...prev, [key]: v }));
   }, []);
 
-  const clearEdits = useCallback(() => {
-    setEdits({});
-    setSubmitted(false);
-  }, []);
-
-  const errors = validateDraft(parsed.fields, draft);
+  const errors = useMemo(() => validateDraft(parsed.fields, draft), [parsed.fields, draft]);
 
   const visibleErrors = useMemo(() => {
     if (submitted) return errors;
     const visible: Record<string, string> = {};
+
     for (const [key, error] of Object.entries(errors)) {
       // A stored value that is out of range disables Save before the operator
       // touches anything, so show that error immediately. An empty field waits
@@ -1018,7 +1155,6 @@ export function useSchemaDraft(schema: JsonObject, value: JsonObject | undefined
     errors,
     visibleErrors,
     setSubmitted,
-    clearEdits,
   };
 }
 
@@ -1031,10 +1167,13 @@ export function useDangerousConfirm(
   const [dangerousConfirm, setDangerousConfirm] = useState<{ message: string } | null>(null);
 
   const submit = async () => {
+    void KeyboardController.dismiss();
+
     const dangerousField = getDangerousChanges(fields, draft, value);
 
     if (dangerousField) {
       setDangerousConfirm({ message: dangerousField.confirm! });
+
       return;
     }
 
@@ -1059,60 +1198,59 @@ export function useDangerousConfirm(
   return { submit, dialog };
 }
 
-export function SchemaForm({
-  schema,
-  value,
+export function SchemaFormActions({
   onSubmit,
   onRemove,
   isPending,
   isConfigured,
-  extraActions,
-  submitStatus,
-  disabled,
+  layout = "stack",
+  className,
 }: {
-  schema: JsonObject;
-  value: JsonObject | undefined;
   onSubmit: (value: JsonObject) => Promise<boolean>;
   onRemove?: () => void;
   isPending: boolean;
   isConfigured: boolean;
-  extraActions?: ReactNode;
-  submitStatus?: ReactNode;
-  disabled?: boolean;
+  layout?: "stack" | "row";
+  className?: string;
 }) {
-  const submitRef = useRef<() => void>(() => {});
-
-  const { parsed, sections, draft, updateField, errors, visibleErrors, setSubmitted, clearEdits } =
-    useSchemaDraft(schema, value);
-
+  const {
+    fields,
+    value,
+    draft,
+    errors,
+    setSubmitted,
+    disabled,
+    sending,
+    setSending,
+    registerSubmit,
+  } = useSchemaForm();
   const [removeOpen, setRemoveOpen] = useState(false);
-  const [sending, setSending] = useState(false);
 
   const save = async (config: JsonObject) => {
     setSending(true);
-    const accepted = await onSubmit(config);
+
+    let accepted = false;
+
+    try {
+      accepted = await onSubmit(config);
+    } catch (err) {
+      toastPushFailure(err);
+    }
+
     setSending(false);
 
-    if (accepted) clearEdits();
+    if (accepted) setSubmitted(false);
 
     return accepted;
   };
 
-  const { submit, dialog: dangerousDialog } = useDangerousConfirm(
-    parsed.fields,
-    draft,
-    value,
-    save,
-  );
+  const { submit, dialog: dangerousDialog } = useDangerousConfirm(fields, draft, value, save);
 
-  const dirty = isDirty(parsed.fields, draft, value);
+  const dirty = isDirty(fields, draft, value);
   const hasErrors = Object.keys(errors).length > 0;
   const enabled = (dirty || !isConfigured) && !hasErrors && !disabled && !sending && !isPending;
 
   const submitLabel = isConfigured ? "Save configuration" : "Apply configuration";
-
-  const submitOnEnter = Platform.OS === "web";
-  const submitFromField = submitOnEnter ? () => submitRef.current() : undefined;
 
   const handleSubmit = async () => {
     setSubmitted(true);
@@ -1122,64 +1260,61 @@ export function SchemaForm({
     await submit();
   };
 
-  submitRef.current = handleSubmit;
+  useEffect(() => {
+    registerSubmit(() => void handleSubmit());
 
-  if (parsed.fields.length === 0) return null;
+    return () => registerSubmit(undefined);
+  });
+
+  const row = layout === "row";
+
+  const saveButton = (
+    <ControlButton
+      key="save"
+      onPress={handleSubmit}
+      label={submitLabel}
+      variant={enabled ? "success" : "default"}
+      disabled={!enabled}
+      loading={isPending}
+      size="lg"
+      fullWidth={!row}
+      labelClassName="font-mono text-xs font-semibold uppercase"
+      className={row ? "flex-1" : undefined}
+      accessibilityLabel={submitLabel}
+    />
+  );
+
+  const removeButton = onRemove && isConfigured && (
+    <ControlButton
+      key="remove"
+      onPress={() => setRemoveOpen(true)}
+      label="Remove configuration"
+      hoverVariant="destructive"
+      disabled={isPending}
+      size="lg"
+      fullWidth={!row}
+      labelClassName="font-mono text-xs font-semibold uppercase"
+      className={row ? "flex-1" : undefined}
+      accessibilityLabel="Remove configuration"
+    />
+  );
 
   return (
-    <View className="px-4 py-2">
-      <SchemaSections
-        sections={sections}
-        draft={draft}
-        updateField={updateField}
-        errors={visibleErrors}
-        onSubmitEditing={submitFromField}
-        disabled={disabled || sending}
-      />
-
-      {extraActions}
-
-      {submitStatus}
-
-      <ControlButton
-        onPress={handleSubmit}
-        label={submitLabel}
-        variant={enabled ? "success" : "default"}
-        disabled={!enabled}
-        loading={isPending}
-        size="lg"
-        fullWidth
-        labelClassName="font-mono text-xs font-semibold uppercase"
-        className="mt-3"
-        accessibilityLabel={submitLabel}
-      />
-
+    <View className={cn(row ? "flex-row gap-2" : "mt-3 gap-2", className)}>
+      {row ? [removeButton, saveButton] : [saveButton, removeButton]}
       {onRemove && isConfigured && (
-        <>
-          <ControlButton
-            onPress={() => setRemoveOpen(true)}
-            label="Remove configuration"
-            hoverVariant="destructive"
-            disabled={isPending}
-            size="lg"
-            fullWidth
-            labelClassName="font-mono text-xs font-semibold uppercase"
-            className="mt-2"
-            accessibilityLabel="Remove configuration"
-          />
-          <ConfirmDialog
-            visible={removeOpen}
-            title="Remove configuration"
-            message="The device will return to its defaults."
-            confirmLabel="Remove"
-            destructive
-            onCancel={() => setRemoveOpen(false)}
-            onConfirm={() => {
-              setRemoveOpen(false);
-              onRemove();
-            }}
-          />
-        </>
+        <ConfirmDialog
+          visible={removeOpen}
+          title="Remove configuration"
+          message="The device will return to its defaults."
+          confirmLabel="Remove"
+          destructive
+          onCancel={() => setRemoveOpen(false)}
+          onConfirm={() => {
+            setRemoveOpen(false);
+            onRemove();
+          }}
+        />
       )}
       {dangerousDialog}
     </View>

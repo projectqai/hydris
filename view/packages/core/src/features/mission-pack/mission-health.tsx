@@ -1,5 +1,3 @@
-"use no memo";
-
 import { timestampFromMs } from "@bufbuild/protobuf/wkt";
 import {
   Accordion,
@@ -10,22 +8,24 @@ import {
   AccordionTitle,
   AccordionTrigger,
 } from "@hydris/ui/accordion";
+import { PaletteFooter } from "@hydris/ui/command-palette/palette-footer";
 import { ControlButton } from "@hydris/ui/controls";
 import { Empty, EmptyDescription, EmptyMedia, EmptyTitle } from "@hydris/ui/empty-state";
 import type { StateSeverity } from "@hydris/ui/lib/severity";
 import { SEVERITY_TEXT } from "@hydris/ui/lib/severity";
 import type { Entity } from "@projectqai/proto/world";
-import { ListTree } from "lucide-react-native";
+import { ListTree, ServerOff } from "lucide-react-native";
 import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
 import { Text, View } from "react-native";
 import { useShallow } from "zustand/react/shallow";
 
+import { errorMessage } from "../../lib/api/error-message";
 import type { Timestamp } from "../../lib/api/use-track-utils";
 import { formatTime } from "../../lib/api/use-track-utils";
 import { worldClient } from "../../lib/api/world-client";
 import { ErrorNotice } from "../aware/components/error-notice";
-import { useEntityStore } from "../aware/store/entity-store";
+import { selectIsConnected, useEntityStore } from "../aware/store/entity-store";
 import { useVersion } from "../aware/store/version-store";
 import { MissionHeaderStatus } from "../mission/components/mission-header-status";
 import { isRaised } from "../mission/provider-state";
@@ -86,8 +86,8 @@ function IdItem({ id }: { id: string }) {
   );
 }
 
-// fetches on mount, so only mount it when the section is expanded.
-// list is live world state; the header count is the pack count, so they differ.
+// Fetches on mount, so mount it only when the section is expanded.
+// The list is live world state and the header count is the pack count, so the two can differ.
 function EntityList({ onResult }: { onResult: (result: LiveEntities | null) => void }) {
   const [ids, setIds] = useState<string[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -105,11 +105,12 @@ function EntityList({ onResult }: { onResult: (result: LiveEntities | null) => v
       .catch((err) => {
         if (cancelled) return;
 
-        const message = err instanceof Error ? err.message : "Failed to load entities";
+        const message = errorMessage(err) || "Failed to load entities";
 
         setError(message);
         onResult({ error: message });
       });
+
     return () => {
       cancelled = true;
     };
@@ -120,8 +121,10 @@ function EntityList({ onResult }: { onResult: (result: LiveEntities | null) => v
   if (ids === null) {
     return <Text className="text-muted-foreground font-mono text-xs">Loading…</Text>;
   }
+
   const MAX = 200;
   const overflow = ids.length - MAX;
+
   return (
     <>
       {ids.slice(0, MAX).map((id) => (
@@ -154,7 +157,9 @@ function EntitiesSection({ count }: { count: number }) {
 
 function SourceRow({ entity }: { entity: Entity }) {
   const row = useEntityStore(
-    useShallow((s) => getSourceRow(entity, selectDeviceGroups(s), s.entities, s.isConnected)),
+    useShallow((s) =>
+      getSourceRow(entity, selectDeviceGroups(s), s.entities, selectIsConnected(s)),
+    ),
   );
 
   const { name, error } = row;
@@ -174,7 +179,7 @@ function SourcesSectionRows({ section }: { section: SourcesSection }) {
   const state = useGroupsState(section.getState);
 
   const entities = useEntityStore(
-    useShallow((s) => section.getEntities(selectDeviceGroups(s), s.entities, s.isConnected)),
+    useShallow((s) => section.getEntities(selectDeviceGroups(s), s.entities, selectIsConnected(s))),
   );
 
   if (!state) return null;
@@ -194,7 +199,7 @@ function SourcesSectionRows({ section }: { section: SourcesSection }) {
 }
 
 export function MissionDoneFooter({ onDone }: { onDone: () => void }) {
-  const hasMission = useMissionHealthStore((s) => s.mission != null);
+  const hasMission = useMissionHealthStore((s) => s.status.kind === "loaded");
   const sources = useSourcesState();
 
   if (!hasMission) return null;
@@ -202,7 +207,7 @@ export function MissionDoneFooter({ onDone }: { onDone: () => void }) {
   const { label, variant } = getDoneAction(sources);
 
   return (
-    <View className="border-foreground/8 border-t px-4 py-3">
+    <PaletteFooter>
       <ControlButton
         onPress={onDone}
         label={label}
@@ -211,21 +216,43 @@ export function MissionDoneFooter({ onDone }: { onDone: () => void }) {
         fullWidth
         labelClassName="font-mono text-xs font-semibold uppercase"
       />
-    </View>
+    </PaletteFooter>
   );
 }
 
 export function MissionHealth() {
-  const mission = useMissionHealthStore((s) => s.mission);
-  const fetchHealth = useMissionHealthStore((s) => s.fetch);
+  const status = useMissionHealthStore((s) => s.status);
+  const refreshHealth = useMissionHealthStore((s) => s.refresh);
   const currentVersion = useVersion() ?? "";
   const sourceKinds = useReportedSourceKinds();
 
   useEffect(() => {
-    fetchHealth();
-  }, [fetchHealth]);
+    void refreshHealth();
+  }, [refreshHealth]);
 
-  if (!mission) {
+  if (status.kind === "loading") {
+    return (
+      <Empty>
+        <EmptyMedia icon={ListTree} />
+        <EmptyTitle>Loading mission…</EmptyTitle>
+      </Empty>
+    );
+  }
+
+  if (status.kind === "unreachable") {
+    return (
+      <Empty>
+        <EmptyMedia icon={ServerOff} />
+        <EmptyTitle>Engine not reachable</EmptyTitle>
+        <EmptyDescription>
+          Mission status cannot be loaded. Check the connection to the engine, then reopen this
+          view.
+        </EmptyDescription>
+      </Empty>
+    );
+  }
+
+  if (status.kind === "none") {
     return (
       <Empty>
         <EmptyMedia icon={ListTree} />
@@ -235,7 +262,7 @@ export function MissionHealth() {
     );
   }
 
-  const health = computeStatic(mission, currentVersion);
+  const health = computeStatic(status.mission, currentVersion);
 
   return (
     <View className="gap-2 p-2">

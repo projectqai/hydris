@@ -1,8 +1,7 @@
-"use no memo";
-
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useKeyboardShortcut } from "../keyboard";
+import { isScrollTarget, type ScrollTarget } from "./scroll-target";
 import { focusedControlOwnsEnter } from "./use-list-nav";
 
 function stepGrid(
@@ -44,7 +43,7 @@ export function useKeyedListNav<T extends { key: string }>({
   const shortcut = { priority: 200, yieldToFocus };
 
   const [highlightedKey, setHighlightedKey] = useState<string | null>(null);
-  const highlightedElRef = useRef<HTMLElement | null>(null);
+  const highlightedElRef = useRef<ScrollTarget | null>(null);
 
   const selectable = useMemo(
     () => rows.flatMap((row, i) => (!isSelectable || isSelectable(row) ? [i] : [])),
@@ -64,12 +63,12 @@ export function useKeyedListNav<T extends { key: string }>({
   }, [rows, highlightedKey, isGrid, selectable, fallbackKey]);
 
   const setHighlightedEl = useCallback((node: unknown) => {
-    highlightedElRef.current = node as HTMLElement | null;
+    highlightedElRef.current = isScrollTarget(node) ? node : null;
   }, []);
 
   useEffect(() => {
     if (highlightedIndex >= 0) {
-      highlightedElRef.current?.scrollIntoView?.({ block: "nearest" });
+      highlightedElRef.current?.scrollIntoView({ block: "nearest" });
     }
   }, [highlightedIndex]);
 

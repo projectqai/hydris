@@ -1,6 +1,7 @@
 // Package missionpkg defines the mission pack archive format: a zip containing
 // world.yaml, index.json, optional logs.txt, and optional artifacts/<id>
-// entries. Index fields are all optional. Consumers branch on presence or
+// entries. Diagnostic packs carry the same entries as attachments of one MCAP
+// file, together with the node's recorded history (see mcap.go). Index fields are all optional. Consumers branch on presence or
 // absence.
 package missionpkg
 

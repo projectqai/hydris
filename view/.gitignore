@@ -23,6 +23,7 @@ apps/app/lib/api/generated/
 # Platform builds
 android
 !packages/hydris-engine/android
+!packages/clip-view/android
 
 # macOS
 .DS_Store

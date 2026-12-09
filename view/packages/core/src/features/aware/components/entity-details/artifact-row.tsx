@@ -8,6 +8,7 @@ import {
 import { ControlButton } from "@hydris/ui/controls";
 import { Empty, EmptyContent, EmptyMedia, EmptyTitle } from "@hydris/ui/empty-state";
 import { InfoRow } from "@hydris/ui/info-row";
+import { toast } from "@hydris/ui/lib/sonner";
 import { useThemeColors } from "@hydris/ui/lib/theme";
 import { truncateMiddle } from "@hydris/ui/lib/utils";
 import { AudioPlayer } from "@hydris/ui/media/audio-player";
@@ -24,20 +25,23 @@ import {
   Video,
 } from "lucide-react-native";
 import { useCallback, useState } from "react";
-import { Platform, Text, View } from "react-native";
+import { Text, View } from "react-native";
 
+import { errorMessage } from "../../../../lib/api/error-message";
 import { baseUrl } from "../../../../lib/api/world-client";
-import { downloadFromEndpoint } from "../../../../lib/download";
-import { toast } from "../../../../lib/sonner";
-import { formatBytes } from "../../../mission-pack/mission-health-compute";
+import { DownloadDismissed, streamDownload } from "../../../../lib/download";
+import { formatBytes } from "../../../../lib/format-bytes";
+import { useEntityStore } from "../../store/entity-store";
+import { artifactPath } from "./artifact-path";
 import { ItemContent, ItemDescription, ItemMedia, ItemTitle } from "./item";
 
 export type ArtifactResolution =
   | { status: "loading" }
+  | { status: "notRecorded" }
   | { status: "failed"; retrying?: boolean; onRetry: () => void };
 
 type ArtifactRowProps = {
-  entity: Pick<Entity, "id" | "label" | "artifact">;
+  entity: Pick<Entity, "id" | "label" | "artifact" | "lifetime" | "audio">;
   resolution?: ArtifactResolution;
   expanded: boolean;
   playing: boolean;
@@ -67,6 +71,7 @@ export function ArtifactRow({
 }: ArtifactRowProps) {
   const t = useThemeColors();
   const artifact = entity.artifact;
+  const showingHistory = useEntityStore((s) => s.historyAt !== null);
   const [retryKey, setRetryKey] = useState(0);
   const [downloading, setDownloading] = useState(false);
 
@@ -74,23 +79,29 @@ export function ArtifactRow({
     () => onTogglePlayback(entity.id),
     [entity.id, onTogglePlayback],
   );
+
   const handlePositionCommit = useCallback(
     (position: number) => onPositionCommit(entity.id, position),
     [entity.id, onPositionCommit],
   );
+
   const handlePlaybackStopped = useCallback(
     (position: number) => onPlaybackStopped(entity.id, position),
     [entity.id, onPlaybackStopped],
   );
+
   const handleError = useCallback(
     (message: string) => onError(entity.id, message),
     [entity.id, onError],
   );
+
   const handleLoad = useCallback(() => onClearError(entity.id), [entity.id, onClearError]);
+
   const handleRetry = useCallback(() => {
     onClearError(entity.id);
     setRetryKey((key) => key + 1);
   }, [entity.id, onClearError]);
+
   const handleAudioRetry = useCallback(() => {
     onClearError(entity.id);
     setRetryKey((key) => key + 1);
@@ -100,42 +111,52 @@ export function ArtifactRow({
   const contentType = artifact?.contentType ?? "";
   const name = entity.label || entity.id;
   const size = artifact?.sizeBytes === undefined ? null : formatBytes(Number(artifact.sizeBytes));
+
   const metadata =
     resolution?.status === "loading" ? "Loading…" : [contentType, size].filter(Boolean).join(" · ");
-  const url = `${baseUrl}/artifacts/${encodeURIComponent(entity.id)}`;
-  const loadUrl = retryKey === 0 ? url : `${url}?_t=${retryKey}`;
+
   const isAudio = contentType.startsWith("audio/");
+  const url = `${baseUrl}${artifactPath(entity, showingHistory, false)}`;
+  const playUrl = `${baseUrl}${artifactPath(entity, showingHistory, isAudio)}`;
+  const loadUrl =
+    retryKey === 0 ? playUrl : `${playUrl}${playUrl.includes("?") ? "&" : "?"}_t=${retryKey}`;
   const isImage = contentType.startsWith("image/");
   const isVideo = contentType.startsWith("video/");
   const KindIcon = isImage ? ImageIcon : isVideo ? Video : isAudio ? AudioLines : FileText;
   const missingContentType = artifact !== undefined && contentType.length === 0;
+
   const loadError =
     resolution?.status === "failed"
       ? "Artifact could not be loaded"
       : (error ?? (missingContentType ? "Artifact content type is missing" : null));
+
   const failed = loadError !== null;
+
   const downloadArtifact = async () => {
     if (!artifact) return;
+
     setDownloading(true);
+
     try {
-      await downloadFromEndpoint({
+      const res = await streamDownload({
         url,
-        method: "GET",
         mimeType: contentType,
         parentFolder: "Hydris-Artifacts",
         fallbackFilename: entity.id,
       });
-      toast.info(
-        Platform.OS === "web" ? "Sent to downloads" : "Saved to Downloads/Hydris-Artifacts",
-      );
+
+      toast.info(res.kind === "browser" ? "Sent to downloads" : `Saved as ${res.name}`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Download failed");
+      if (err instanceof DownloadDismissed) return;
+
+      toast.error(errorMessage(err) || "Download failed");
     } finally {
       setDownloading(false);
     }
   };
 
   const retrying = resolution?.status === "failed" && resolution.retrying === true;
+
   const failureAction =
     resolution?.status === "failed"
       ? { label: "Retry", onPress: resolution.onRetry }
@@ -176,6 +197,10 @@ export function ArtifactRow({
           {resolution?.status === "loading" ? (
             <Empty variant="small">
               <EmptyTitle>Loading artifact…</EmptyTitle>
+            </Empty>
+          ) : resolution?.status === "notRecorded" ? (
+            <Empty variant="small">
+              <EmptyTitle>Not in this recorded instant</EmptyTitle>
             </Empty>
           ) : loadError ? (
             <Empty variant="small">

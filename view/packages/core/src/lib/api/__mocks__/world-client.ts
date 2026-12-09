@@ -30,3 +30,30 @@ export const worldClient = {
   loadMission: rejecting("loadMission"),
   timeSync: rejecting("timeSync"),
 } satisfies Client;
+
+type History = typeof real.historyClient;
+
+function rejectingHistory(method: keyof History) {
+  return fn(() =>
+    Promise.reject(new Error(`historyClient.${method} called from a story`)),
+  ).mockName(`historyClient.${method}`);
+}
+
+function streamingHistory(method: keyof History) {
+  return fn(() => ({
+    [Symbol.asyncIterator]: () => ({
+      next: () => Promise.reject(new Error(`historyClient.${method} called from a story`)),
+    }),
+  })).mockName(`historyClient.${method}`);
+}
+
+// SAFETY: these are the history methods the app calls. A story that calls another one fails on
+// undefined.
+export const historyClient = {
+  range: rejectingHistory("range"),
+  lanes: rejectingHistory("lanes"),
+  histogram: rejectingHistory("histogram"),
+  clear: rejectingHistory("clear"),
+  readStream: streamingHistory("readStream"),
+  replay: streamingHistory("replay"),
+} as unknown as History;

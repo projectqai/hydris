@@ -1,5 +1,3 @@
-"use no memo";
-
 import { ActionButton } from "@hydris/ui/action-button";
 import { Empty, EmptyDescription, EmptyMedia, EmptyTitle } from "@hydris/ui/empty-state";
 import {
@@ -22,7 +20,7 @@ import {
   X,
 } from "lucide-react-native";
 import { useCallback, useContext } from "react";
-import { Platform, Pressable, Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import Animated, {
   interpolate,
   useAnimatedStyle,
@@ -32,17 +30,15 @@ import Animated, {
 } from "react-native-reanimated";
 
 import { getEntityName } from "../../../../lib/api/use-track-utils";
-import { baseUrl } from "../../../../lib/api/world-client";
 import { SensorPane } from "../../../sensors/components/sensor-pane";
 import { COLLAPSE_FADE_START, SIZE_COLLAPSE_FADE, SIZE_COLLAPSED, Z } from "../../constants";
-import { COMPONENT_LABELS, COMPONENT_REGISTRY } from "../../layouts";
+import { COMPONENT_COLLAPSE_SIZES, COMPONENT_LABELS, COMPONENT_REGISTRY } from "../../layouts";
 import { PaneEntityProvider, usePaneEntity } from "../../pane-entity-context";
 import { useEntityStore } from "../../store/entity-store";
 import { CameraPanOverlay } from "../video-stream/camera-pan-overlay";
-import { canEmbedFullscreen, toEmbedUrl } from "../video-stream/embed-providers";
-import { IframeStream } from "../video-stream/iframe-stream";
-import { resolveStreamUrl } from "../video-stream/resolve-stream-url";
+import { useCameraFeeds } from "../video-stream/use-camera-feeds";
 import { VideoStream } from "../video-stream/video-stream";
+import { EmbedPane } from "./embed-pane";
 import { paneEntityMeta } from "./pane-entity";
 import { PinButton } from "./pane-pin-button";
 
@@ -82,11 +78,10 @@ function UnknownWidget({ id }: { id: string }) {
 
 function CameraPane({ entityId }: { entityId?: string }) {
   const t = useThemeColors();
-  const { onPin } = usePaneEntity();
+  const { onPin, collapsed } = usePaneEntity();
   const entity = useEntityStore((s) => (entityId ? s.entities.get(entityId) : undefined));
   const name = entity ? getEntityName(entity) : undefined;
-  const stream = entity?.camera?.streams?.[0];
-  const resolved = stream && entityId ? resolveStreamUrl(stream, entityId, 0) : null;
+  const feed = useCameraFeeds(entity)[0];
   const { scale, onLayout } = useMeasuredScale();
 
   if (!entityId) {
@@ -116,7 +111,7 @@ function CameraPane({ entityId }: { entityId?: string }) {
     </View>
   ) : null;
 
-  if (!resolved) {
+  if (!feed) {
     return (
       <View
         onLayout={onLayout}
@@ -135,40 +130,17 @@ function CameraPane({ entityId }: { entityId?: string }) {
   return (
     <View onLayout={onLayout} className="flex-1 bg-black">
       <CameraPanOverlay camera={entity}>
-        <VideoStream
-          url={resolved.url}
-          protocol={resolved.protocol}
-          objectFit="contain"
-          cameraEntityId={entityId}
-        />
+        {!collapsed && (
+          <VideoStream
+            entityId={feed.entityId ?? entityId}
+            component={feed.entityId ? feed.component : undefined}
+            embedUrl={feed.embedUrl}
+            objectFit="contain"
+            cameraEntityId={entityId}
+          />
+        )}
       </CameraPanOverlay>
       {pin}
-    </View>
-  );
-}
-
-function IframePane({ url }: { url: string }) {
-  const t = useThemeColors();
-  const embedUrl = toEmbedUrl(url);
-
-  if (Platform.OS === "web") {
-    return (
-      <View className="flex-1" style={{ backgroundColor: t.background }}>
-        <iframe
-          src={embedUrl}
-          style={{ width: "100%", height: "100%", border: "none" }}
-          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-          allowFullScreen={canEmbedFullscreen(url, baseUrl)}
-          title="Embedded content"
-        />
-      </View>
-    );
-  }
-
-  // Native: IframeStream calls toEmbedUrl internally, pass raw URL
-  return (
-    <View className="flex-1" style={{ backgroundColor: t.background }}>
-      <IframeStream url={url} />
     </View>
   );
 }
@@ -222,23 +194,37 @@ export function PaneShell({
     transform: [{ translateY: interpolate(customizeProgress.value, [0.3, 1], [-12, 0], "clamp") }],
   }));
 
+  const collapseSizes =
+    (content.type === "component" && COMPONENT_COLLAPSE_SIZES[content.componentId]) || null;
+  const sizeCollapsed = collapseSizes?.collapsed ?? SIZE_COLLAPSED;
+  const sizeCollapseFade = collapseSizes?.fade ?? SIZE_COLLAPSE_FADE;
+  const collapseFadeRatio = collapseSizes?.fadeRatio ?? COLLAPSE_FADE_START;
   const ratioCollapseProgress = useDerivedValue(() => {
     if (!splitCtx) return 0;
     const r = splitCtx.ratio.value;
     const paneRatio = splitCtx.position === "first" ? r : 1 - r;
     const cr = splitCtx.collapsedRatio.value;
-    return interpolate(paneRatio, [cr, COLLAPSE_FADE_START], [1, 0], "clamp");
+
+    return interpolate(
+      paneRatio,
+      [Math.min(cr, collapseFadeRatio - 0.001), collapseFadeRatio],
+      [1, 0],
+      "clamp",
+    );
   });
 
   const sizeCollapseProgress = useDerivedValue(() => {
     const minDim = Math.min(paneWidth.value, paneHeight.value);
+
     if (minDim <= 0) return 0;
-    return interpolate(minDim, [SIZE_COLLAPSED, SIZE_COLLAPSE_FADE], [1, 0], "clamp");
+    return interpolate(minDim, [sizeCollapsed, sizeCollapseFade], [1, 0], "clamp");
   });
 
   const collapseProgress = useDerivedValue(() =>
     Math.max(ratioCollapseProgress.value, sizeCollapseProgress.value),
   );
+
+  const collapsed = splitCtx?.collapsed ?? false;
 
   const isHCollapse = useDerivedValue(() => {
     if (
@@ -271,9 +257,11 @@ export function PaneShell({
 
   const handleExpand = useCallback(() => {
     let ctx: typeof splitCtx = splitCtx;
+
     while (ctx) {
       const ratioValue = ctx.ratio.value;
       const paneRatio = ctx.position === "first" ? ratioValue : 1 - ratioValue;
+
       if (paneRatio < COLLAPSE_FADE_START) {
         ctx.ratio.value = withTiming(ctx.defaultRatio, { duration: 200 });
         onRatioChange(ctx.path, ctx.defaultRatio);
@@ -287,13 +275,14 @@ export function PaneShell({
   const renderContent = () => {
     if (content.type === "camera") return <CameraPane entityId={content.entityId} />;
     if (content.type === "sensor") return <SensorPane entityId={content.entityId} />;
-    if (content.type === "iframe") return <IframePane url={content.url} />;
+    if (content.type === "iframe") return <EmbedPane url={content.url} />;
     if (content.type === "empty") {
       if (content.missingWidgetId) return <UnknownWidget id={content.missingWidgetId} />;
       return null;
     }
     if (content.type === "component") {
       const Content = registry[content.componentId];
+
       if (!Content) return <UnknownWidget id={content.componentId} />;
       return <Content />;
     }
@@ -302,7 +291,9 @@ export function PaneShell({
 
   return (
     <Animated.View style={{ flex: 1, overflow: "hidden" }} onLayout={handleLayout}>
-      <Animated.View style={[headerStyle, { zIndex: Z.HEADER }]}>
+      {/* clipped: collapsed to no height outside customizing, its row would otherwise still lie,
+          invisible, over the top of the pane and take its clicks */}
+      <Animated.View style={[headerStyle, { zIndex: Z.HEADER, overflow: "hidden" }]}>
         <View
           className="border-surface-overlay/10 flex-row items-center justify-between border-b px-2 py-1.5"
           style={{ backgroundColor: t.paneHeaderBg }}
@@ -353,6 +344,7 @@ export function PaneShell({
         <PaneEntityProvider
           entityId={boundEntityId}
           onPin={entityMeta ? () => openEntityPicker(path, content) : undefined}
+          collapsed={collapsed}
         >
           <View className="flex-1">{renderContent()}</View>
         </PaneEntityProvider>
@@ -411,7 +403,7 @@ export function PaneShell({
         </Pressable>
       )}
 
-      {swapSourceId && swapSourceId !== id && (
+      {swapSourceId && swapSourceId !== id ? (
         <Pressable
           onPress={() => onSwapTarget(id)}
           aria-label={`Swap with ${paneLabel}`}
@@ -436,7 +428,7 @@ export function PaneShell({
             </Text>
           </View>
         </Pressable>
-      )}
+      ) : null}
     </Animated.View>
   );
 }

@@ -2,6 +2,7 @@ package mdns
 
 import (
 	"bytes"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -52,6 +53,10 @@ func multicastLoopbackWorks(t *testing.T) bool {
 func TestAdvertiseBrowse(t *testing.T) {
 	if testing.Short() {
 		t.Skip("multicast network test")
+	}
+	if runtime.GOOS == "darwin" {
+		// macOS: a write on some interfaces blocks its probe's send for good
+		t.Skip("multicast network test hangs on macOS")
 	}
 	if !multicastLoopbackWorks(t) {
 		t.Skip("multicast loopback unavailable (firewall or no multicast-capable interface)")

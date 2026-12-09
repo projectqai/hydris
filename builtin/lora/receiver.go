@@ -60,17 +60,25 @@ func decodeFrame(frame []byte) (port byte, rest []byte, ok bool) {
 }
 
 const (
+	gwmpVersion  = 0x02
 	gwmpPushData = 0x00
 	gwmpPushAck  = 0x01
 	gwmpPullData = 0x02
+	gwmpPullResp = 0x03
 	gwmpPullAck  = 0x04
+	gwmpTxAck    = 0x05
+	// gwmpSendFrame is not part of GWMP. A process on this host sends it with a frame after the header, and the
+	// instance transmits the frame.
+	gwmpSendFrame = 0x10
+	gwmpEUILen    = 8
 )
 
 type gwmpPacket struct {
 	version uint8
 	token   [2]byte
 	kind    uint8
-	body    []byte // JSON payload, for PUSH_DATA only
+	eui     [gwmpEUILen]byte // PUSH_DATA, PULL_DATA and TX_ACK
+	body    []byte           // JSON payload, for PUSH_DATA and TX_ACK
 }
 
 func parseGWMP(b []byte) (gwmpPacket, error) {
@@ -79,11 +87,15 @@ func parseGWMP(b []byte) (gwmpPacket, error) {
 	}
 	p := gwmpPacket{version: b[0], kind: b[3]}
 	copy(p.token[:], b[1:3])
-	if p.kind == gwmpPushData || p.kind == gwmpPullData {
+	if p.kind == gwmpPushData || p.kind == gwmpPullData || p.kind == gwmpTxAck {
 		if len(b) < 12 {
 			return gwmpPacket{}, fmt.Errorf("packet shorter than the GWMP gateway-EUI header: %d bytes", len(b))
 		}
+		copy(p.eui[:], b[4:12])
 		p.body = b[12:]
+	}
+	if p.kind == gwmpSendFrame {
+		p.body = b[4:]
 	}
 	return p, nil
 }
@@ -170,6 +182,11 @@ func runInstance(ctx context.Context, logger *slog.Logger, entity *pb.Entity, re
 	pushState(ctx, pb.DeviceState_DeviceStateActive)
 	ready()
 
+	var dl *downlink
+	if radio, ok := txRadioFrom(cfg); ok {
+		dl = &downlink{conn: conn, radio: radio, logger: logger}
+	}
+
 	var uplinksReceived atomic.Uint64
 	limiter := newPeerLimiter()
 	var dropped int
@@ -193,6 +210,9 @@ func runInstance(ctx context.Context, logger *slog.Logger, entity *pb.Entity, re
 			if _, err := conn.WriteTo(reply, raddr); err != nil {
 				logger.Warn("gwmp: ack failed", "peer", raddr, "kind", reply[3], "error", err)
 			}
+		}
+		if dl != nil {
+			dl.handle(pkt, raddr, time.Now())
 		}
 		if pkt.kind != gwmpPushData {
 			continue

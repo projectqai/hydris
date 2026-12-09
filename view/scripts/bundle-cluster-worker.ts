@@ -5,7 +5,7 @@ async function main() {
     throw new Error("Usage: bun run scripts/bundle-cluster-worker.ts [cluster|shape]");
   }
   for (const [directory, name, exportName] of [
-    ["layers", "cluster", "CLUSTER_WORKER_CODE"],
+    ["engine", "cluster", "CLUSTER_WORKER_CODE"],
     ["geometry", "shape", "SHAPE_WORKER_CODE"],
   ]) {
     if (selected !== undefined && name !== selected) continue;

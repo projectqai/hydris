@@ -4,6 +4,7 @@ import { createContext, useContext } from "react";
 type PaneEntity = {
   entityId?: string;
   onPin?: () => void;
+  collapsed?: boolean;
 };
 
 const PaneEntityContext = createContext<PaneEntity>({});
@@ -11,14 +12,13 @@ const PaneEntityContext = createContext<PaneEntity>({});
 export function PaneEntityProvider({
   entityId,
   onPin,
+  collapsed,
   children,
-}: {
-  entityId?: string;
-  onPin?: () => void;
-  children: ReactNode;
-}) {
+}: PaneEntity & { children: ReactNode }) {
   return (
-    <PaneEntityContext.Provider value={{ entityId, onPin }}>{children}</PaneEntityContext.Provider>
+    <PaneEntityContext.Provider value={{ entityId, onPin, collapsed }}>
+      {children}
+    </PaneEntityContext.Provider>
   );
 }
 

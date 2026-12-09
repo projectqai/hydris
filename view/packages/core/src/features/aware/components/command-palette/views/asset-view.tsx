@@ -1,5 +1,3 @@
-"use no memo";
-
 import { Badge, type BadgeVariant } from "@hydris/ui/badge";
 import type { PaletteAction } from "@hydris/ui/command-palette/palette-reducer";
 import { ControlButton } from "@hydris/ui/controls";
@@ -14,6 +12,7 @@ import { ScrollView, Text, View } from "react-native";
 
 import { useRunTaskable } from "../../../../../lib/api/use-run-task";
 import { getEntityName } from "../../../../../lib/api/use-track-utils";
+import { useNowSince } from "../../../../../lib/use-now-since";
 import {
   isCommissionPositionTaskable,
   useEntityTaskables,
@@ -79,7 +78,8 @@ function AssetDetail({ entity, dispatch }: { entity: Entity; dispatch: Dispatch<
   const headVariant = readinessVariant(readiness);
 
   const sharedTs = getSharedTimestamp(entity.metric?.metrics ?? []);
-  const metricsTimestamp = sharedTs ? formatRelativeTime(sharedTs) : undefined;
+  const now = useNowSince(sharedTs);
+  const metricsTimestamp = sharedTs ? formatRelativeTime(sharedTs, now) : undefined;
 
   return (
     <ScrollShadow size="sm" className="flex-1">

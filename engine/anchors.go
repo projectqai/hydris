@@ -4,10 +4,9 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	pb "github.com/projectqai/proto/go"
 	"log/slog"
 	"time"
-
-	pb "github.com/projectqai/proto/go"
 )
 
 // Trust anchors are the vendor CAs whose device certificates (IEEE 802.1AR

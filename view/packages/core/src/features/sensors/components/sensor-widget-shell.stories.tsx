@@ -71,6 +71,7 @@ export const Default: Story = {
     await expect(canvas.getByText("2m ago")).toBeVisible();
     await expect(canvas.getByText("MED")).toBeVisible();
     await expect(canvas.getByText("Reading body")).toBeVisible();
+    await expect(canvas.queryByText("Recorded")).toBeNull();
   },
 };
 

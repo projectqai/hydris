@@ -1,9 +1,6 @@
-type WebRTCStreamProps = {
-  url: string;
-  objectFit?: "contain" | "cover";
-};
+import type { StreamComponentProps } from "./types";
 
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
-export function WebRTCStream(props: WebRTCStreamProps): React.ReactNode {
+export function WebRTCStream(props: StreamComponentProps): React.ReactNode {
   throw new Error("Platform-specific implementation not loaded");
 }

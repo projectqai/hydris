@@ -1,5 +1,3 @@
-"use no memo";
-
 import { canDockListDetail } from "@hydris/ui/command-palette/list-detail-drawer";
 import {
   currentMode,
@@ -10,9 +8,11 @@ import {
   paletteStateAt,
 } from "@hydris/ui/command-palette/palette-reducer";
 import { clearSavedHighlights } from "@hydris/ui/command-palette/use-list-nav";
+import { useDismissKeyboardOnUnmount } from "@hydris/ui/hooks/use-dismiss-keyboard-on-unmount";
 import { useNativeModalBox, usePhoneModalFrame } from "@hydris/ui/hooks/use-phone-modal-frame";
 import { useKeyboardShortcut } from "@hydris/ui/keyboard";
 import { KeyboardLayer } from "@hydris/ui/keyboard/keyboard-layer";
+import { toast } from "@hydris/ui/lib/sonner";
 import { useThemeColors } from "@hydris/ui/lib/theme";
 import { cn } from "@hydris/ui/lib/utils";
 import { ArrowLeft, ChevronRight, PanelLeft, Search, Settings, X } from "lucide-react-native";
@@ -36,21 +36,24 @@ import Animated, {
   withTiming,
 } from "react-native-reanimated";
 
-import { toast } from "../../../../lib/sonner";
 import { useFilePicker } from "../../../../lib/use-file-picker";
 import { awaitsSetup } from "../../../mission/sources";
-import { uploadMbtiles } from "../../../mission-pack/upload-mbtiles";
+import { importMbtilesFromPicker } from "../../../mission-pack/upload-mbtiles";
 import { useMissionPack } from "../../../mission-pack/use-mission-pack";
 import { Z } from "../../constants";
 import { useEntityStore } from "../../store/entity-store";
-import { useVersionLabel } from "../../store/version-store";
+import { useExperimental } from "../../store/experimental";
+import { canFollow, useSelectionStore } from "../../store/selection-store";
 import { BarIconButton } from "./bar-icon-button";
 import { buildCommands, type LayoutActions } from "./command-registry";
+import { VersionFooter } from "./experimental-unlock";
 import { CATEGORIES } from "./palette-helpers";
 import { getScreen, getTrailSegments, type TrailSegment } from "./palette-screens";
 import { onNextFrame, STACK_SCALE, StackedWindow } from "./stacked-window";
+import { switchExperimental } from "./views/experimental-view";
 
 const STACK_PEEK = 12;
+const SLIM_FOOTER_PX = 28;
 
 const STACK_DIM = 0.5;
 
@@ -68,11 +71,13 @@ function TrailBar({
   leading?: React.ReactNode;
 }) {
   const t = useThemeColors();
+
   return (
     <View className="h-11 flex-row items-center gap-0.5 px-4 py-2" accessibilityLabel="Breadcrumb">
       {leading}
       {segments.map((seg, i) => {
         const isLast = i === segments.length - 1;
+
         return (
           <View
             key={seg.index}
@@ -112,6 +117,7 @@ function TrailBar({
 
 function FooterHint({ label, shortcut }: { label: string; shortcut: string }) {
   const t = useThemeColors();
+
   return (
     <View className="flex-row items-center gap-1.5">
       <Text className="font-mono text-xs leading-none" style={{ color: t.iconDefault }}>
@@ -126,12 +132,6 @@ function FooterHint({ label, shortcut }: { label: string; shortcut: string }) {
   );
 }
 
-function VersionFooter() {
-  const label = useVersionLabel();
-  if (!label) return <View />;
-  return <Text className="text-muted-foreground font-mono text-[10px] leading-none">{label}</Text>;
-}
-
 export function CommandPalette({
   onClose,
   onReopen,
@@ -144,10 +144,12 @@ export function CommandPalette({
   layoutActions: LayoutActions;
 }) {
   const t = useThemeColors();
+  const experimental = useExperimental();
   const [paletteState, dispatch] = useReducer(paletteReducer, initialState);
   const stateRef = useRef(paletteState);
   stateRef.current = paletteState;
   const inputRef = useRef<TextInput>(null);
+  useDismissKeyboardOnUnmount(inputRef);
   const behindRef = useRef<View>(null);
   const previousFocusRef = useRef(
     typeof document !== "undefined" ? (document.activeElement as HTMLElement) : null,
@@ -177,8 +179,8 @@ export function CommandPalette({
     if (isListDetailMode) setTreeOpen(isWide || !configEntityId);
   }, [isListDetailMode, configEntityId, isWide]);
 
-  const showFooter = Platform.OS === "web" && !isCompact;
-  const chromeHeight = showFooter ? 142 : 94;
+  const showKeyHints = Platform.OS === "web" && !isCompact;
+  const chromeHeight = showKeyHints ? 142 : 94 + SLIM_FOOTER_PX;
 
   let normalMaxWidth = 560;
   let normalDialogHeight: number;
@@ -219,6 +221,7 @@ export function CommandPalette({
 
   const dialogAnimatedStyle = useAnimatedStyle(() => {
     const p = configProgress.value;
+
     return {
       maxWidth: normalMaxWidth + (configMaxWidth - normalMaxWidth) * p,
       marginTop: normalMarginTop + (configMarginTop - normalMarginTop) * p,
@@ -246,8 +249,8 @@ export function CommandPalette({
         const origin = stateRef.current;
 
         try {
-          const file = await pickFile({
-            accept: ".zip,application/zip",
+          const [file] = await pickFile({
+            accept: ".zip,.mcap,application/zip",
           });
 
           if (!file) {
@@ -260,14 +263,29 @@ export function CommandPalette({
           toast.error("Could not open files");
         }
       },
+      importIntoHistoryFromPicker: async () => {
+        const origin = stateRef.current;
+
+        try {
+          const files = await pickFile({ accept: ".mcap", multiple: true });
+
+          if (!files.length) {
+            onReopen(origin);
+          } else {
+            // The history import view shows progress while the merge runs.
+            onReopen(paletteStateAt({ kind: "history-import" }));
+            await missionPack.importIntoHistory(files);
+          }
+        } catch (err) {
+          console.error("[history] file picker failed", err);
+          toast.error("Could not open files");
+        }
+      },
       importMbtilesFromPicker: async () => {
         const origin = stateRef.current;
 
         try {
-          const file = await pickFile({ accept: ".mbtiles" });
-
-          if (file) await uploadMbtiles(file);
-          else onReopen(origin);
+          if (!(await importMbtilesFromPicker(pickFile))) onReopen(origin);
         } catch (err) {
           console.error("[mbtiles] file picker failed", err);
           toast.error("Could not open files");
@@ -277,9 +295,17 @@ export function CommandPalette({
     [missionPack, pickFile, onReopen],
   );
 
+  const selectedEntityId = useSelectionStore((s) => s.selectedEntityId);
+
+  const canFollowSelection = useEntityStore((s) => {
+    const selected = selectedEntityId ? s.entities.get(selectedEntityId) : undefined;
+
+    return !!selected && canFollow(selected);
+  });
+
   const commands = useMemo(
-    () => buildCommands(layoutActions, missionPackActions),
-    [layoutActions, missionPackActions],
+    () => buildCommands(layoutActions, missionPackActions, canFollowSelection, experimental),
+    [layoutActions, missionPackActions, canFollowSelection, experimental],
   );
 
   useEffect(() => {
@@ -287,6 +313,7 @@ export function CommandPalette({
     if (isCompact || isListDetailMode) {
       previousFocusRef.current?.blur();
       inputRef.current?.blur();
+
       return () => {
         previousFocusRef.current?.focus();
       };
@@ -296,11 +323,12 @@ export function CommandPalette({
     // file picker. the list ignores Enter while a control behind it has focus.
     previousFocusRef.current?.blur();
     const t = setTimeout(() => inputRef.current?.focus(), 100);
+
     return () => {
       clearTimeout(t);
       previousFocusRef.current?.focus();
     };
-  }, [isCompact, isListDetailMode]);
+  }, [isCompact, isListDetailMode, mode.kind]);
 
   const handleClose = useCallback(() => {
     clearSavedHighlights();
@@ -328,8 +356,10 @@ export function CommandPalette({
     useCallback(() => {
       if (!paletteState.query && paletteState.stack.length > 0) {
         const tag = (document.activeElement as HTMLElement | null)?.tagName;
+
         if (tag === "INPUT" || tag === "TEXTAREA") return false;
         dispatch({ type: "pop" });
+
         return true;
       }
       return false;
@@ -346,6 +376,7 @@ export function CommandPalette({
         const next = (idx + 1) % ids.length;
         dispatch({ type: "setCategory", category: ids[next]! });
         inputRef.current?.focus();
+
         return true;
       }
       return false;
@@ -383,10 +414,12 @@ export function CommandPalette({
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key.length !== 1) return;
       const tag = (document.activeElement as HTMLElement | null)?.tagName;
+
       if (tag === "INPUT" || tag === "TEXTAREA") return;
       inputRef.current?.focus();
     };
     document.addEventListener("keydown", onKeyDown);
+
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [hasSearchInput, stacked, isCompact, isListDetailMode]);
 
@@ -396,6 +429,7 @@ export function CommandPalette({
     commands,
     onClose: handleClose,
     isWide,
+    isCompact,
     treeOpen,
     onTreeOpenChange: setTreeOpen,
   };
@@ -479,7 +513,7 @@ export function CommandPalette({
               placeholderTextColor={t.placeholder}
               className="text-foreground flex-1 font-sans text-sm"
               // @ts-expect-error outlineStyle is a React Native Web prop
-              style={{ outlineStyle: "none" }}
+              style={Platform.OS === "web" && { outlineStyle: "none" }}
               autoCapitalize="none"
               autoCorrect={false}
             />
@@ -584,12 +618,15 @@ export function CommandPalette({
           <KeyboardLayer>{screen.render(screenProps)}</KeyboardLayer>
         </View>
 
-        {showFooter && (
-          <View
-            style={{ marginTop: "auto" }}
-            className="bg-surface-overlay/8 flex-row items-center justify-between px-4 py-3"
-          >
-            <VersionFooter />
+        <View
+          style={{ marginTop: "auto", height: showKeyHints ? undefined : SLIM_FOOTER_PX }}
+          className={cn(
+            "bg-surface-overlay/8 flex-row items-center justify-between px-4",
+            showKeyHints && "py-3",
+          )}
+        >
+          <VersionFooter onToggle={(enable) => switchExperimental(enable, dispatch)} />
+          {showKeyHints && (
             <View className="flex-row items-center gap-3">
               {!hasNoKeys && (
                 <FooterHint
@@ -601,8 +638,8 @@ export function CommandPalette({
               {mode.kind === "root" && <FooterHint label="category" shortcut="Tab" />}
               {state.stack.length > 0 && <FooterHint label="back" shortcut="Esc" />}
             </View>
-          </View>
-        )}
+          )}
+        </View>
         <Animated.View
           pointerEvents="none"
           style={[StyleSheet.absoluteFill, { backgroundColor: t.backdrop }, dimStyle]}

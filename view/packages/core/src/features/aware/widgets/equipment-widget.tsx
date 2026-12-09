@@ -1,7 +1,8 @@
-import { TileFrame } from "@hydris/ui/tile-frame";
+import { Tile, TileContent } from "@hydris/ui/tile";
 import { MetricKind } from "@projectqai/proto/metrics";
 import { Gauge } from "lucide-react-native";
 
+import { RecordedFooter } from "../components/recorded-footer";
 import { MetricTile, type MetricTileConfig } from "./metric-tile";
 
 export const EQUIPMENT_CONFIG: MetricTileConfig = {
@@ -18,8 +19,11 @@ export const EQUIPMENT_CONFIG: MetricTileConfig = {
 
 export function EquipmentWidget() {
   return (
-    <TileFrame>
-      <MetricTile config={EQUIPMENT_CONFIG} />
-    </TileFrame>
+    <Tile>
+      <TileContent>
+        <MetricTile config={EQUIPMENT_CONFIG} />
+      </TileContent>
+      <RecordedFooter />
+    </Tile>
   );
 }

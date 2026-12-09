@@ -20,60 +20,10 @@ import {
   SEGMENT_LABEL_FONT_SIZE,
   TOTAL_LABEL_FONT_SIZE,
 } from "./path-logic";
+import { type ColorTheme, THEMES } from "./path-theme";
+import { stableRows } from "./stable-rows";
 
 export type { PathLayerData } from "./path-logic";
-
-type ColorTheme = {
-  fill: RGBA;
-  line: RGBA;
-  lineUnresolved: RGBA;
-  lineCasing: RGBA;
-  vertex: RGBA;
-  vertexUnresolved: RGBA;
-  label: RGBA;
-  labelUnresolved: RGBA;
-  labelBackground: RGBA;
-  labelOutline: RGBA;
-};
-
-const THEMES: Record<BaseLayer, ColorTheme> = {
-  satellite: {
-    fill: [255, 255, 255, 88],
-    line: [255, 255, 255, 255],
-    lineUnresolved: [255, 255, 255, 80],
-    lineCasing: [16, 16, 16, 220],
-    vertex: [80, 220, 60, 255],
-    vertexUnresolved: [80, 220, 60, 110],
-    label: [255, 255, 255, 240],
-    labelUnresolved: [255, 255, 255, 120],
-    labelBackground: [16, 16, 16, 255],
-    labelOutline: [0, 0, 0, 200],
-  },
-  dark: {
-    fill: [80, 140, 255, 46],
-    line: [80, 140, 255, 255],
-    lineUnresolved: [80, 140, 255, 80],
-    lineCasing: [16, 20, 28, 220],
-    vertex: [80, 220, 60, 255],
-    vertexUnresolved: [80, 220, 60, 110],
-    label: [80, 140, 255, 240],
-    labelUnresolved: [80, 140, 255, 120],
-    labelBackground: [16, 20, 28, 255],
-    labelOutline: [0, 0, 0, 200],
-  },
-  street: {
-    fill: [40, 70, 180, 38],
-    line: [40, 70, 180, 255],
-    lineUnresolved: [40, 70, 180, 80],
-    lineCasing: [245, 245, 245, 220],
-    vertex: [80, 220, 60, 255],
-    vertexUnresolved: [80, 220, 60, 110],
-    label: [40, 70, 180, 240],
-    labelUnresolved: [40, 70, 180, 120],
-    labelBackground: [245, 245, 245, 255],
-    labelOutline: [255, 255, 255, 180],
-  },
-};
 
 export function pathFillColor(baseLayer: BaseLayer): RGBA {
   return THEMES[baseLayer].fill;
@@ -391,7 +341,8 @@ export function createPathLayers({
 
   const totalLayer = new TextLayer<PreparedPathTotal>({
     id: PATH_TOTAL_LABEL_LAYER_ID,
-    data: totals,
+    data: stableRows(totals),
+    visible: totals.length > 0,
     getPosition: (d) => [d.total.position.lng, d.total.position.lat],
     getText: (d) => d.total.label,
     getSize: TOTAL_LABEL_FONT_SIZE,
@@ -406,16 +357,19 @@ export function createPathLayers({
 
   const fillLayer = new GeoJsonLayer<{ id: string }>({
     id: PATH_FILL_LAYER_ID,
-    data: fills.map(
-      (fill): Feature<Polygon, { id: string }> => ({
-        type: "Feature",
-        properties: { id: fill.pathId },
-        geometry: {
-          type: "Polygon",
-          coordinates: [fill.ring.map((position) => [position.lng, position.lat])],
-        },
-      }),
+    data: stableRows(
+      fills.map(
+        (fill): Feature<Polygon, { id: string }> => ({
+          type: "Feature",
+          properties: { id: fill.pathId },
+          geometry: {
+            type: "Polygon",
+            coordinates: [fill.ring.map((position) => [position.lng, position.lat])],
+          },
+        }),
+      ),
     ),
+    visible: fills.length > 0,
     stroked: false,
     filled: true,
     getFillColor: theme.fill,
@@ -425,7 +379,8 @@ export function createPathLayers({
 
   const lineCasingLayer = new PathLayer<PathLineSegment>({
     id: PATH_LINE_CASING_LAYER_ID,
-    data: lineSegments,
+    data: stableRows(lineSegments),
+    visible: lineSegments.length > 0,
     getPath: (d) => d.path.map((point): [number, number] => [point.lng, point.lat]),
     getColor: theme.lineCasing,
     getWidth: (d) => (d.pathId === selectedId ? SELECTED_CASED_LINE_WIDTH : CASED_LINE_WIDTH),
@@ -444,7 +399,8 @@ export function createPathLayers({
 
   const lineLayer = new PathLayer<PathLineSegment>({
     id: "range-lines",
-    data: lineSegments,
+    data: stableRows(lineSegments),
+    visible: lineSegments.length > 0,
     getPath: (d) => d.path.map((point): [number, number] => [point.lng, point.lat]),
     getColor: (d) => (d.unresolved ? theme.lineUnresolved : theme.line),
     getWidth: (d) => (d.pathId === selectedId ? SELECTED_LINE_WIDTH : LINE_WIDTH),
@@ -461,7 +417,8 @@ export function createPathLayers({
 
   const segmentLabelLayer = new TextLayer<PathSegmentLabel>({
     id: PATH_SEGMENT_LABEL_LAYER_ID,
-    data: segmentLabels,
+    data: stableRows(segmentLabels),
+    visible: segmentLabels.length > 0,
     getPosition: (d) => [d.position.lng, d.position.lat],
     getText: (d) => d.label,
     getSize: SEGMENT_LABEL_FONT_SIZE,
@@ -476,7 +433,8 @@ export function createPathLayers({
 
   const unresolvedVertexCasingLayer = new ScatterplotLayer<PathVertex>({
     id: "range-unresolved-vertex-casing",
-    data: unresolvedLockedVertices,
+    data: stableRows(unresolvedLockedVertices),
+    visible: unresolvedLockedVertices.length > 0,
     getPosition: (d) => [d.position.lng, d.position.lat],
     getRadius: ANCHORED_VERTEX_RADIUS,
     radiusUnits: "pixels",
@@ -493,7 +451,8 @@ export function createPathLayers({
 
   const vertexLayer = new ScatterplotLayer<PathVertex>({
     id: PATH_VERTEX_LAYER_ID,
-    data: dotVertices,
+    data: stableRows(dotVertices),
+    visible: dotVertices.length > 0,
     getPosition: (d) => [d.position.lng, d.position.lat],
     getRadius: (d) =>
       suppressedVertexKeys.has(`${d.pathId}:${d.sourceIndex}`)
@@ -522,7 +481,8 @@ export function createPathLayers({
 
   const endpointTickCasingLayer = new IconLayer<RangeEndpointTick>({
     id: "range-endpoint-tick-casing",
-    data: endpointTicks,
+    data: stableRows(endpointTicks),
+    visible: endpointTicks.length > 0,
     getPosition: (d) => [d.position.lng, d.position.lat],
     getIcon: (d) =>
       d.pathId === selectedId
@@ -538,7 +498,8 @@ export function createPathLayers({
 
   const endpointTickLayer = new IconLayer<RangeEndpointTick>({
     id: "range-endpoint-ticks",
-    data: endpointTicks,
+    data: stableRows(endpointTicks),
+    visible: endpointTicks.length > 0,
     getPosition: (d) => [d.position.lng, d.position.lat],
     getIcon: (d) =>
       d.pathId === selectedId ? SELECTED_RANGE_ENDPOINT_TICK_ICON : RANGE_ENDPOINT_TICK_ICON,

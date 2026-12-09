@@ -5,6 +5,12 @@ export type RovingItem = { index: number; disabled: boolean; node: View };
 
 export const ItemIndexContext = createContext(0);
 
+function enabledInOrder(items: Map<string, RovingItem>) {
+  return [...items.entries()]
+    .filter(([, item]) => !item.disabled)
+    .sort(([, a], [, b]) => a.index - b.index);
+}
+
 export function useRovingFocus() {
   const items = useRef(new Map<string, RovingItem>());
 
@@ -18,11 +24,10 @@ export function useRovingFocus() {
 
   const focusItem = useCallback((value: string) => items.current.get(value)?.node.focus(), []);
 
-  const moveFocus = useCallback((from: string, step: number, wrap: boolean) => {
-    const order = [...items.current.entries()]
-      .filter(([, item]) => !item.disabled)
-      .sort(([, a], [, b]) => a.index - b.index);
+  const focusFirst = useCallback(() => enabledInOrder(items.current)[0]?.[1].node.focus(), []);
 
+  const moveFocus = useCallback((from: string, step: number, wrap: boolean) => {
+    const order = enabledInOrder(items.current);
     const at = order.findIndex(([value]) => value === from);
     const [next, item] = (wrap ? order.at((at + step) % order.length) : order[at + step]) ?? [];
 
@@ -31,5 +36,5 @@ export function useRovingFocus() {
     return next;
   }, []);
 
-  return { registerItem, focusItem, moveFocus };
+  return { registerItem, focusItem, focusFirst, moveFocus };
 }

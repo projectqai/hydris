@@ -22,9 +22,9 @@ import {
   cameraService,
   entity,
   notSetUpCameraService,
+  rtsp,
   setUpCamera,
   webcams,
-  webrtc,
 } from "../../../../../storybook/entities";
 import { paletteView } from "../../../../../storybook/palette-view";
 import { coreProviders } from "../../../../../storybook/providers";
@@ -86,7 +86,7 @@ const meta = {
     onTabChange: fn(),
     dispatch: fn(),
   },
-  beforeEach: () => seedEntities(all, { isConnected: true }),
+  beforeEach: () => seedEntities(all, { stream: { kind: "connected" } }),
   decorators: [paletteView({ keyboard: false }), coreProviders()],
 } satisfies Meta<typeof SourceServiceView>;
 
@@ -148,7 +148,7 @@ export const CameraWithoutStreams: Story = {
           camera: undefined,
         },
       ],
-      { isConnected: true },
+      { stream: { kind: "connected" } },
     ),
   play: async ({ args, canvas }) => {
     await userEvent.click(canvas.getByRole("button", { name: /^Mast camera/ }));
@@ -179,7 +179,7 @@ export const ServiceShowsItsOwnError: Story = {
           "stream profile taken by another client",
         ),
       ],
-      { isConnected: true },
+      { stream: { kind: "connected" } },
     ),
   play: async ({ canvas, step }) => {
     await step("the header sums the service and its cameras", async () => {
@@ -218,7 +218,7 @@ export const CameraNeedingSetup: Story = {
 export const SettingsOpensServiceSettings: Story = {
   args: { providerId: "axis.service" },
   beforeEach: () =>
-    seedEntities([withSchema(axisService(), SERVICE_SCHEMA)], { isConnected: true }),
+    seedEntities([withSchema(axisService(), SERVICE_SCHEMA)], { stream: { kind: "connected" } }),
   play: async ({ args, canvas }) => {
     await userEvent.click(canvas.getByRole("button", { name: "Config" }));
     await expect(args.dispatch).toHaveBeenCalledWith({
@@ -276,7 +276,7 @@ export const SeveralClassesOpenThePicker: Story = {
           },
         }),
       ],
-      { isConnected: true },
+      { stream: { kind: "connected" } },
     ),
   play: async ({ args, canvas, step }) => {
     await step("each declared class has its own tile", async () => {
@@ -301,7 +301,7 @@ export const ServiceStaysWhenItsLastCameraLeaves: Story = {
 
     seedEntities(
       all.filter((e) => e.id !== "webcam-1"),
-      { isConnected: true },
+      { stream: { kind: "connected" } },
     );
     await expect(await canvas.findByText("No Electro Optical devices")).toBeVisible();
     await expect(canvas.getByText("webcam.service")).toBeVisible();
@@ -314,7 +314,7 @@ export const ServiceDisappearsWhileOpen: Story = {
 
     seedEntities(
       all.filter((e) => !e.id.startsWith("simcam")),
-      { isConnected: true },
+      { stream: { kind: "connected" } },
     );
     await expect(await canvas.findByText("Service no longer exists")).toBeVisible();
     await expect(canvas.queryByText("simcam.service")).toBeNull();
@@ -355,13 +355,13 @@ export const Sensors: Story = {
         weatherService,
         sensor("weather.wind", "Wind vane"),
         sensor("weather.rain", "Rain gauge", DeviceState.DeviceStateFailed),
-        camera("weather.cam", [webrtc("Main", "/whep/weather-cam")], {
+        camera("weather.cam", [rtsp("Main", "rtsp://10.0.4.17/weather-cam")], {
           label: "Mast camera",
           device: { parent: WEATHER_ID, class: "camera", state: DeviceState.DeviceStateActive },
         }),
         sensorAwaitingSetup,
       ],
-      { isConnected: true },
+      { stream: { kind: "connected" } },
     ),
   play: async ({ args, canvas, step }) => {
     await step("devices in label order, then the class the service declares", async () => {
@@ -415,7 +415,7 @@ export const RiverGauges: Story = {
   args: { source: "sensor", providerId: RIVER_GAUGES_ID },
   beforeEach: () =>
     seedEntities(riverGauges({ "gauge-03": { pump: DeviceState.DeviceStateFailed } }), {
-      isConnected: true,
+      stream: { kind: "connected" },
     }),
   play: async ({ args, canvas, step }) => {
     await step("each direct child of the service shows once, in label order", async () => {
@@ -463,7 +463,7 @@ export const RiverGaugesNeverSetUp: Story = {
           (e) => e.id !== RIVER_GAUGES_ID,
         ),
       ],
-      { isConnected: true },
+      { stream: { kind: "connected" } },
     ),
   play: async ({ canvas }) => {
     await expect(canvas.getAllByRole("button").map(accessibleName)).toEqual([
@@ -487,7 +487,7 @@ export const ServiceActivated: Story = {
           config: { value: { username: "ranger" }, version: 1n },
         }),
       ],
-      { isConnected: true },
+      { stream: { kind: "connected" } },
     ),
   play: async ({ canvas }) => {
     await expect(canvas.getByText("Active")).toBeVisible();

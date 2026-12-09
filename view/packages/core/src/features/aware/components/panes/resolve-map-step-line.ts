@@ -1,5 +1,7 @@
 import type { EditKind } from "@hydris/map-engine/types";
 
+import type { MapMode } from "../../store/map-mode-store";
+
 type InputCopy = {
   touch: string;
   pointer: string;
@@ -81,33 +83,28 @@ function inputCopy(copy: InputCopy, isTouchInput: boolean): string {
 
 export type MapStepLineState = {
   isPlacing: boolean;
-  editEntityId: string | null;
-  editKind: EditKind;
-  isTouchInput: boolean;
-  isBullseyePlacing: boolean;
-  pathKind: EditKind | null;
-  pathPointCount: number;
+  mode: MapMode;
 };
 
-export function resolveMapStepLine({
-  isPlacing,
-  editEntityId,
-  editKind,
-  isTouchInput,
-  isBullseyePlacing,
-  pathKind,
-  pathPointCount,
-}: MapStepLineState): string | null {
+export function resolveMapStepLine(
+  { isPlacing, mode }: MapStepLineState,
+  isTouchInput: boolean,
+): string | null {
   if (isPlacing) return PLACEMENT_STEP;
-  if (editEntityId) {
-    return editKind === "freeform" && isTouchInput ? TOUCH_FREEFORM_EDIT_STEP : EDIT_STEP;
-  }
-  if (isBullseyePlacing) return inputCopy(BULLSEYE_STEP, isTouchInput);
-  if (!pathKind) return null;
 
+  if (mode.kind === "edit") {
+    return mode.shape.kind === "freeform" && isTouchInput ? TOUCH_FREEFORM_EDIT_STEP : EDIT_STEP;
+  }
+
+  if (mode.kind === "bullseye") return inputCopy(BULLSEYE_STEP, isTouchInput);
+
+  if (mode.kind !== "range" && mode.kind !== "drawing") return null;
+
+  const { kind, points } = mode.path;
   const step =
-    pathKind === "freeform" && pathPointCount >= 2
+    kind === "freeform" && points.length >= 2
       ? PATH_STEPS.freeform[2]
-      : PATH_STEPS[pathKind][pathPointCount];
+      : PATH_STEPS[kind][points.length];
+
   return step ? inputCopy(step, isTouchInput) : null;
 }

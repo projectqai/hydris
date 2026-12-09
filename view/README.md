@@ -117,7 +117,7 @@ cp apps/foss/env-example apps/foss/.env.development
 
 ## Cluster Worker Bundle
 
-`packages/map-engine/src/layers/cluster-worker-code.ts` is auto-generated — do not edit manually.
+`packages/map-engine/src/engine/cluster-worker-code.ts` is auto-generated. Do not edit it by hand.
 
 Rebuild after changing `cluster-logic.ts` or `cluster-worker.ts`:
 

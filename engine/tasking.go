@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"time"
 
 	"connectrpc.com/connect"
 	pb "github.com/projectqai/proto/go"
@@ -88,7 +89,7 @@ func (s *WorldServer) setTaskExecution(ctx context.Context, entity *pb.Entity, r
 		Priority: req.Msg.Priority,
 		Target:   req.Msg.Target,
 	}
-	entity.Lifetime.Fresh = timestamppb.Now()
+	entity.Lifetime.Fresh = timestamppb.New(time.Now())
 
 	s.bus.Dirty(ctx, entity.Id, entity, pb.EntityChange_EntityChangeUpdated)
 
@@ -111,7 +112,7 @@ func (s *WorldServer) runTaskPriorityQueue(ctx context.Context, entity *pb.Entit
 	}
 	execID := entity.Id + ".exec-" + hex.EncodeToString(b[:])
 
-	now := timestamppb.Now()
+	now := timestamppb.New(time.Now())
 	execEntity := &pb.Entity{
 		Id: execID,
 		Lifetime: &pb.Lifetime{
@@ -148,7 +149,7 @@ func (s *WorldServer) runTaskSpawn(ctx context.Context, entity *pb.Entity) (*con
 	}
 	execID := entity.Id + ".exec-" + hex.EncodeToString(b[:])
 
-	now := timestamppb.Now()
+	now := timestamppb.New(time.Now())
 	execEntity := &pb.Entity{
 		Id: execID,
 		Lifetime: &pb.Lifetime{

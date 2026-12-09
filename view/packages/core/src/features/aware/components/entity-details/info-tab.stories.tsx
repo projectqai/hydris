@@ -1,3 +1,4 @@
+import { SoftwareState } from "@projectqai/proto/software";
 import {
   ClassificationIdentity,
   ConfigurableState,
@@ -162,6 +163,37 @@ export const UnresolvedLinks: Story = {
   play: async ({ canvas }) => {
     await expect(canvas.getByRole("link", { name: "Navigate to relay-00" })).toBeVisible();
     await expect(canvas.getByRole("link", { name: "Navigate to node-000" })).toBeVisible();
+  },
+};
+
+export const DeviceSoftware: Story = {
+  args: {
+    entity: asset("device-1", DeviceState.DeviceStateActive, LinkStatus.LinkStatusConnected, {
+      device: {
+        state: DeviceState.DeviceStateActive,
+        software: {
+          software: [
+            {
+              software: { version: "1.2.0", compatible: "example.main", digest: "0a1b2c3d4e5f" },
+              state: SoftwareState.SoftwareStateBooted,
+              slot: "a",
+            },
+            {
+              software: { version: "1.3.0" },
+              state: SoftwareState.SoftwareStateNext,
+              slot: "b",
+              task: "task-1",
+            },
+          ],
+        },
+      },
+    }),
+  },
+  play: async ({ canvas, canvasElement }) => {
+    await expect(canvas.getByText("Software")).toBeVisible();
+    await expect(canvasElement).toHaveTextContent(
+      /StateBootedVersion1\.2\.0SlotaCompatibleexample\.main.*StateNextVersion1\.3\.0SlotbTasktask-1/,
+    );
   },
 };
 

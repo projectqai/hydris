@@ -58,6 +58,7 @@ const SPRING_CONFIG = {
 
 function clamp(value: number, min: number, max: number): number {
   "worklet";
+
   return Math.min(Math.max(value, min), max);
 }
 
@@ -87,14 +88,13 @@ export function FloatingWindow({
   const height = useSharedValue(config.defaultHeight);
   const positionX = useSharedValue(0);
   const positionY = useSharedValue(0);
-  const isDragging = useSharedValue(false);
-  const isResizing = useSharedValue(false);
   const lastDragX = useSharedValue(0);
   const lastDragY = useSharedValue(0);
 
   useEffect(() => {
     if (isVisible && screenWidth > 0 && !hasInitialized.current) {
       hasInitialized.current = true;
+
       if (initialPosition) {
         positionX.value = initialPosition.x;
         positionY.value = Math.max(initialPosition.y, minY.value);
@@ -122,7 +122,6 @@ export function FloatingWindow({
   const dragGesture = Gesture.Pan()
     .enabled(!isScreenLocked)
     .onBegin(() => {
-      isDragging.value = true;
       lastDragX.value = 0;
       lastDragY.value = 0;
     })
@@ -136,7 +135,6 @@ export function FloatingWindow({
       positionY.value = clamp(positionY.value + deltaY, minY.value, maxY.value);
     })
     .onEnd(() => {
-      isDragging.value = false;
       if (onPositionChange) {
         runOnJS(onPositionChange)({ x: positionX.value, y: positionY.value });
       }
@@ -149,7 +147,6 @@ export function FloatingWindow({
     return Gesture.Pan()
       .enabled(!isScreenLocked)
       .onBegin(() => {
-        isResizing.value = true;
         lastDragX.value = 0;
         lastDragY.value = 0;
       })
@@ -166,10 +163,12 @@ export function FloatingWindow({
 
         if (xDir) {
           newWidth = clamp(width.value + deltaX * xDir, config.minWidth, config.maxWidth);
+
           if (xDir < 0) newPosX = positionX.value + (width.value - newWidth);
         }
         if (yDir) {
           newHeight = clamp(height.value + deltaY * yDir, config.minHeight, config.maxHeight);
+
           if (yDir < 0) newPosY = positionY.value + (height.value - newHeight);
         }
 
@@ -179,9 +178,12 @@ export function FloatingWindow({
         positionY.value = clamp(newPosY, minY.value, maxY.value);
       })
       .onEnd(() => {
-        isResizing.value = false;
         width.value = withSpring(width.value, SPRING_CONFIG);
         height.value = withSpring(height.value, SPRING_CONFIG);
+
+        if (onPositionChange) {
+          runOnJS(onPositionChange)({ x: positionX.value, y: positionY.value });
+        }
       });
   };
 
@@ -282,23 +284,23 @@ export function FloatingWindow({
         variant="dense"
         className="border-surface-overlay/10 size-full overflow-hidden rounded-xl border"
       >
-        {header && (
+        {header ? (
           <GestureDetector gesture={dragGesture}>
             <View collapsable={false} className="cursor-grab active:cursor-grabbing">
               {header}
             </View>
           </GestureDetector>
-        )}
+        ) : null}
 
         <View className="flex-1 bg-black">{content}</View>
 
-        {footer && (
+        {footer ? (
           <GestureDetector gesture={dragGesture}>
             <View collapsable={false} className="cursor-grab active:cursor-grabbing">
               {footer}
             </View>
           </GestureDetector>
-        )}
+        ) : null}
 
         {resizeHandles.map((handle) => (
           <GestureDetector key={handle.anchor} gesture={handle.gesture}>

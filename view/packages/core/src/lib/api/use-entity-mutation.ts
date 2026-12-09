@@ -1,7 +1,8 @@
-import { clone, create } from "@bufbuild/protobuf";
+import { clone, create, type JsonObject } from "@bufbuild/protobuf";
 import { timestampNow } from "@bufbuild/protobuf/wkt";
 import type { MapPath } from "@hydris/map-engine/geometry/rendered-paths";
 import type { EditKind, PathPoint } from "@hydris/map-engine/types";
+import { EntityComponent } from "@projectqai/proto/components";
 import { MetricComponentSchema } from "@projectqai/proto/metrics";
 import type { Entity } from "@projectqai/proto/world";
 import {
@@ -17,7 +18,12 @@ import {
 import { getRandomValues } from "expo-crypto";
 import { useState } from "react";
 
-import { useEntityStore } from "../../features/aware/store/entity-store";
+import {
+  assertLive,
+  assertShowingLive,
+  getLiveEntity,
+  useEntityStore,
+} from "../../features/aware/store/entity-store";
 import { hasEnoughPoints, TOOL } from "../../features/aware/utils/map-paths";
 import { CONTROLLER_ID } from "./controller-id";
 import { worldClient } from "./world-client";
@@ -26,11 +32,39 @@ import { writeDrawing, writeMetrics } from "./write-drawing";
 function randomHex8(): string {
   const bytes = new Uint8Array(4);
   getRandomValues(bytes);
+
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
-type JsonObject = { [key: string]: JsonValue };
+// removing the config restarts its version, but the controller still reports the last one it applied
+export function nextConfigVersion(entity: Entity | undefined): bigint {
+  const stored = entity?.config?.version ?? 0n;
+  const applied = entity?.configurable?.appliedVersion ?? 0n;
+
+  return (stored > applied ? stored : applied) + 1n;
+}
+
+type Drawing = Pick<Entity, "shape" | "metric">;
+
+const replacedByFailedDrawing = new WeakMap<NonNullable<Entity["shape"]>, Drawing>();
+const replacedByFailedGeo = new WeakMap<NonNullable<Entity["geo"]>, Entity["geo"]>();
+
+function lastUnfailedDrawing(drawing: Drawing): Drawing {
+  const earlier = drawing.shape && replacedByFailedDrawing.get(drawing.shape);
+
+  return earlier ? lastUnfailedDrawing(earlier) : drawing;
+}
+
+function lastUnfailedGeo(geo: Entity["geo"]) {
+  while (geo && replacedByFailedGeo.has(geo)) geo = replacedByFailedGeo.get(geo);
+
+  return geo;
+}
+
+// The operator may have rewound since the write, and the rollback belongs to the live world.
+function stillLive<K extends "shape" | "geo">(entityId: string, key: K, component: Entity[K]) {
+  return getLiveEntity(entityId)?.[key] === component;
+}
 
 export async function updateDrawing(
   entity: Entity,
@@ -39,19 +73,23 @@ export async function updateDrawing(
   rings?: number,
   radiusM?: number,
 ): Promise<void> {
+  assertShowingLive();
+  assertLive(entity);
+
   if (kind === "range" && points.length < 2) {
     throw new Error("A range and bearing needs at least two points");
   }
 
-  const { updateEntity } = useEntityStore.getState();
-  const previousShape = entity.shape;
-  const previousMetric = entity.metric;
+  const { entities, updateEntity } = useEntityStore.getState();
+  const shown = entities.get(entity.id);
+  const previous: Drawing = { shape: shown?.shape, metric: shown?.metric };
   const shapeComponent = writeDrawing(kind, points, rings, radiusM);
   const metricComponent = writeMetrics(kind, points, rings, radiusM);
   updateEntity(entity.id, { shape: shapeComponent, metric: metricComponent });
 
   try {
     const lifetime = create(LifetimeSchema, { from: timestampNow() });
+
     const changes = [
       create(EntitySchema, {
         id: entity.id,
@@ -60,7 +98,8 @@ export async function updateDrawing(
         lifetime,
       }),
     ];
-    if (metricComponent === undefined && previousMetric !== undefined) {
+
+    if (metricComponent === undefined && entity.metric !== undefined) {
       // The separate permanent shape update keeps the entity alive when metrics expire.
       changes.push(
         create(EntitySchema, {
@@ -70,18 +109,26 @@ export async function updateDrawing(
         }),
       );
     }
+
     const response = await worldClient.push({ changes });
 
     if (!response.accepted) {
       throw new Error(response.debug || "Server rejected update");
     }
   } catch (err) {
-    updateEntity(entity.id, { shape: previousShape, metric: previousMetric });
+    replacedByFailedDrawing.set(shapeComponent, previous);
+
+    if (stillLive(entity.id, "shape", shapeComponent)) {
+      updateEntity(entity.id, lastUnfailedDrawing(previous));
+    }
+
     throw err;
   }
 }
 
 export async function pushPath(path: MapPath): Promise<string> {
+  assertShowingLive();
+
   if (!hasEnoughPoints(path)) throw new Error(`${TOOL[path.kind].label} is missing points`);
 
   const shape = writeDrawing(path.kind, path.points, path.rings, path.radiusM);
@@ -110,83 +157,63 @@ export async function pushPath(path: MapPath): Promise<string> {
   return id;
 }
 
+export async function updateLocation(
+  entity: Entity,
+  geo: { latitude: number; longitude: number; altitude?: number },
+): Promise<void> {
+  assertShowingLive();
+  assertLive(entity);
+
+  const { entities, updateEntity } = useEntityStore.getState();
+  const previousGeo = entities.get(entity.id)?.geo;
+
+  const geoComponent = create(GeoSpatialComponentSchema, {
+    ...entity.geo,
+    latitude: geo.latitude,
+    longitude: geo.longitude,
+    ...(geo.altitude !== undefined && { altitude: geo.altitude }),
+  });
+
+  updateEntity(entity.id, { geo: geoComponent });
+
+  try {
+    const response = await worldClient.push({
+      changes: [
+        create(EntitySchema, {
+          id: entity.id,
+          geo: geoComponent,
+          lifetime: create(LifetimeSchema, { from: timestampNow() }),
+        }),
+      ],
+    });
+
+    if (!response.accepted) {
+      throw new Error(response.debug || "Server rejected update");
+    }
+  } catch (err) {
+    replacedByFailedGeo.set(geoComponent, previousGeo);
+
+    if (stillLive(entity.id, "geo", geoComponent)) {
+      updateEntity(entity.id, { geo: lastUnfailedGeo(previousGeo) });
+    }
+
+    throw err;
+  }
+}
+
 export function useEntityMutation() {
   const [isPending, setIsPending] = useState(false);
-  const [error, setError] = useState<Error | null>(null);
-  const updateEntity = useEntityStore((s) => s.updateEntity);
 
   const updateEntityLocation = async (
     entity: Entity,
     geo: { latitude: number; longitude: number; altitude?: number },
   ) => {
-    const previousGeo = entity.geo;
-    const geoComponent = create(GeoSpatialComponentSchema, {
-      ...previousGeo,
-      latitude: geo.latitude,
-      longitude: geo.longitude,
-      ...(geo.altitude !== undefined && { altitude: geo.altitude }),
-    });
-
     setIsPending(true);
-    setError(null);
-    updateEntity(entity.id, { geo: geoComponent });
 
     try {
-      const response = await worldClient.push({
-        changes: [
-          create(EntitySchema, {
-            id: entity.id,
-            geo: geoComponent,
-            lifetime: create(LifetimeSchema, { from: timestampNow() }),
-          }),
-        ],
-      });
-
-      if (!response.accepted) {
-        throw new Error(response.debug || "Server rejected update");
-      }
+      await updateLocation(entity, geo);
     } catch (err) {
-      updateEntity(entity.id, { geo: previousGeo });
-      const error = err instanceof Error ? err : new Error(String(err));
-      setError(error);
-      throw error;
-    } finally {
-      setIsPending(false);
-    }
-  };
-
-  const updateEntityConfig = async (entity: Entity, value: JsonObject) => {
-    if (!entity.config) return;
-
-    const previousConfig = entity.config;
-    const configComponent = create(ConfigurationComponentSchema, {
-      ...entity.config,
-      value,
-    });
-
-    setIsPending(true);
-    setError(null);
-    updateEntity(entity.id, { config: configComponent });
-
-    try {
-      const response = await worldClient.push({
-        changes: [
-          create(EntitySchema, {
-            id: entity.id,
-            config: configComponent,
-            lifetime: create(LifetimeSchema, { from: timestampNow() }),
-          }),
-        ],
-      });
-
-      if (!response.accepted) {
-        throw new Error(response.debug || "Server rejected update");
-      }
-    } catch (err) {
-      updateEntity(entity.id, { config: previousConfig });
-      const error = err instanceof Error ? err : new Error(String(err));
-      setError(error);
-      throw error;
+      throw err instanceof Error ? err : new Error(String(err));
     } finally {
       setIsPending(false);
     }
@@ -194,13 +221,11 @@ export function useEntityMutation() {
 
   const updateRb = async (entity: Entity, points: readonly PathPoint[]) => {
     setIsPending(true);
-    setError(null);
+
     try {
       await updateDrawing(entity, "range", points);
     } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      setError(error);
-      throw error;
+      throw err instanceof Error ? err : new Error(String(err));
     } finally {
       setIsPending(false);
     }
@@ -210,7 +235,9 @@ export function useEntityMutation() {
     entity: Entity,
     value: JsonObject,
   ): Promise<{ version: bigint }> => {
-    const version = (entity.config?.version ?? 0n) + 1n;
+    assertLive(entity);
+
+    const version = nextConfigVersion(entity);
 
     const configComponent = create(ConfigurationComponentSchema, {
       value,
@@ -218,7 +245,6 @@ export function useEntityMutation() {
     });
 
     setIsPending(true);
-    setError(null);
 
     try {
       const response = await worldClient.push({
@@ -237,19 +263,18 @@ export function useEntityMutation() {
 
       return { version };
     } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      setError(error);
-      throw error;
+      throw err instanceof Error ? err : new Error(String(err));
     } finally {
       setIsPending(false);
     }
   };
 
   const createDevice = async (parentId: string, deviceClass: string): Promise<string> => {
+    assertShowingLive();
+
     const id = `${parentId}.${deviceClass}.${randomHex8()}`;
 
     setIsPending(true);
-    setError(null);
 
     try {
       const response = await worldClient.push({
@@ -267,21 +292,20 @@ export function useEntityMutation() {
 
       return id;
     } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      setError(error);
-      throw error;
+      throw err instanceof Error ? err : new Error(String(err));
     } finally {
       setIsPending(false);
     }
   };
 
   const removeDeviceConfig = async (entity: Entity) => {
+    assertLive(entity);
     setIsPending(true);
-    setError(null);
 
     try {
       const replacement = clone(EntitySchema, entity);
       replacement.config = undefined;
+
       const response = await worldClient.push({
         replacements: [replacement],
       });
@@ -290,24 +314,37 @@ export function useEntityMutation() {
         throw new Error(response.debug || "Server rejected config removal");
       }
     } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      setError(error);
-      throw error;
+      throw err instanceof Error ? err : new Error(String(err));
     } finally {
       setIsPending(false);
     }
   };
 
   const deleteDevice = async (entityId: string) => {
+    assertShowingLive();
     setIsPending(true);
-    setError(null);
 
     try {
       await worldClient.expireEntity({ id: entityId });
     } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      setError(error);
-      throw error;
+      throw err instanceof Error ? err : new Error(String(err));
+    } finally {
+      setIsPending(false);
+    }
+  };
+
+  const clearDetections = async (): Promise<number> => {
+    assertShowingLive();
+    setIsPending(true);
+
+    try {
+      const response = await worldClient.expireEntity({
+        filter: { component: [EntityComponent.EntityComponentDetection] },
+      });
+
+      return response.expired;
+    } catch (err) {
+      throw err instanceof Error ? err : new Error(String(err));
     } finally {
       setIsPending(false);
     }
@@ -315,13 +352,12 @@ export function useEntityMutation() {
 
   return {
     updateEntityLocation,
-    updateEntityConfig,
     updateRb,
     pushDeviceConfig,
     removeDeviceConfig,
     createDevice,
     deleteDevice,
+    clearDetections,
     isPending,
-    error,
   };
 }

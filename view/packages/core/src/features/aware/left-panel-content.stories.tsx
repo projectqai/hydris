@@ -19,7 +19,7 @@ import { useSelectionStore } from "./store/selection-store";
 const fleet = [
   track("trk-1", ClassificationIdentity.ClassificationIdentityHostile, {
     label: "TANGO 21",
-    geo: { latitude: 52.5309, longitude: 13.3847, altitude: 120 },
+    geo: { latitude: 52.5309, longitude: 3.8847, altitude: 120 },
   }),
   track("trk-2", ClassificationIdentity.ClassificationIdentityFriend, {
     label: "BLUE 4",

@@ -32,9 +32,10 @@ export function startClock(): () => void {
 
   globalThis.Date = new Proxy(RealDate, {
     construct: (target, args, newTarget) =>
-      Reflect.construct(target, args.length === 0 ? [now()] : args, newTarget),
+      // SAFETY: constructing through the Date constructor makes a Date
+      Reflect.construct(target, args.length === 0 ? [now()] : args, newTarget) as Date,
     apply: () => new RealDate(now()).toString(),
-    get: (target, property, receiver) =>
+    get: (target, property, receiver): unknown =>
       property === "now" ? now : Reflect.get(target, property, receiver),
   });
 

@@ -1,10 +1,12 @@
-"use no memo";
-
 import { Image } from "expo-image";
-import { useColorScheme } from "nativewind";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Modal, Platform, Pressable, Text, useWindowDimensions, View } from "react-native";
-import { Gesture, GestureDetector, GestureHandlerRootView } from "react-native-gesture-handler";
+import {
+  Gesture,
+  GestureDetector,
+  GestureHandlerRootView,
+  State,
+} from "react-native-gesture-handler";
 import Animated, {
   type SharedValue,
   useAnimatedProps,
@@ -14,7 +16,7 @@ import Animated, {
 import Svg, { Circle, Path } from "react-native-svg";
 import { scheduleOnRN } from "react-native-worklets";
 
-import { useThemeColors } from "../lib/theme";
+import { useActiveColorScheme, useThemeColors } from "../lib/theme";
 import { useIsScreenLocked } from "../screen-lock";
 import { hitSlice, polar, sliceCenterAngle, slicePath } from "./geometry";
 import type { RadialMenuItem, RadialMenuItemVariant, RadialMenuProps } from "./types";
@@ -110,6 +112,7 @@ function fitWord(word: string, maxLen: number): string {
   if (word.length <= maxLen) return word;
   if (word.length <= maxLen * 2) {
     const mid = Math.ceil(word.length / 2);
+
     return `${word.slice(0, mid)}-\n${word.slice(mid)}`;
   }
   return word.slice(0, maxLen - 1) + "…";
@@ -137,6 +140,7 @@ function labelLayout(
   const halfAngle = Math.PI / count - SLICE_GAP_PX / 2 / innerEdgeR;
   const chord = 2 * innerEdgeR * Math.sin(halfAngle);
   const width = Math.min(chord * 0.78, radius * 0.7);
+
   return {
     left: radius + pos.x - width / 2,
     top: radius + pos.y - height / 2,
@@ -160,6 +164,7 @@ const IS_WEB = Platform.OS === "web";
 
 function sliceColors(variant: VariantStyle, on: boolean) {
   "worklet";
+
   return {
     fill: on ? variant.fillHover : variant.fill,
     stroke: on ? variant.strokeHover : variant.stroke,
@@ -174,6 +179,7 @@ function labelColor(
   disabledColor: string,
 ) {
   "worklet";
+
   if (item.disabled) return disabledColor;
   if (!variant.label) return fallbackColor;
   return on ? variant.label.hover : variant.label.idle;
@@ -192,6 +198,7 @@ function NativeSlicePath({
   variant: VariantStyle;
 }) {
   const animatedProps = useAnimatedProps(() => sliceColors(variant, highlight.value === index));
+
   return (
     <AnimatedPath
       d={d}
@@ -215,6 +222,7 @@ function WebSlicePath({
   variant: VariantStyle;
 }) {
   const { fill, stroke } = sliceColors(variant, hovered === index);
+
   return <Path d={d} fill={fill} stroke={stroke} strokeWidth={1.25} />;
 }
 
@@ -242,6 +250,7 @@ function NativeSliceLabel({
   const animatedStyle = useAnimatedStyle(() => ({
     color: labelColor(item, variant, highlight.value === index, fallbackColor, disabledColor),
   }));
+
   return (
     <View pointerEvents="none" className="absolute items-center justify-center" style={layout}>
       <Animated.Text
@@ -270,6 +279,7 @@ function WebSliceLabel({
   disabledColor,
 }: SliceLabelProps & { hovered: number }) {
   const color = labelColor(item, variant, hovered === index, fallbackColor, disabledColor);
+
   return (
     <View
       pointerEvents="none"
@@ -305,7 +315,7 @@ export function RadialMenu({
   radius = DEFAULT_RADIUS,
 }: RadialMenuProps) {
   const t = useThemeColors();
-  const { colorScheme } = useColorScheme();
+  const colorScheme = useActiveColorScheme();
   const palette = colorScheme === "light" ? LIGHT_PALETTE : DARK_PALETTE;
   const window = useWindowDimensions();
   const highlight = useSharedValue<number>(-1);
@@ -328,6 +338,7 @@ export function RadialMenu({
   const enterIndex = useCallback(
     (i: number) => {
       const item = slices[i];
+
       if (!item || item.disabled) return;
 
       if (item === CLOSE_SLICE) onClose();
@@ -345,6 +356,7 @@ export function RadialMenu({
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         onClose();
+
         return;
       }
       if (e.key === "Enter" || e.key === " ") {
@@ -352,6 +364,7 @@ export function RadialMenu({
         // prevent map's window listener from reopening radial
         e.stopPropagation();
         const i = highlight.value;
+
         if (i >= 0 && i < count) enterIndex(i);
         else onClose();
         return;
@@ -368,42 +381,57 @@ export function RadialMenu({
             : (current + 1) % count;
         highlight.value = next;
         setHovered(next);
+
         return;
       }
     };
-    document.addEventListener("keydown", handleKey);
-    return () => document.removeEventListener("keydown", handleKey);
+
+    document.addEventListener("keydown", handleKey, true);
+
+    return () => document.removeEventListener("keydown", handleKey, true);
   }, [onClose, enterIndex, count, highlight]);
 
   const isScreenLocked = useIsScreenLocked();
-  // Tap or drag to a slice, release to invoke. minDistance 0 makes taps activate too.
-  const pan = useMemo(
-    () =>
-      Gesture.Pan()
-        .enabled(!isScreenLocked)
-        .minDistance(0)
-        .onBegin((e) => {
-          "worklet";
-          const i = hitSlice(e.x - radius, e.y - radius, count, innerR, radius);
+
+  // Tap or drag to a slice, release to invoke.
+  const gesture = useMemo(() => {
+    const invoke = (i: number) => {
+      "worklet";
+
+      if (i >= 0 && i < count) scheduleOnRN(enterIndex, i);
+      else scheduleOnRN(onClose);
+    };
+
+    return Gesture.Pan()
+      .enabled(!isScreenLocked)
+      .minDistance(0)
+      .onBegin((e) => {
+        "worklet";
+        const i = hitSlice(e.x - radius, e.y - radius, count, innerR, radius);
+        highlight.value = i;
+
+        if (IS_WEB) scheduleOnRN(setHovered, i);
+      })
+      .onUpdate((e) => {
+        "worklet";
+        const i = hitSlice(e.x - radius, e.y - radius, count, innerR, radius);
+
+        if (i !== highlight.value) {
           highlight.value = i;
+
           if (IS_WEB) scheduleOnRN(setHovered, i);
-        })
-        .onUpdate((e) => {
-          "worklet";
-          const i = hitSlice(e.x - radius, e.y - radius, count, innerR, radius);
-          if (i !== highlight.value) {
-            highlight.value = i;
-            if (IS_WEB) scheduleOnRN(setHovered, i);
-          }
-        })
-        .onEnd(() => {
-          "worklet";
-          const i = highlight.value;
-          if (i >= 0 && i < count) scheduleOnRN(enterIndex, i);
-          else scheduleOnRN(onClose);
-        }),
-    [radius, count, innerR, highlight, enterIndex, onClose, isScreenLocked],
-  );
+        }
+      })
+      .onEnd(() => {
+        "worklet";
+        invoke(highlight.value);
+      })
+      .onFinalize((e) => {
+        "worklet";
+
+        if (e.state === State.FAILED && e.oldState !== State.ACTIVE) invoke(highlight.value);
+      });
+  }, [radius, count, innerR, highlight, enterIndex, onClose, isScreenLocked]);
 
   // Mouse hover only in web, touch doesn't have.
   const webHoverProps = useMemo(() => {
@@ -448,7 +476,7 @@ export function RadialMenu({
             boxShadow: "0 6px 20px rgba(0,0,0,0.5)",
           }}
         >
-          <GestureDetector gesture={pan}>
+          <GestureDetector gesture={gesture}>
             <View style={{ width: radius * 2, height: radius * 2 }} {...(webHoverProps as object)}>
               <Svg
                 width={radius * 2}
@@ -464,6 +492,7 @@ export function RadialMenu({
                 {slices.map((item, i) => {
                   const variant = palette.variants[item.variant ?? "default"];
                   const d = slicePath(i, count, innerR, radius - 1, SLICE_GAP_PX, SLICE_CORNER_R);
+
                   return IS_WEB ? (
                     <WebSlicePath
                       key={item.id}
@@ -540,7 +569,7 @@ export function RadialMenu({
                   backgroundColor: palette.surfaceCenter,
                 }}
               >
-                {titleIconUri && <TitleIcon uri={titleIconUri} />}
+                {titleIconUri ? <TitleIcon uri={titleIconUri} /> : null}
                 <Text
                   numberOfLines={2}
                   ellipsizeMode="tail"

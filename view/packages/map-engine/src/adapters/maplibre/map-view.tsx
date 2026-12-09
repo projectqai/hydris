@@ -3,63 +3,50 @@ import "./overrides.css";
 
 import type { Layer, PickingInfo } from "@deck.gl/core";
 import { MapboxOverlay } from "@deck.gl/mapbox";
-import type { FeatureCollection } from "geojson";
-import type { ImageSource, MapMouseEvent, MapTouchEvent, StyleSpecification } from "maplibre-gl";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { MapMouseEvent, MapTouchEvent, StyleSpecification } from "maplibre-gl";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MapRef, ViewStateChangeEvent } from "react-map-gl/maplibre";
 import { Map as MapGL, ScaleControl, useControl } from "react-map-gl/maplibre";
 
-import { BASE_LAYER_SOURCES, DEFAULT_POSITION } from "../../constants";
+import { BASE_LAYER_SOURCES, DEFAULT_POSITION, isBaseLayer } from "../../constants";
+import { createAssemblyRules } from "../../engine/assembly-rules";
+import { createClusterWorkerClient } from "../../engine/cluster-worker-client";
+import type { LayerUi } from "../../engine/drawn-layers";
+import { entityById, sideLookup } from "../../engine/entity-table";
+import { createFollowCamera } from "../../engine/follow-camera";
+import { createLayerRenderer } from "../../engine/layer-renderer";
+import { createMapEngine, type DeltaSeq, type MapEngine } from "../../engine/map-engine";
+import { sameIds } from "../../engine/marker-grouping";
 import { drawingPreviewFeatures } from "../../geometry/drawing-preview";
-import { useShapeWorker } from "../../geometry/use-shape-worker";
+import { createShapeLayer } from "../../layers";
+import { LABEL_FONT } from "../../layers/label-layer";
+import { MgrsGridLabelLayer } from "../../layers/mgrs-grid-label-layer";
 import {
-  createBullseyeLayers,
-  createCoverageLayer,
-  createLabelLayer,
-  createSelectionLayer,
-  createSensorSectorLayer,
-  createShapeLayer,
-  prepareSectorData,
-  type SectorRenderData,
-  useEntityClusters,
-} from "../../layers";
-import {
-  composePathLayers,
-  createPathLayers,
   createRangeInteractionLayers,
   PATH_FILL_LAYER_ID,
   PATH_LINE_CASING_LAYER_ID,
   PATH_SEGMENT_LABEL_LAYER_ID,
   PATH_TOTAL_LABEL_LAYER_ID,
   PATH_VERTEX_LAYER_ID,
-  pathFillColor,
   type PathLayerData,
   pathLineColor,
   type RangePreview,
 } from "../../layers/path-layer";
-import {
-  downgradeHiddenPathAnchors,
-  findDrawnPathVertex,
-  isPathLegible,
-  type PathVertex,
-} from "../../layers/path-logic";
+import { findDrawnPathVertex, type PathVertex } from "../../layers/path-logic";
 import type {
   BaseLayer,
-  EntityData,
   EntityFilter,
+  EntityLookup,
   GeoPosition,
-  MapLayer,
+  MapInset,
   PathPoint,
-  ShapeFeature,
-  ShapeProperties,
 } from "../../types";
 import { type GeodesicViewport, wrapLongitude } from "../../utils/geodesic-path";
-import { shapeToFeatures } from "../../utils/shape-to-geojson";
-import { isShapeVisible, type ShapeVisibilityContext } from "../../utils/shape-visibility";
 // source: https://github.com/openmaptiles/positron-gl-style/blob/master/style.json
 import openmaptilesStyle from "./assets/openmaptiles-style.json";
 import { CenterReticle } from "./center-reticle";
 import { setupMapGestureDrag } from "./map-gesture-drag";
+import { nextOpenOnMap, NOTHING_OPEN, type OpenOnMapEvent } from "./open-on-map";
 import {
   type ActiveTool,
   closingVertexOf,
@@ -81,26 +68,10 @@ import {
   shouldFinishOnDoubleClick,
   vertexPickRadius,
 } from "./path-map-interaction";
+import { createPluginMapLayers, touchesMapLayers } from "./plugin-map-layers";
+import { useMgrsGrid } from "./use-mgrs-grid";
 
-export type { ActiveTool };
-
-const SECTOR_MIN_ZOOM = 12;
-const OVERLAP_ZOOM_TOLERANCE = 2;
-
-const API_BASE = process.env.EXPO_PUBLIC_HYDRIS_API_URL ?? "";
-
-// Copied from maplibre's ScaleControl so ring gaps match the scale bar exactly
-function getDecimalRoundNum(d: number): number {
-  const multiplier = Math.pow(10, Math.ceil(-Math.log(d) / Math.LN10));
-  return Math.round(d * multiplier) / multiplier;
-}
-
-function getRoundNum(num: number): number {
-  const pow10 = Math.pow(10, `${Math.floor(num)}`.length - 1);
-  let d = num / pow10;
-  d = d >= 10 ? 10 : d >= 5 ? 5 : d >= 3 ? 3 : d >= 2 ? 2 : d >= 1 ? 1 : getDecimalRoundNum(d);
-  return pow10 * d;
-}
+export type { ActiveTool, DeltaSeq, MapEngine };
 
 // Read before any pointer event reaches the map, so it cannot wait for one.
 function detectPointerType(): string | null {
@@ -122,46 +93,47 @@ const INITIAL_VIEW_STATE: ViewState = {
 };
 
 type DeckGLOverlayProps = {
-  layers: Layer[];
   pickingRadius?: number;
   onClick?: (info: PickingInfo) => void;
   onHover?: (info: PickingInfo) => void;
-  onOverlayReady?: (overlay: MapboxOverlay) => void;
+  onAfterRender: () => void;
+  onOverlayReady: (overlay: MapboxOverlay | null) => void;
 };
 
+// its layers are set outside React renders
 function DeckGLOverlay({
-  layers,
   pickingRadius,
   onClick,
   onHover,
+  onAfterRender,
   onOverlayReady,
 }: DeckGLOverlayProps) {
   const overlay = useControl(
     () =>
       new MapboxOverlay({
-        layers,
         pickingRadius,
         onClick,
         onHover,
+        onAfterRender,
         useDevicePixels: 2,
-        // luma.gl auto-enables WebGL debug mode when NODE_ENV !== "production",
-        // which wraps every GL call and tanks pan/zoom perf. Force it off.
+        // luma.gl turns on WebGL debug mode outside production, which wraps every GL call
+        // and slows pan and zoom.
         deviceProps: { debug: false },
       }),
   );
+
   useEffect(() => {
-    onOverlayReady?.(overlay);
+    onOverlayReady(overlay);
+
+    return () => onOverlayReady(null);
   }, [overlay, onOverlayReady]);
+
   try {
-    overlay.setProps({
-      layers,
-      pickingRadius,
-      onClick,
-      onHover,
-    });
+    overlay.setProps({ pickingRadius, onClick, onHover, onAfterRender });
   } catch {
-    // map state is mid-rebuild after gl context loss; next render picks up
+    // The map is mid-rebuild after a GL context loss. The next render sets the props.
   }
+
   return null;
 }
 
@@ -187,18 +159,18 @@ const createRasterStyle = (
   ],
 });
 
-// mbtiles as full style so maplibre swaps at once.
-function buildOfflineStyle(layer: MapLayer): StyleSpecification {
-  const path = `${API_BASE}${layer.url}`;
-  const url = path.startsWith("http") ? path : `${window.location.origin}${path}`;
-  const glyphsBase = API_BASE.startsWith("http")
-    ? API_BASE
-    : `${window.location.origin}${API_BASE}`;
-  if (layer.url.endsWith(".pbf")) {
+// An offline basemap is a full style, so the map swaps it in at once.
+function buildOfflineStyle(tileUrl: string, apiBase: string): StyleSpecification {
+  const url = `${apiBase}${tileUrl}`;
+
+  if (tileUrl.endsWith(".pbf")) {
+    // SAFETY: the bundled file is a valid style. A JSON import types its enum fields as plain
+    // strings.
     const base = openmaptilesStyle as unknown as StyleSpecification;
+
     return {
       ...base,
-      glyphs: `${glyphsBase}/glyphs/{fontstack}/{range}.pbf`,
+      glyphs: `${apiBase}/glyphs/{fontstack}/{range}.pbf`,
       sources: { openmaptiles: { type: "vector", tiles: [url] } },
       layers: base.layers.map((l) =>
         l.type === "symbol"
@@ -210,7 +182,6 @@ function buildOfflineStyle(layer: MapLayer): StyleSpecification {
   return createRasterStyle([url], "", 22);
 }
 
-// dark and street are hosted vector styles; satellite stays a raster style.
 const STYLES: Record<BaseLayer, StyleSpecification | string> = {
   dark: BASE_LAYER_SOURCES.dark.url,
   satellite: createRasterStyle(
@@ -221,7 +192,11 @@ const STYLES: Record<BaseLayer, StyleSpecification | string> = {
   street: BASE_LAYER_SOURCES.street.url,
 };
 
-const isBaseLayer = (s: string): s is BaseLayer => Object.hasOwn(STYLES, s);
+function mapStyleFor(baseLayer: string, apiBase: string): StyleSpecification | string {
+  if (baseLayer.startsWith("/tiles/")) return buildOfflineStyle(baseLayer, apiBase);
+
+  return STYLES[isBaseLayer(baseLayer) ? baseLayer : "dark"];
+}
 
 const DEFAULT_FILTER: EntityFilter = {
   tracks: { blue: true, red: true, neutral: true, unknown: true, unclassified: true },
@@ -237,30 +212,30 @@ export type MapActions = {
   getView: () => { lat: number; lng: number; zoom: number } | null;
 };
 
-type ChangeInfo = {
-  version: number;
-  geoChanged: boolean;
-  updatedIds?: Set<string>;
-};
-
 export type MapClickPoint = PathPoint;
 
 export type MapViewProps = {
-  entityMap?: Map<string, EntityData>;
-  lastChange?: ChangeInfo;
+  onEngineReady: (engine: MapEngine) => void;
+  // after the delta with this number is drawn
+  onDeltaDrawn: (seq: DeltaSeq) => void;
+  // after the map dropped a delta it could not read
+  onDeltaFailed: (seq: DeltaSeq) => void;
+  onDrawnChange?: (entities: EntityLookup) => void;
+  buildPathData: (entities: EntityLookup) => PathLayerData | null;
   filter?: EntityFilter;
-  selectedId?: string | null;
-  trackedId?: string | null;
+  // An online layer name, or the tile URL of an offline basemap.
   baseLayer?: string;
+  // The engine's origin. On Android it differs from the map page's own origin (file://).
+  apiBase: string;
   colorScheme?: "dark" | "light";
   initialView?: { lat: number; lng: number; zoom: number };
   coverageVisible?: boolean;
   shapesVisible?: boolean;
-  detectionsVisible?: boolean;
   trackHistoryVisible?: boolean;
   clusteringEnabled?: boolean;
+  gridVisible?: boolean;
+  mapInsets?: MapInset[];
   bullseyeCenter?: GeoPosition | null;
-  pathData?: PathLayerData | null;
   activeTool?: ActiveTool;
   editablePathId?: string | null;
   hiddenMapLayerIds?: ReadonlySet<string>;
@@ -289,31 +264,30 @@ export type MapViewProps = {
     lat: number,
     lng: number,
   ) => void | Promise<void>;
-  onReady?: () => void | Promise<void>;
   onActionsReady?: (actions: MapActions) => void;
   onTrackingLost?: () => void | Promise<void>;
   onViewChange?: (lat: number, lng: number, zoom: number) => void | Promise<void>;
   onPointerTypeChange?: (pointerType: string) => void | Promise<void>;
 };
 
-const EMPTY_MAP: Map<string, EntityData> = new Map();
-
 export function MapView({
-  entityMap = EMPTY_MAP,
-  lastChange,
+  onEngineReady,
+  onDeltaDrawn,
+  onDeltaFailed,
+  onDrawnChange,
+  buildPathData,
   filter = DEFAULT_FILTER,
-  selectedId = null,
-  trackedId = null,
   baseLayer = "satellite",
+  apiBase,
   colorScheme = "dark",
   initialView,
   coverageVisible = false,
   shapesVisible = true,
-  detectionsVisible = false,
   trackHistoryVisible = false,
   clusteringEnabled = true,
+  gridVisible = false,
+  mapInsets,
   bullseyeCenter = null,
-  pathData = null,
   activeTool = "none",
   editablePathId = null,
   hiddenMapLayerIds,
@@ -327,7 +301,6 @@ export function MapView({
   onPathInsert,
   onDoubleClickFinish,
   onRadialRequest,
-  onReady,
   onActionsReady,
   onTrackingLost,
   onViewChange,
@@ -371,6 +344,35 @@ export function MapView({
     ? { longitude: initialView.lng, latitude: initialView.lat, zoom: initialView.zoom }
     : INITIAL_VIEW_STATE;
   const [viewState, setViewState] = useState<ViewState>(resolvedInitialView);
+
+  const { viewportBounds, gridGeometry, gridLayers, refreshViewportBounds } = useMgrsGrid({
+    mapRef,
+    visible: gridVisible,
+    zoom: viewState.zoom,
+    baseLayer: onlineBaseLayer ?? "dark",
+  });
+
+  // A new style object makes the map diff and reload its style, so the style is built only when the base layer
+  // changes, and an offline basemap's full style is not rebuilt on every render.
+  const [mapStyle, setMapStyle] = useState(() => ({
+    baseLayer,
+    apiBase,
+    style: mapStyleFor(baseLayer, apiBase),
+  }));
+
+  if (mapStyle.baseLayer !== baseLayer || mapStyle.apiBase !== apiBase) {
+    setMapStyle({ baseLayer, apiBase, style: mapStyleFor(baseLayer, apiBase) });
+  }
+
+  // moves that change no zoom leave the centre in state behind, so placing reads it from the map as it starts
+  useLayoutEffect(() => {
+    const center = isPlacing ? mapRef.current?.getMap().getCenter() : undefined;
+
+    if (!center) return;
+
+    setViewState((previous) => ({ ...previous, latitude: center.lat, longitude: center.lng }));
+  }, [isPlacing]);
+
   const [fontLoaded, setFontLoaded] = useState(false);
   const [pointerType, setPointerType] = useState<string | null>(detectPointerType);
   const pointerTypeRef = useRef<string | null>(pointerType);
@@ -383,15 +385,33 @@ export function MapView({
   const onMapClickRef = useRef(onMapClick);
   const onPathDragRef = useRef(onPathDrag);
   const onPathInsertRef = useRef(onPathInsert);
-  const pathDataRef = useRef(pathData);
+  const pathDataRef = useRef<PathLayerData | null>(null);
   const activeToolRef = useRef(activeTool);
   const onRadialRequestRef = useRef(onRadialRequest);
   const onDoubleClickFinishRef = useRef(onDoubleClickFinish);
   const getRangePreviewLabelRef = useRef(getRangePreviewLabel);
+  const onDeltaDrawnRef = useRef(onDeltaDrawn);
+  const onDeltaFailedRef = useRef(onDeltaFailed);
+  const onDrawnChangeRef = useRef(onDrawnChange);
+  const onTrackingLostRef = useRef(onTrackingLost);
   const pathBaseLayerRef = useRef<BaseLayer>(onlineBaseLayer ?? "dark");
   const overlayRef = useRef<MapboxOverlay | null>(null);
-  const baseLayersRef = useRef<Layer[]>([]);
   const pathInteractionLayersRef = useRef<Layer[]>([]);
+
+  const [{ engine, renderer }] = useState(() => {
+    const layerRenderer = createLayerRenderer({ onAtlasReady: () => mapEngine.redraw() });
+
+    const mapEngine = createMapEngine({
+      renderer: layerRenderer,
+      onDrawn: (seq) => onDeltaDrawnRef.current(seq),
+      onDeltaFailed: (seq) => onDeltaFailedRef.current(seq),
+      createClusterWorker: createClusterWorkerClient,
+    });
+
+    return { engine: mapEngine, renderer: layerRenderer };
+  });
+
+  const drawnEntities = () => sideLookup(engine.drawn().side);
   const pathPreviewRef = useRef<{
     preview: RangePreview;
     closingVertex: PathVertex | null;
@@ -402,28 +422,40 @@ export function MapView({
   const refreshRangeAimRef = useRef<() => void>(() => {});
   const suppressRangeTapRef = useRef(false);
   const actionsReadyCalledRef = useRef(false);
-  const shapesCollectionRef = useRef<FeatureCollection<ShapeFeature["geometry"], ShapeProperties>>({
-    type: "FeatureCollection",
-    features: [],
-  });
-  const shapeEntityIdsRef = useRef(new Set<string>());
-  const lastShapeVersionRef = useRef(-1);
-  const lastTrackedPositionRef = useRef<{ lat: number; lng: number } | null>(null);
+  const pluginLayersRef = useRef<ReturnType<typeof createPluginMapLayers> | null>(null);
   const isDraggingRef = useRef(false);
   const dragTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastLayerClickTimeRef = useRef(0);
   const isAnimatingRef = useRef(false);
   const pressRef = useRef<{ t: number; x: number; y: number } | null>(null);
-  const [overlapOffsets, setOverlapOffsets] = useState<Map<string, [number, number]> | null>(null);
-  const [expandedAssemblies, setExpandedAssemblies] = useState<Set<string> | null>(null);
-  const overlapActivationZoomRef = useRef<number | null>(null);
-  const assemblyMinZoomRef = useRef<number | null>(null);
+  const [openOnMap, setOpenOnMap] = useState(NOTHING_OPEN);
+  const [localInsets, setLocalInsets] = useState<MapInset[]>([]);
+
+  const gridLabelLayers = useMemo(
+    () =>
+      gridGeometry && viewportBounds
+        ? [
+            new MgrsGridLabelLayer({
+              id: "mgrs-grid-labels",
+              geometry: gridGeometry,
+              bounds: viewportBounds,
+              mapInsets: [...(mapInsets ?? []), ...localInsets],
+              baseLayer: onlineBaseLayer ?? "dark",
+            }),
+          ]
+        : [],
+    [gridGeometry, viewportBounds, mapInsets, localInsets, onlineBaseLayer],
+  );
+
   const sizeObserverRef = useRef<ResizeObserver | null>(null);
   const sizeReconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pathDragCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
-    document.fonts.load("16px Inter").then(() => setFontLoaded(true));
+    document.fonts
+      .load(LABEL_FONT)
+      .catch((error: unknown) => console.error("[MapView] Inter failed to load:", error))
+      .finally(() => setFontLoaded(true));
   }, []);
 
   useEffect(() => {
@@ -431,56 +463,72 @@ export function MapView({
   }, []);
 
   useEffect(() => {
+    onEngineReady(engine);
+
     return () => {
       sizeObserverRef.current?.disconnect();
       pathDragCleanupRef.current?.();
+      pluginLayersRef.current?.dispose();
       stopClosingPulse();
       if (sizeReconcileTimerRef.current) clearTimeout(sizeReconcileTimerRef.current);
+      engine.dispose();
+      renderer.dispose();
     };
   }, []);
 
-  // Synced after commit rather than during render: a ref written mid-render is
-  // a mutation React is free to throw away, and these are read from handlers
-  // that can fire before a passive effect would have run.
+  // Synced after commit rather than during render. React may throw away a ref written
+  // mid-render, and handlers that can fire before a passive effect runs read these.
   useLayoutEffect(() => {
     viewStateRef.current = viewState;
     onEntityClickRef.current = onEntityClick;
     onMapClickRef.current = onMapClick;
     onPathDragRef.current = onPathDrag;
     onPathInsertRef.current = onPathInsert;
-    pathDataRef.current = pathData;
     activeToolRef.current = activeTool;
     onRadialRequestRef.current = onRadialRequest;
     onDoubleClickFinishRef.current = onDoubleClickFinish;
+    onDeltaDrawnRef.current = onDeltaDrawn;
+    onDeltaFailedRef.current = onDeltaFailed;
+    onDrawnChangeRef.current = onDrawnChange;
+    onTrackingLostRef.current = onTrackingLost;
     editablePathIdRef.current = editablePathId;
     getRangePreviewLabelRef.current = getRangePreviewLabel;
     pathBaseLayerRef.current = onlineBaseLayer ?? "dark";
   });
 
-  // Update debounce timer when selection changes from outside (e.g., left panel)
-  useEffect(() => {
-    if (selectedId) {
-      lastLayerClickTimeRef.current = Date.now();
-    }
-  }, [selectedId]);
-
-  // Enter on selected entity opens radial at entity's position.
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
       if (e.key !== "Enter") return;
-      // Enter finishes whatever is being placed or edited, handled in the app
+      // The app handles Enter while something is being placed or edited.
       if (activeTool !== "none" || editablePathId) return;
+
+      const { side } = engine.drawn();
+      const { selectedId } = side.view;
+
       if (!selectedId) return;
-      const entity = entityMap.get(selectedId);
+
+      const entity = entityById(side, selectedId);
+
       if (!entity?.position) return;
+
       const map = mapRef.current?.getMap();
+
       if (!map) return;
+
       const p = map.project([entity.position.lng, entity.position.lat]);
-      onRadialRequestRef.current?.(selectedId, p.x, p.y, entity.position.lat, entity.position.lng);
+      void onRadialRequestRef.current?.(
+        selectedId,
+        p.x,
+        p.y,
+        entity.position.lat,
+        entity.position.lng,
+      );
     };
+
     window.addEventListener("keydown", handleKey);
+
     return () => window.removeEventListener("keydown", handleKey);
-  }, [selectedId, entityMap, activeTool, editablePathId]);
+  }, [activeTool, editablePathId]);
 
   const setCursor = (cursor: string) => {
     const canvas = mapRef.current?.getCanvas();
@@ -490,8 +538,14 @@ export function MapView({
   };
 
   const pickEntityId = (x: number, y: number) => {
-    const infos = overlayRef.current?.pickObjects({ x: x - 8, y: y - 8, width: 16, height: 16 });
-    return findPickedEntityId((infos ?? []).map((info) => info.object));
+    const info = overlayRef.current?.pickObject({
+      x,
+      y,
+      radius: 8,
+      layerIds: ["entities", "entities-overflow"],
+    });
+
+    return findPickedEntityId(info ? [info.object] : []);
   };
 
   const pickPathEntityId = (x: number, y: number) => {
@@ -503,7 +557,8 @@ export function MapView({
       layerIds: [PATH_LINE_CASING_LAYER_ID, PATH_SEGMENT_LABEL_LAYER_ID, PATH_TOTAL_LABEL_LAYER_ID],
     });
     const pathId = findPickedPathId(info?.object);
-    return pathId && entityMap.has(pathId) ? pathId : null;
+
+    return pathId && drawnEntities().has(pathId) ? pathId : null;
   };
 
   const editablePathIdRef = useRef(editablePathId);
@@ -533,7 +588,8 @@ export function MapView({
       layerIds: ["shapes", PATH_FILL_LAYER_ID],
     });
     const id = findPickedShapeId(info?.object);
-    return id && entityMap.has(id) ? id : null;
+
+    return id && drawnEntities().has(id) ? id : null;
   };
 
   const pickEditableFreeformSegment = (x: number, y: number) => {
@@ -550,15 +606,15 @@ export function MapView({
     return target?.pathId === editableId ? target : null;
   };
 
-  // Open radial for whatever is under the pointer.
-  // Right click on web, long press on touch (manual for Android).
+  // Right click on web, long press on touch. The long press is timed by hand for Android.
   const setupRadialTriggers = (map: ReturnType<NonNullable<typeof mapRef.current>["getMap"]>) => {
     const fire = (e: MapMouseEvent | MapTouchEvent) => {
       const id =
         pickEntityId(e.point.x, e.point.y) ??
         pickPathEntityId(e.point.x, e.point.y) ??
         pickShapeEntityId(e.point.x, e.point.y);
-      onRadialRequestRef.current?.(id, e.point.x, e.point.y, e.lngLat.lat, e.lngLat.lng);
+
+      void onRadialRequestRef.current?.(id, e.point.x, e.point.y, e.lngLat.lat, e.lngLat.lng);
     };
 
     let holdTimer: ReturnType<typeof setTimeout> | undefined;
@@ -566,9 +622,8 @@ export function MapView({
 
     map.on("contextmenu", (e) => {
       e.preventDefault();
-      // the same right-click otherwise bubbles to the radial's dismiss listener
-      // and closes the menu it just opened. only surfaces on Windows, which
-      // fires contextmenu on mouse-up after that listener is already live.
+      // Windows fires contextmenu on mouse-up, after the radial's dismiss listener is live.
+      // Without this, the same right click bubbles to it and closes the menu it just opened.
       e.originalEvent.stopPropagation();
       fire(e);
     });
@@ -614,7 +669,7 @@ export function MapView({
       (path) => path.id === pathDataRef.current?.drawingId,
     );
     const lastPosition = drawingPath?.vertices.at(-1)?.position;
-    const entityPosition = entityMap.get(entityId)?.position;
+    const entityPosition = drawnEntities().get(entityId)?.position;
     if (
       lastPosition &&
       entityPosition &&
@@ -650,17 +705,22 @@ export function MapView({
   const drawingPreviewRef = useRef<Layer[]>([]);
   const lastHoverPointRef = useRef<{ x: number; y: number } | null>(null);
 
-  // vertex dots stay above preview lines, so a preview never draws through the
-  // point it is anchored to
-  const overlayLayers = (base: readonly Layer[]) =>
-    composePathLayers(base, [...drawingPreviewRef.current, ...pathInteractionLayersRef.current]);
-
+  // The renderer keeps vertex dots above these previews, so a preview never draws through the
+  // point it is anchored to.
   const applyOverlayLayers = () => {
-    overlayRef.current?.setProps({ layers: overlayLayers(baseLayersRef.current) });
+    renderer.setInteractionLayers([
+      ...drawingPreviewRef.current,
+      ...pathInteractionLayersRef.current,
+    ]);
   };
 
-  // tapping a closable path's own first vertex lands exactly on it, which is how
-  // a freeform closes into an area
+  const [handleOverlayReady] = useState(() => (overlay: MapboxOverlay | null) => {
+    overlayRef.current = overlay;
+    renderer.setOverlay(overlay);
+  });
+
+  // A tap on a closable path's first vertex lands exactly on it, which is how
+  // a freeform closes into an area.
   const drawingTapPosition = (
     point: { x: number; y: number },
     coordinate: GeoPosition,
@@ -669,7 +729,7 @@ export function MapView({
   const placingPath = () => findPlacingPath(pathDataRef.current);
 
   const closingVertexAt = (point: { x: number; y: number }): PathVertex | null => {
-    // Only closing gets a finger-sized pick radius; ordinary vertex picks stay narrow.
+    // Only closing gets a finger-sized pick radius. Ordinary vertex picks stay narrow.
     const info = overlayRef.current?.pickObject({
       x: point.x,
       y: point.y,
@@ -750,9 +810,9 @@ export function MapView({
     pulseFrameRef.current = requestAnimationFrame(runClosingPulse);
   };
 
-  // an anchoring path hit-tests, so aim lands on the entity rather than the
-  // cursor. everything else unprojects, snapped to its first vertex when that
-  // would close the path
+  // An anchoring path hit-tests, so aim lands on the entity rather than the
+  // cursor. Everything else unprojects, snapped to its first vertex when that
+  // would close the path.
   const aimTarget = (
     point: { x: number; y: number },
     anchors: boolean,
@@ -762,7 +822,7 @@ export function MapView({
       const resolution = resolveRangeAtScreenPoint(point, undefined, pickedPathVertex);
       if (!resolution) return undefined;
       return resolution.point.type === "entity"
-        ? entityMap.get(resolution.point.entityId)?.position
+        ? drawnEntities().get(resolution.point.entityId)?.position
         : resolution.point.position;
     }
     const position = mapRef.current?.getMap().unproject([point.x, point.y]);
@@ -831,7 +891,7 @@ export function MapView({
     }
     const position = coordinate ?? mapRef.current?.getMap().unproject([point.x, point.y]);
     if (!position) return;
-    // the leg the preview was drawing has just been placed
+    // The leg the preview was drawing has just been placed.
     clearRangeAim();
     void onMapClickRef.current?.({
       type: "coordinate",
@@ -853,7 +913,7 @@ export function MapView({
     }
   };
 
-  // the map panned with the cursor, so the release point is still the target
+  // The map panned with the cursor, so the release point is still the target.
   const commitRangeAfterSlippedClick = (
     event: React.PointerEvent,
     elapsedMs: number,
@@ -890,8 +950,8 @@ export function MapView({
           commitRangeAtScreenPoint(coordinate.point, coordinate.position);
           return;
         }
-        // pressing a vertex captures the pointer, so a tap meant to close the
-        // ring never reaches the map's click handler
+        // Pressing a vertex captures the pointer, so a tap meant to close the
+        // ring never reaches the map's click handler.
         const closing = closingVertexAt(coordinate.point);
         if (closing) {
           clearRangeAim();
@@ -924,13 +984,14 @@ export function MapView({
   };
 
   const handleMapLoad = () => {
-    onReady?.();
-
     if (actionsReadyCalledRef.current) return;
     actionsReadyCalledRef.current = true;
 
     const map = mapRef.current?.getMap();
     if (map) {
+      map.touchZoomRotate.disableRotation();
+      map.keyboard.disableRotation();
+
       const center = map.getCenter();
       setViewState({
         longitude: center.lng,
@@ -940,25 +1001,62 @@ export function MapView({
       });
       setupRadialTriggers(map);
       pathDragCleanupRef.current = setupRangeDrag(map);
+      pluginLayersRef.current = createPluginMapLayers(map, apiBase);
+      updatePluginLayers();
 
-      // windows: the container sometimes reads 0 while the map is sizing, so
-      // maplibre sticks at a small fallback size and never recovers. resize on
-      // mismatch, debounced so window drags don't thrash it.
+      // On Windows the container sometimes reads 0 while the map sizes, and the map then sticks
+      // at a small fallback size. Resize on a mismatch, debounced so window drags do not thrash it.
       const container = map.getContainer();
+      const controls = [...container.querySelectorAll(".maplibregl-ctrl")];
       const reconcileSize = () => {
         const canvas = map.getCanvas();
+
         if (
           canvas.clientWidth !== container.clientWidth ||
           canvas.clientHeight !== container.clientHeight
         ) {
           map.resize();
         }
+
+        const origin = canvas.getBoundingClientRect();
+
+        const next = controls.map((control) => {
+          const rect = control.getBoundingClientRect();
+
+          return {
+            x: rect.left - origin.left,
+            y: rect.top - origin.top,
+            width: rect.width,
+            height: rect.height,
+          };
+        });
+
+        setLocalInsets((previous) =>
+          previous.length === next.length &&
+          previous.every((rect, i) => {
+            const other = next[i]!;
+
+            return (
+              rect.x === other.x &&
+              rect.y === other.y &&
+              rect.width === other.width &&
+              rect.height === other.height
+            );
+          })
+            ? previous
+            : next,
+        );
+
+        refreshViewportBounds(true);
       };
+
       sizeObserverRef.current = new ResizeObserver(() => {
         if (sizeReconcileTimerRef.current) clearTimeout(sizeReconcileTimerRef.current);
         sizeReconcileTimerRef.current = setTimeout(reconcileSize, 150);
       });
       sizeObserverRef.current.observe(container);
+
+      for (const control of controls) sizeObserverRef.current.observe(control);
       reconcileSize();
     }
 
@@ -988,170 +1086,22 @@ export function MapView({
     onActionsReady?.(actions);
   };
 
-  const trackedEntity = trackedId ? entityMap.get(trackedId) : null;
+  const pluginLayerUi = { hiddenIds: hiddenMapLayerIds, opacity: mapLayerOpacityOverrides };
+  const pluginLayerUiRef = useRef(pluginLayerUi);
+
+  const updatePluginLayers = () =>
+    pluginLayersRef.current?.update(() => drawnEntities().values(), pluginLayerUiRef.current);
 
   useEffect(() => {
-    if (trackedId) {
-      if (trackedEntity?.position) {
-        const pos = trackedEntity.position;
-        const lastPos = lastTrackedPositionRef.current;
+    pluginLayerUiRef.current = pluginLayerUi;
+    updatePluginLayers();
+  }, [hiddenMapLayerIds, mapLayerOpacityOverrides]);
 
-        if (!lastPos || lastPos.lat !== pos.lat || lastPos.lng !== pos.lng) {
-          lastTrackedPositionRef.current = { lat: pos.lat, lng: pos.lng };
-          mapRef.current?.easeTo({
-            center: [pos.lng, pos.lat],
-            duration: 300,
-          });
-        }
-      } else {
-        if (lastTrackedPositionRef.current) {
-          lastTrackedPositionRef.current = null;
-          onTrackingLost?.();
-        }
-      }
-    } else {
-      lastTrackedPositionRef.current = null;
-    }
-  }, [trackedId, trackedEntity, onTrackingLost]);
+  const updateOpenOnMap = (event: OpenOnMapEvent) => {
+    if (nextOpenOnMap(openOnMap, event) === openOnMap) return;
 
-  // Sync plugin-published map layers with the underlying maplibre map
-  const mountedMapLayersRef = useRef(new Map<string, string>());
-  useEffect(() => {
-    const map = mapRef.current?.getMap();
-    if (!map) return;
-
-    const ensure = () => {
-      const wanted = new Set<string>();
-
-      // Sort by zIndex so higher renders on top
-      const mapLayers = [...entityMap.values()]
-        .flatMap((e) => (e.mapLayer ? [{ id: e.id, layer: e.mapLayer }] : []))
-        .sort((a, b) => {
-          const za = a.layer.zIndex ?? 0;
-          const zb = b.layer.zIndex ?? 0;
-          return za === zb ? a.id.localeCompare(b.id) : za - zb;
-        });
-
-      for (const { id, layer } of mapLayers) {
-        if (hiddenMapLayerIds?.has(id)) continue;
-        // mbtiles render via mapStyle, not here.
-        if (layer.url?.startsWith("/tiles/")) continue;
-        wanted.add(id);
-
-        const sourceId = `plugin-map-layer-${id}`;
-        const layerId = sourceId;
-        const last = mountedMapLayersRef.current.get(id);
-        const opacity = mapLayerOpacityOverrides?.[id] ?? (layer.opacity || 1);
-
-        if (last && last !== layer.url) {
-          for (const ml of map.getStyle().layers ?? []) {
-            if (ml.id === layerId || ml.id.startsWith(sourceId + "-")) {
-              map.removeLayer(ml.id);
-            }
-          }
-          if (map.getSource(sourceId)) map.removeSource(sourceId);
-          mountedMapLayersRef.current.delete(id);
-        }
-
-        if (!map.getSource(sourceId)) {
-          if (layer.kind === "tiles") {
-            map.addSource(sourceId, {
-              type: "raster",
-              tiles: [`${API_BASE}/map/${id}/{z}/{x}/{y}.png`],
-              tileSize: 256,
-            });
-          } else {
-            map.addSource(sourceId, {
-              type: "image",
-              url: `${API_BASE}/map/${id}/image`,
-              coordinates: [
-                [layer.west!, layer.north!],
-                [layer.east!, layer.north!],
-                [layer.east!, layer.south!],
-                [layer.west!, layer.south!],
-              ],
-            });
-          }
-          map.addLayer({ id: layerId, type: "raster", source: sourceId });
-        } else if (layer.kind === "image") {
-          (map.getSource(sourceId) as ImageSource).setCoordinates([
-            [layer.west!, layer.north!],
-            [layer.east!, layer.north!],
-            [layer.east!, layer.south!],
-            [layer.west!, layer.south!],
-          ]);
-        }
-
-        map.setPaintProperty(layerId, "raster-opacity", opacity);
-        mountedMapLayersRef.current.set(id, layer.url);
-      }
-
-      // Drop layers for hidden entities.
-      // Vector tilesets match by prefix instead of exact id.
-      for (const id of [...mountedMapLayersRef.current.keys()]) {
-        if (wanted.has(id)) continue;
-        const sourceId = `plugin-map-layer-${id}`;
-        for (const ml of map.getStyle().layers ?? []) {
-          if (ml.id === sourceId || ml.id.startsWith(sourceId + "-")) {
-            map.removeLayer(ml.id);
-          }
-        }
-        if (map.getSource(sourceId)) map.removeSource(sourceId);
-        mountedMapLayersRef.current.delete(id);
-      }
-    };
-
-    const onStyleLoad = () => {
-      mountedMapLayersRef.current.clear();
-      ensure();
-    };
-    if (map.isStyleLoaded()) ensure();
-    map.on("style.load", onStyleLoad);
-    return () => {
-      map.off("style.load", onStyleLoad);
-    };
-  }, [entityMap, lastChange?.version, hiddenMapLayerIds, mapLayerOpacityOverrides, baseLayer]);
-
-  const version = lastChange?.version ?? 0;
-  if (version !== lastShapeVersionRef.current) {
-    lastShapeVersionRef.current = version;
-
-    let shapesChanged = false;
-    const updatedIds = lastChange?.updatedIds;
-
-    if (updatedIds) {
-      for (const id of updatedIds) {
-        const hasShape = !!entityMap.get(id)?.shape;
-        if (hasShape) {
-          shapeEntityIdsRef.current.add(id);
-          shapesChanged = true;
-        } else if (shapeEntityIdsRef.current.delete(id)) {
-          shapesChanged = true;
-        }
-      }
-    }
-
-    for (const id of shapeEntityIdsRef.current) {
-      if (!entityMap.has(id)) {
-        shapeEntityIdsRef.current.delete(id);
-        shapesChanged = true;
-      }
-    }
-
-    if (shapesChanged) {
-      const shapeFeatures: ShapeFeature[] = [];
-      for (const id of shapeEntityIdsRef.current) {
-        const e = entityMap.get(id);
-        if (!e?.shape) continue;
-        const affiliation = e.affiliation ?? "unknown";
-        shapeFeatures.push(...shapeToFeatures(e.id, e.shape, affiliation, e.isDrawn));
-      }
-      shapesCollectionRef.current = { type: "FeatureCollection", features: shapeFeatures };
-    }
-  }
-
-  const integerZoom = Math.floor(viewState.zoom);
-  const showSectors = integerZoom >= SECTOR_MIN_ZOOM && detectionsVisible;
+    setOpenOnMap((open) => nextOpenOnMap(open, event));
+  };
 
   const handleEntityClick = (id: string): boolean => {
     const decision = resolveEntityLayerClick(
@@ -1162,20 +1112,17 @@ export function MapView({
     if (decision === "refuse") return false;
 
     lastLayerClickTimeRef.current = Date.now();
-    // a tool that anchors takes the entity as its point rather than selecting it
+    // A tool that anchors takes the entity as its point rather than selecting it.
     if (decision === "anchor") {
       commitRangeEntity(id);
       return true;
     }
-    if (expandedAssemblies && expandedAssemblies.size > 0) {
-      const parentId = entityMap.get(id)?.assemblyParentId;
-      const isInsideAssembly =
-        expandedAssemblies.has(id) || (parentId != null && expandedAssemblies.has(parentId));
-      if (!isInsideAssembly) {
-        setExpandedAssemblies(null);
-        assemblyMinZoomRef.current = null;
-      }
-    }
+
+    updateOpenOnMap({
+      type: "entity-clicked",
+      id,
+      parentId: drawnEntities().get(id)?.assemblyParentId,
+    });
     void onEntityClickRef.current?.(id);
     return true;
   };
@@ -1200,10 +1147,7 @@ export function MapView({
     }
     lastLayerClickTimeRef.current = Date.now();
     isAnimatingRef.current = true;
-    if (expandedAssemblies) {
-      setExpandedAssemblies(null);
-      assemblyMinZoomRef.current = null;
-    }
+    updateOpenOnMap({ type: "cluster-clicked" });
     mapRef.current?.flyTo({
       center: [lng, lat],
       zoom: Math.min(expansionZoom + 1, 20),
@@ -1213,15 +1157,20 @@ export function MapView({
   };
 
   const handleAssemblyExpand = (rootId: string) => {
-    const root = entityMap.get(rootId);
+    const { side } = engine.drawn();
+    const root = entityById(side, rootId);
+
     if (!root?.position) return;
 
     let minLat = root.position.lat;
     let maxLat = root.position.lat;
     let minLng = root.position.lng;
     let maxLng = root.position.lng;
-    for (const e of entityMap.values()) {
-      if (e.assemblyParentId === rootId && e.position) {
+
+    for (const childId of side.children.get(rootId) ?? []) {
+      const e = entityById(side, childId);
+
+      if (e?.position) {
         minLat = Math.min(minLat, e.position.lat);
         maxLat = Math.max(maxLat, e.position.lat);
         minLng = Math.min(minLng, e.position.lng);
@@ -1229,12 +1178,14 @@ export function MapView({
       }
     }
 
-    // Only auto-zoom when children are geographically spread (~11m+).
-    // Colocated children (e.g. sensors on a person) use pixel-offset spread instead.
+    // Zoom only when the children are spread out, about 11 m or more apart. Colocated children,
+    // such as sensors on a person, spread by pixel offset instead.
     const isSpread = maxLat - minLat > 0.0001 || maxLng - minLng > 0.0001;
+    let fittedZoom: number | null = null;
 
     if (isSpread) {
       const map = mapRef.current;
+
       if (map) {
         const cam = map.cameraForBounds(
           [
@@ -1243,8 +1194,10 @@ export function MapView({
           ],
           { padding: 120 },
         );
+
         if (cam?.zoom != null) {
-          assemblyMinZoomRef.current = Math.floor(cam.zoom) - 2;
+          fittedZoom = cam.zoom;
+
           if (cam.zoom > viewState.zoom) {
             lastLayerClickTimeRef.current = Date.now();
             isAnimatingRef.current = true;
@@ -1254,287 +1207,186 @@ export function MapView({
       }
     }
 
-    setExpandedAssemblies(new Set([rootId]));
+    // Starting a flight ends a running camera move, and that move's end checks the zoom limits,
+    // so this comes after the flight starts.
+    updateOpenOnMap({ type: "group-opened", rootId, fittedZoom });
   };
-
-  const map = mapRef.current;
-  const container = map?.getContainer();
-  const vpWidth = container?.clientWidth ?? 1200;
-  const vpHeight = container?.clientHeight ?? 800;
-
-  const needsGroundScale =
-    bullseyeCenter !== null || (pathData?.paths.some((path) => path.segments.length > 0) ?? false);
-  let metersPerPx: number | null = null;
-  if (map && needsGroundScale) {
-    const y = vpHeight / 2;
-    const p0 = map.unproject([vpWidth / 2, y]);
-    const p1 = map.unproject([vpWidth / 2 + 1, y]);
-    metersPerPx = p0.distanceTo(p1);
-  }
-
-  const pathAnchorEntityIds = [
-    ...new Set(
-      (pathData?.paths ?? []).flatMap((path) =>
-        isPathLegible(path, metersPerPx)
-          ? path.vertices.flatMap((vertex) => (vertex.entityId ? [vertex.entityId] : []))
-          : [],
-      ),
-    ),
-  ];
-
-  const {
-    layers: clusterLayers,
-    selectionData,
-    labelData,
-    coverageEntities,
-    renderedEntityIds,
-  } = useEntityClusters({
-    entityMap,
-    lastChange,
-    filter,
-    selectedId,
-    shapesVisible,
-    detectionsVisible,
-    clusteringEnabled,
-    zoom: viewState.zoom,
-    pickable: activeTool !== "bullseye",
-    placementActive: activeTool !== "none",
-    overlapOffsets,
-    expandedAssemblies,
-    unclusteredIds: pathAnchorEntityIds,
-    onEntityClick: handleEntityClick,
-    onClusterClick: handleClusterClick,
-    onOverlapSpread: (offsets) => {
-      overlapActivationZoomRef.current = Math.floor(viewState.zoom);
-      setOverlapOffsets(offsets);
-    },
-    onAssemblyExpand: handleAssemblyExpand,
-    onAssemblyCollapse: () => {
-      setExpandedAssemblies(null);
-      assemblyMinZoomRef.current = null;
-    },
-  });
-
-  const coverageShapeIds = new Set<string>();
-  const trackShapeIds = new Set<string>();
-  for (const entity of entityMap.values()) {
-    if (entity.coverageEntityIds) {
-      for (const covId of entity.coverageEntityIds) coverageShapeIds.add(covId);
-    }
-    if (entity.trackHistoryId) trackShapeIds.add(entity.trackHistoryId);
-    if (entity.trackPredictionId) trackShapeIds.add(entity.trackPredictionId);
-  }
-
-  const coverageFeatures: ShapeFeature[] = [];
-  for (const entity of coverageEntities) {
-    if (!entity.coverageEntityIds) continue;
-    if (!coverageVisible && entity.id !== selectedId) continue;
-    for (const covId of entity.coverageEntityIds) {
-      const covEntity = entityMap.get(covId);
-      if (covEntity?.shape) {
-        coverageFeatures.push(
-          ...shapeToFeatures(covId, covEntity.shape, covEntity.affiliation ?? "unknown"),
-        );
-      }
-    }
-  }
-
-  const sectorData: SectorRenderData[] = [];
-  if (showSectors) {
-    for (const entity of coverageEntities) {
-      const sector = prepareSectorData(entity, colorScheme);
-      if (sector) sectorData.push(sector);
-    }
-  }
-
-  const selectedEntity = selectedId ? entityMap.get(selectedId) : null;
-  const selectedTrackShapeIds = new Set<string>();
-  if (selectedEntity?.trackHistoryId) selectedTrackShapeIds.add(selectedEntity.trackHistoryId);
-  if (selectedEntity?.trackPredictionId)
-    selectedTrackShapeIds.add(selectedEntity.trackPredictionId);
-
-  const assemblyOutlineIds = new Set<string>();
-  const visibleAssemblyOutlineIds = new Set<string>();
-  for (const entity of entityMap.values()) {
-    if (!entity.assemblyOutlineIds) continue;
-    // an outline only shows when its root is on the map
-    const rootVisible = renderedEntityIds.has(entity.id);
-    for (const id of entity.assemblyOutlineIds) {
-      assemblyOutlineIds.add(id);
-      if (rootVisible) visibleAssemblyOutlineIds.add(id);
-    }
-  }
-
-  // @TODO: enable when detection entities reliably have pose.parent
-  // const parentEntity = selectedEntity?.parentEntityId
-  //   ? entityMap.get(selectedEntity.parentEntityId)
-  //   : null;
-  // const pairingLineData =
-  //   selectedEntity && parentEntity
-  //     ? {
-  //         source: selectedEntity.position,
-  //         target: parentEntity.position,
-  //         affiliation: selectedEntity.affiliation ?? ("unknown" as const),
-  //       }
-  //     : null;
-
-  const shapeCtx: ShapeVisibilityContext = {
-    coverageShapeIds,
-    assemblyOutlineIds,
-    visibleAssemblyOutlineIds,
-    trackShapeIds,
-    filter,
-    selectedId,
-    selectedTrackShapeIds,
-    entityMap,
-    detectionsVisible,
-    trackHistoryVisible,
-    shapesVisible,
-  };
-  const samplingViewport = viewState.samplingViewport;
-  const shapeWorker = useShapeWorker(pathData, editablePathId, viewState.zoom, samplingViewport);
-  const localShapeFeatures: ShapeFeature[] = [];
-  for (const path of pathData?.paths ?? []) {
-    // the one still being placed is drawn imperatively, so it can follow the
-    // pointer without waiting for a render
-    if (path.kind === "range" || path.id === pathData?.drawingId) continue;
-    const stored = entityMap.get(path.id);
-    const prepared =
-      path.id === editablePathId
-        ? undefined
-        : shapeWorker?.prepared(path, viewState.zoom, samplingViewport);
-    const features = drawingPreviewFeatures(
-      {
-        path,
-        zoom: viewState.zoom,
-        viewport: samplingViewport,
-        affiliation: stored?.affiliation ?? "unclassified",
-      },
-      prepared,
-    );
-    const unresolved = path.vertices.some((vertex) => vertex.unresolved);
-    localShapeFeatures.push(
-      ...features.map((feature) =>
-        unresolved
-          ? { ...feature, properties: { ...feature.properties, lineStyle: "dashed" as const } }
-          : feature,
-      ),
-    );
-  }
-
-  const localShapeIds = new Set(localShapeFeatures.map((f) => f.properties.id));
-  const renderedShapes = localShapeIds.size
-    ? [
-        ...shapesCollectionRef.current.features.filter((f) => !localShapeIds.has(f.properties.id)),
-        ...localShapeFeatures,
-      ]
-    : shapesCollectionRef.current.features;
-  const visibleShapes = renderedShapes.filter((f) =>
-    isShapeVisible(f.properties.id, f.properties.affiliation, shapeCtx),
-  );
 
   // A shape under the pointer is scenery while a tool is placing. Refusing the
   // click is what lets it fall through and place the point.
   const handleShapeClick = (id: string): boolean => {
     if (activeToolRef.current !== "none") return false;
-    onEntityClickRef.current?.(id);
+
+    void onEntityClickRef.current?.(id);
+
     return true;
   };
 
   const handlePathClick = (pathId: string): boolean => {
-    if (activeToolRef.current !== "none" || !entityMap.has(pathId)) return false;
-    onEntityClickRef.current?.(pathId);
+    if (activeToolRef.current !== "none" || !drawnEntities().has(pathId)) return false;
+
+    void onEntityClickRef.current?.(pathId);
+
     return true;
   };
 
-  let bullseyeResult: ReturnType<typeof createBullseyeLayers> | null = null;
-  if (bullseyeCenter && map && metersPerPx !== null) {
-    // Same projection + rounding the ScaleControl uses internally
-    const SCALE_BAR_MAX_PX = 100;
-    const y = vpHeight / 2;
-    const left = map.unproject([0, y]);
-    const right = map.unproject([SCALE_BAR_MAX_PX, y]);
-    const maxMeters = left.distanceTo(right);
-    const scaleBarDistanceM = getRoundNum(maxMeters);
+  const layerUi: LayerUi = {
+    filter,
+    coverageVisible,
+    shapesVisible,
+    trackHistoryVisible,
+    zoom: viewState.zoom,
+    samplingViewport: viewState.samplingViewport,
+    baseLayer: onlineBaseLayer,
+    colorScheme,
+    fontLoaded,
+    gridLayers,
+    gridLabelLayers,
+    pickable: activeTool !== "bullseye",
+    placementActive: activeTool !== "none",
+    editablePathId,
+    bullseyeCenter,
+    overlapOffsets: openOnMap.stack?.offsets ?? null,
+    openAssemblyId: openOnMap.group?.rootId ?? null,
+    buildPathData,
+    onEntityClick: handleEntityClick,
+    onClusterClick: handleClusterClick,
+    onOverlapSpread: (offsets) =>
+      updateOpenOnMap({ type: "stack-spread", offsets, zoom: viewState.zoom }),
+    onAssemblyExpand: handleAssemblyExpand,
+    onShapeClick: handleShapeClick,
+    onPathClick: handlePathClick,
+  };
 
-    bullseyeResult = createBullseyeLayers({
-      center: bullseyeCenter,
-      scaleBarDistanceM,
-      metersPerPx,
-      viewportWidth: vpWidth,
-      viewportHeight: vpHeight,
-      baseLayer: onlineBaseLayer ?? "dark",
-    });
-  }
-
-  const pathRenderData = downgradeHiddenPathAnchors(pathData, renderedEntityIds);
-
-  const baseLayers: Layer[] = [
-    ...createCoverageLayer({
-      data: coverageFeatures,
-      visible: coverageVisible || coverageFeatures.length > 0,
-      baseLayer: onlineBaseLayer ?? "dark",
-    }),
-    createSensorSectorLayer({
-      data: sectorData,
-      visible: showSectors,
-    }),
-    ...createShapeLayer({
-      drawnColor: pathLineColor(onlineBaseLayer ?? "dark"),
-      fillColor: pathFillColor(onlineBaseLayer ?? "dark"),
-      baseLayer: onlineBaseLayer ?? "dark",
-      data: visibleShapes,
-      visible: visibleShapes.length > 0,
-      selectedId,
-      onClick: handleShapeClick,
-    }),
-    ...(bullseyeResult?.layers ?? []),
-    // @TODO: enable when detection entities reliably have pose.parent
-    // createPairingLineLayer({ data: pairingLineData }),
-    createSelectionLayer({
-      data: selectionData,
-    }),
-    // a range and bearing never covers a symbol. the anchored ring is wider than an icon, so it still
-    // reads from underneath.
-    ...createPathLayers({
-      data: pathRenderData,
-      baseLayer: onlineBaseLayer ?? "dark",
-      verticesPickable: true,
-      metersPerPx,
-      zoom: viewState.zoom,
-      viewport: samplingViewport,
-      projector: mapRef.current,
-      onPathClick: handlePathClick,
-      editablePathId,
-      selectedId,
-    }),
-    ...clusterLayers,
-    createLabelLayer({
-      data: labelData,
-      visible: fontLoaded && labelData.length > 0,
-      baseLayer: onlineBaseLayer ?? "dark",
-    }),
-    ...(bullseyeResult ? [bullseyeResult.centerLayer] : []),
-  ];
-  useEffect(() => {
-    baseLayersRef.current = baseLayers;
-  });
   // preventDefault on the event does not reach maplibre's own handler, so the zoom
-  // comes off entirely while a double-click means "done". touch never gets that far,
+  // comes off entirely while a double-click means "done". Touch never gets that far,
   // so it keeps the native double-tap zoom.
-  useEffect(() => {
+  const syncDoubleClickZoom = () => {
     const zoom = mapRef.current?.getMap().doubleClickZoom;
+
     if (!zoom) return;
+
     if (
       shouldFinishOnDoubleClick(
-        pointerType,
+        pointerTypeRef.current,
         placingPath()?.endsByGesture === true,
-        editablePathId !== null,
+        editablePathIdRef.current !== null,
       )
-    )
+    ) {
       zoom.disable();
-    else zoom.enable();
-  }, [activeTool, pathData, editablePathId, pointerType]);
+    } else {
+      zoom.enable();
+    }
+  };
+
+  useEffect(syncDoubleClickZoom, [activeTool, editablePathId, pointerType]);
+
+  // The drawn paths moved with their anchors, so the previews and tools that follow them redraw.
+  const afterPathsMoved = () => {
+    syncDoubleClickZoom();
+
+    if (activeToolRef.current === "none") return;
+
+    refreshRangeAimRef.current();
+
+    if (activeToolRef.current === "drawing") updateDrawingPreview(drawingAimPoint());
+  };
+
+  const latestRef = useRef({
+    updateOpenOnMap,
+    handleAssemblyExpand,
+    afterPathsMoved,
+    openAssemblyId: layerUi.openAssemblyId,
+    markerUi: { tracks: filter.tracks, shapesVisible, clusteringEnabled },
+  });
+
+  const [followCamera] = useState(() =>
+    createFollowCamera({
+      jumpTo: (position) => mapRef.current?.jumpTo({ center: [position.lng, position.lat] }),
+      onTrackingLost: () => void onTrackingLostRef.current?.(),
+    }),
+  );
+
+  const [assemblyRules] = useState(() =>
+    createAssemblyRules({
+      onCollapse: (rootId) => latestRef.current.updateOpenOnMap({ type: "group-hidden", rootId }),
+      onExpand: (rootId) => latestRef.current.handleAssemblyExpand(rootId),
+    }),
+  );
+
+  // the anchors of legible paths, which stand alone instead of clustering
+  const pathAnchorIdsRef = useRef<ReadonlySet<string>>(new Set());
+  const lastSelectedIdRef = useRef<string | null>(null);
+
+  const setMarkerUi = () => {
+    engine.setMarkerUi({
+      ...latestRef.current.markerUi,
+      unclusteredIds: pathAnchorIdsRef.current,
+    });
+  };
+
+  useLayoutEffect(() => {
+    const container = mapRef.current?.getContainer();
+
+    latestRef.current = {
+      updateOpenOnMap,
+      handleAssemblyExpand,
+      afterPathsMoved,
+      openAssemblyId: layerUi.openAssemblyId,
+      markerUi: { tracks: filter.tracks, shapesVisible, clusteringEnabled },
+    };
+
+    renderer.setUi(layerUi);
+    renderer.setViewport({
+      map: mapRef.current,
+      width: container?.clientWidth ?? 1200,
+      height: container?.clientHeight ?? 800,
+    });
+    engine.setIntegerZoom(Math.floor(viewState.zoom));
+    setMarkerUi();
+    engine.redraw();
+  });
+
+  useEffect(
+    () =>
+      renderer.subscribe((drawn, built, promoted) => {
+        const { side } = drawn;
+        const { selectedId, trackedId } = side.view;
+
+        pathDataRef.current = built.pathData;
+        followCamera(trackedId, trackedId ? entityById(side, trackedId)?.position : undefined);
+
+        // A selection made outside the map, such as in the left panel, restarts the click debounce.
+        if (selectedId && selectedId !== lastSelectedIdRef.current) {
+          lastLayerClickTimeRef.current = Date.now();
+        }
+
+        lastSelectedIdRef.current = selectedId;
+
+        assemblyRules({
+          selectedId,
+          clusteringEnabled: drawn.context.clusteringEnabled,
+          openAssemblyId: latestRef.current.openAssemblyId,
+          openAssemblyClustered: built.openAssemblyClustered,
+          selectedAssemblyId: built.selectedAssemblyId,
+          renderedEntityIds: built.renderedEntityIds,
+        });
+
+        if (promoted && touchesMapLayers(promoted)) updatePluginLayers();
+
+        const anchors = new Set(built.pathAnchorIds);
+
+        if (!sameIds(anchors, pathAnchorIdsRef.current)) {
+          pathAnchorIdsRef.current = anchors;
+          // the engine is mid-commit here, so the new cluster input goes in after it
+          queueMicrotask(setMarkerUi);
+        }
+
+        latestRef.current.afterPathsMoved();
+        onDrawnChangeRef.current?.(sideLookup(side));
+      }),
+    [],
+  );
 
   useEffect(() => {
     setCursor(
@@ -1559,8 +1411,7 @@ export function MapView({
     pathPreviewRef.current = null;
     pathInteractionLayersRef.current = [];
     applyOverlayLayers();
-  }, [activeTool, pathData, onlineBaseLayer]);
-  const layers = overlayLayers(baseLayers);
+  }, [activeTool, onlineBaseLayer]);
 
   const handleClick = (info: PickingInfo) => {
     const point = { x: info.x, y: info.y };
@@ -1584,11 +1435,8 @@ export function MapView({
         });
         return;
       case "clear-selection":
-        if (overlapOffsets) setOverlapOffsets(null);
-        if (expandedAssemblies) setExpandedAssemblies(null);
-        overlapActivationZoomRef.current = null;
-        assemblyMinZoomRef.current = null;
-        onEntityClickRef.current?.(null);
+        updateOpenOnMap({ type: "map-cleared" });
+        void onEntityClickRef.current?.(null);
         return;
       case "ignore":
         return;
@@ -1603,7 +1451,7 @@ export function MapView({
       info.layer?.id === PATH_VERTEX_LAYER_ID ? findPickedPathVertexTarget(info.object) : null;
     const placing = placingPath();
     if (placing?.drawsAsPath && pointerTypeRef.current !== "touch") {
-      // deck signals pointer-leave as a hover at (-1, -1)
+      // deck signals pointer-leave as a hover at (-1, -1).
       if (info.x < 0 || info.y < 0) clearRangeAim();
       else updateRangeAim({ x: info.x, y: info.y }, pickedPathVertex);
     }
@@ -1623,15 +1471,15 @@ export function MapView({
   };
 
   const drawingAimPoint = () => {
-    // touch has no hover, so there is no aim point between taps. what has been
-    // placed still draws; only the leg to an un-placed point goes.
+    // Touch has no hover, so there is no aim point between taps. What has been
+    // placed still draws. Only the leg to an unplaced point goes.
     if (pointerTypeRef.current === "touch") return null;
     return lastHoverPointRef.current;
   };
 
   useEffect(() => {
     updateDrawingPreview(activeTool === "drawing" ? drawingAimPoint() : null);
-  }, [activeTool, pathData]);
+  }, [activeTool]);
 
   const lastIntegerZoomRef = useRef(-1);
 
@@ -1652,21 +1500,13 @@ export function MapView({
 
     if (integerZoomChanged) {
       lastIntegerZoomRef.current = newIntegerZoom;
+      refreshViewportBounds(true);
 
-      if (!isAnimatingRef.current) {
-        const overlapZoom = overlapActivationZoomRef.current;
-        if (overlapZoom !== null && newIntegerZoom < overlapZoom - OVERLAP_ZOOM_TOLERANCE) {
-          if (overlapOffsets) setOverlapOffsets(null);
-          overlapActivationZoomRef.current = null;
-        }
-
-        const asmZoom = assemblyMinZoomRef.current;
-        if (asmZoom !== null && newIntegerZoom < asmZoom) {
-          if (expandedAssemblies) setExpandedAssemblies(null);
-          assemblyMinZoomRef.current = null;
-        }
-      }
+      if (!isAnimatingRef.current) updateOpenOnMap({ type: "zoomed", zoom: evt.viewState.zoom });
     }
+
+    if (!integerZoomChanged && gridVisible) refreshViewportBounds();
+
     if (integerZoomChanged || viewport !== previousViewport) {
       setViewState({
         longitude: evt.viewState.longitude,
@@ -1679,25 +1519,36 @@ export function MapView({
 
   const handleMoveEnd = (evt: ViewStateChangeEvent) => {
     refreshRangeAimAfterMapMove();
+    refreshViewportBounds();
 
     lastIntegerZoomRef.current = Math.floor(evt.viewState.zoom);
-    setViewState({
+    // The zoom buttons, the palette, flights and a wheel zoom that starts while the animation flag
+    // is up never close at the crossing, so the move's end checks the limits again.
+    updateOpenOnMap({ type: "zoomed", zoom: evt.viewState.zoom });
+
+    const next = {
       longitude: evt.viewState.longitude,
       latitude: evt.viewState.latitude,
       zoom: evt.viewState.zoom,
       samplingViewport: getSamplingViewport(),
-    });
-    onViewChange?.(evt.viewState.latitude, evt.viewState.longitude, evt.viewState.zoom);
-    // Delay clearing animation flag to let layers re-render after zoom
+    };
+
+    // A follow jump moves the centre on every commit, and only the placement reticle draws the centre, so a
+    // move renders only for a new zoom or sampling viewport, or while placing.
+    setViewState((previous) =>
+      isPlacing ||
+      previous.zoom !== next.zoom ||
+      previous.samplingViewport !== next.samplingViewport
+        ? next
+        : previous,
+    );
+    void onViewChange?.(evt.viewState.latitude, evt.viewState.longitude, evt.viewState.zoom);
+    // Delay clearing animation flag to let layers re-render after zoom.
+    // A move that started meanwhile, including one that interrupted this one, clears the flag when it ends.
     setTimeout(() => {
-      isAnimatingRef.current = false;
+      if (!mapRef.current?.isMoving()) isAnimatingRef.current = false;
     }, 200);
   };
-
-  const offlineBasemap = onlineBaseLayer ? null : entityMap?.get(baseLayer)?.mapLayer;
-  const mapStyle = offlineBasemap
-    ? buildOfflineStyle(offlineBasemap)
-    : STYLES[onlineBaseLayer ?? "dark"];
 
   return (
     <div
@@ -1723,14 +1574,14 @@ export function MapView({
     >
       <MapGL
         ref={mapRef}
-        mapStyle={mapStyle}
+        mapStyle={mapStyle.style}
         attributionControl={false}
         initialViewState={resolvedInitialView}
         onMove={handleMove}
         onMoveEnd={handleMoveEnd}
         onLoad={handleMapLoad}
-        // a map already loaded when the handler attaches never fires onLoad, so idle
-        // is the fallback that gets actions wired. handleMapLoad guards itself.
+        // A map already loaded when the handler attaches never fires onLoad, so idle
+        // is the fallback that wires the actions. handleMapLoad guards itself.
         onIdle={handleMapLoad}
         onDragStart={() => {
           if (dragTimeoutRef.current) {
@@ -1752,13 +1603,11 @@ export function MapView({
         touchPitch={false}
       >
         <DeckGLOverlay
-          layers={layers}
           pickingRadius={PATH_VERTEX_PICK_RADIUS}
           onClick={handleClick}
           onHover={handleHover}
-          onOverlayReady={(overlay) => {
-            overlayRef.current = overlay;
-          }}
+          onAfterRender={engine.onAfterRender}
+          onOverlayReady={handleOverlayReady}
         />
         <ScaleControl position="bottom-left" maxWidth={100} unit="metric" />
       </MapGL>

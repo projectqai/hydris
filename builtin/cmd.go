@@ -12,11 +12,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/projectqai/hydris/pkg/memconn"
 	"github.com/projectqai/hydris/pkg/tracing"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/test/bufconn"
 )
 
 var ServerURL string = "localhost:50051"
@@ -142,17 +142,27 @@ func ResetHTTPHandlers() {
 	registeredPatterns = make(map[string]bool)
 }
 
-const bufSize = 1024 * 1024
-
 var (
-	builtinListener *bufconn.Listener
-	builtinOnce     sync.Once
+	listenerMu      sync.Mutex
+	builtinListener *memconn.Listener
 )
 
-func GetBuiltinListener() *bufconn.Listener {
-	builtinOnce.Do(func() {
-		builtinListener = bufconn.Listen(bufSize)
-	})
+func GetBuiltinListener() *memconn.Listener {
+	listenerMu.Lock()
+	defer listenerMu.Unlock()
+	if builtinListener == nil {
+		builtinListener = memconn.Listen()
+	}
+	return builtinListener
+}
+
+// ResetBuiltinListener replaces the listener with a new one for an engine
+// that is starting. Stopping an engine closes its listener, and another
+// engine may start later in the same process.
+func ResetBuiltinListener() *memconn.Listener {
+	listenerMu.Lock()
+	defer listenerMu.Unlock()
+	builtinListener = memconn.Listen()
 	return builtinListener
 }
 
@@ -218,6 +228,9 @@ func newBuiltinConn(creds builtinCreds) (*grpc.ClientConn, error) {
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		BuiltinDialer(),
 		grpc.WithPerRPCCredentials(creds),
+		// a single value can be large (a 4K keyframe, a raw image): the
+		// default 4 MB cap ended reads and writes of streams carrying them
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(builtinMaxMsg), grpc.MaxCallSendMsgSize(builtinMaxMsg)),
 	}
 	// Propagate the builtin's trace context to the engine over the bufconn.
 	opts = append(opts, tracing.DialOptions()...)
@@ -309,3 +322,6 @@ func startAllInternal(parent context.Context, serverURL string) {
 		}()
 	}
 }
+
+// builtinMaxMsg bounds one message between a builtin and the engine.
+const builtinMaxMsg = 64 << 20

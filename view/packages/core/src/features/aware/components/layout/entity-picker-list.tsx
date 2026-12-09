@@ -1,5 +1,6 @@
 import { HighlightText } from "@hydris/ui/command-palette/highlight-text";
 import { useListNav } from "@hydris/ui/command-palette/use-list-nav";
+import { useDismissKeyboardOnUnmount } from "@hydris/ui/hooks/use-dismiss-keyboard-on-unmount";
 import { SEVERITY_DOT } from "@hydris/ui/lib/severity";
 import { useThemeColors } from "@hydris/ui/lib/theme";
 import { cn } from "@hydris/ui/lib/utils";
@@ -86,6 +87,7 @@ export function EntityPickerList({
   const t = useThemeColors();
   const [searchQuery, setSearchQuery] = useState("");
   const inputRef = useRef<TextInput>(null);
+  useDismissKeyboardOnUnmount(inputRef);
 
   const filtered = (() => {
     const q = searchQuery.trim();
@@ -128,7 +130,7 @@ export function EntityPickerList({
           autoCorrect={false}
           className="text-foreground flex-1 font-sans text-sm"
           // @ts-expect-error outlineStyle is a React Native Web prop
-          style={{ outlineStyle: "none" }}
+          style={Platform.OS === "web" && { outlineStyle: "none" }}
         />
       </View>
       <View className="bg-surface-overlay/6 h-px" />

@@ -1,19 +1,18 @@
-"use no memo";
-
 import type { ActiveTool } from "@hydris/map-engine/adapters/maplibre";
 import type { BaseLayer, DrawingKind } from "@hydris/map-engine/types";
 import type { OverlayCategoryOption } from "@hydris/ui/controls";
 import { ControlIconButton, ControlSlider, OverlayCategory } from "@hydris/ui/controls";
 import { ExpandingIconGroup } from "@hydris/ui/controls/expanding-icon-group";
 import { useKeyboardShortcut } from "@hydris/ui/keyboard";
+import { toast } from "@hydris/ui/lib/sonner";
 import { GRADIENT_PROPS, useThemeColors } from "@hydris/ui/lib/theme";
 import { cn } from "@hydris/ui/lib/utils";
-import type { Entity } from "@projectqai/proto/world";
 import { LinearGradient } from "expo-linear-gradient";
 import type { LucideIcon } from "lucide-react-native";
 import {
   ExternalLink,
   Eye,
+  Grid2X2,
   Group,
   Hexagon,
   Layers,
@@ -29,14 +28,13 @@ import {
   ZoomOut,
 } from "lucide-react-native";
 import type { RefObject } from "react";
-import { useLayoutEffect, useRef, useState } from "react";
-import type { ViewStyle } from "react-native";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import type { LayoutRectangle, ViewStyle } from "react-native";
 import { Dimensions, Modal, Pressable, StyleSheet, Text, View } from "react-native";
 import { GestureHandlerRootView, ScrollView } from "react-native-gesture-handler";
 import Animated, { FadeIn } from "react-native-reanimated";
 import { useShallow } from "zustand/react/shallow";
 
-import { toast } from "../../../../lib/sonner";
 import {
   buildShareViewUrl,
   copyShareableLink,
@@ -44,42 +42,37 @@ import {
   getShareableLocationUrl,
   useUrlParams,
 } from "../../../../lib/use-url-params";
-import { FEATURE_SHAPE_DRAWING } from "../../constants";
+import { useMapMenuEscape } from "../../hooks/map-menu-escape";
+import { type ReportMapInset, useMapControlInset } from "../../hooks/use-map-control-inset";
 import type { MapViewRef } from "../../map-view";
-import { useBullseyeStore } from "../../store/bullseye-store";
-import { useEditStore } from "../../store/edit-store";
-import { useEntityStore } from "../../store/entity-store";
+import { getLiveEntities, useEntityStore } from "../../store/entity-store";
+import { useExperimental } from "../../store/experimental";
 import { mapEngineActions } from "../../store/map-engine-store";
+import {
+  isShapeMode,
+  selectArmedTool,
+  type ToolId,
+  useMapModeStore,
+} from "../../store/map-mode-store";
 import { useMapStore } from "../../store/map-store";
 import { useOverlayStore } from "../../store/overlay-store";
-import { selectPathKind, usePathStore } from "../../store/path-store";
-import { saveEdit } from "../../store/save-edit";
-import { savePath } from "../../store/save-path";
+import { saveFinished } from "../../store/save-finished";
 import { useSelectionStore } from "../../store/selection-store";
 import { TOOL } from "../../utils/map-paths";
+import { isOfflineMap } from "../../utils/offline-basemap";
 import { shareViewUrlDeps } from "../../utils/share-view-url-deps";
 import { TOOL_ICON } from "../tool-icons";
-
-// Portals menus to document.body so they escape pane overflow clipping.
-// Lazy-initialized to avoid Metro resolving react-dom for native bundles.
-let portalTo: ((children: React.ReactNode, container: Element) => React.ReactPortal) | null = null;
-function getPortalTo() {
-  if (portalTo === null && process.env.EXPO_OS === "web") {
-    portalTo = require("react-dom").createPortal;
-  }
-  return portalTo;
-}
+import { createPortal } from "./menu-portal";
 
 const ICON_SIZE = 16;
 
-function isOfflineMap(e: Entity): boolean {
-  return e.mapLayer?.source.case === "tiles" && e.mapLayer.source.value.url.startsWith("/tiles/");
-}
-
 function isTextInputFocused(): boolean {
   if (process.env.EXPO_OS !== "web") return false;
+
   const element = document.activeElement;
+
   if (!element) return false;
+
   return (
     element.tagName === "INPUT" ||
     element.tagName === "TEXTAREA" ||
@@ -126,6 +119,7 @@ const VISUALIZATION_OPTIONS = [
   { id: "coverage", label: "Coverage Area", icon: Radius },
   { id: "shapes", label: "Geoshapes", icon: Hexagon },
   { id: "detections", label: "Detections", icon: Radar },
+  { id: "mgrsGrid", label: "MGRS Grid", icon: Grid2X2 },
   { id: "trackHistory", label: "Track Lines", icon: Route },
   { id: "clustering", label: "Clustering", icon: Group },
 ] as const satisfies readonly OverlayCategoryOption[];
@@ -135,6 +129,9 @@ type ViewState = { lat: number; lng: number; zoom: number };
 type MapControlsProps = {
   mapRef?: RefObject<MapViewRef | null>;
   viewRef?: RefObject<ViewState>;
+  paneRef: RefObject<View | null>;
+  paneLayout: LayoutRectangle | null;
+  onInsetChange: ReportMapInset;
 };
 
 const MENU_GAP = 8;
@@ -161,16 +158,19 @@ function ControlMenu({
   const menuRef = useRef<View>(null);
   const anchorRectRef = useRef<Pick<DOMRect, "left" | "top" | "right" | "bottom"> | null>(null);
 
-  // Phase 1: rough position from anchor (gets menu into the DOM for measurement)
+  // a rough position from the anchor first, so the menu renders and can be measured
   useLayoutEffect(() => {
     if (!visible) {
       setPos(null);
       setReady(false);
       anchorRectRef.current = null;
+
       return;
     }
+
     if (process.env.EXPO_OS === "web") {
       const rect = (anchorRef.current as unknown as HTMLElement)?.getBoundingClientRect();
+
       if (rect) {
         anchorRectRef.current = rect;
         setPos({ top: rect.top, left: rect.left - MENU_GAP });
@@ -185,11 +185,13 @@ function ControlMenu({
     }
   }, [visible, anchorRef]);
 
-  // Phase 2 (web): correct position using actual menu dimensions
+  // then on web, the measured menu size keeps it inside the viewport
   useLayoutEffect(() => {
     if (!pos || ready || process.env.EXPO_OS !== "web") return;
+
     const menuEl = menuRef.current as unknown as HTMLElement;
     const anchor = anchorRectRef.current;
+
     if (!menuEl || !anchor) return;
 
     const menu = menuEl.getBoundingClientRect();
@@ -197,10 +199,13 @@ function ControlMenu({
     const vh = window.innerHeight;
 
     let left = anchor.left - menu.width - MENU_GAP;
+
     if (left < VIEWPORT_PAD) left = anchor.right + MENU_GAP;
+
     if (left + menu.width > vw - VIEWPORT_PAD) left = VIEWPORT_PAD;
 
     let top = anchor.top;
+
     if (top + menu.height > vh - VIEWPORT_PAD) {
       top = Math.max(VIEWPORT_PAD, vh - menu.height - VIEWPORT_PAD);
     }
@@ -209,20 +214,24 @@ function ControlMenu({
     setReady(true);
   }, [pos, ready]);
 
-  // Phase 2 (native): clamp to screen bounds via onLayout measurement
+  // on native, onLayout gives the menu size that keeps it inside the screen
   const handleNativeMenuLayout = (e: {
     nativeEvent: { layout: { width: number; height: number } };
   }) => {
     if (ready || !anchorRectRef.current) return;
+
     const { width: mw, height: mh } = e.nativeEvent.layout;
     const anchor = anchorRectRef.current;
     const { width: sw, height: sh } = Dimensions.get("window");
 
     let left = anchor.left - mw - MENU_GAP;
+
     if (left < VIEWPORT_PAD) left = anchor.right + MENU_GAP;
+
     if (left + mw > sw - VIEWPORT_PAD) left = VIEWPORT_PAD;
 
     let top = anchor.top;
+
     if (top + mh > sh - VIEWPORT_PAD) {
       top = Math.max(VIEWPORT_PAD, sh - mh - VIEWPORT_PAD);
     }
@@ -233,10 +242,10 @@ function ControlMenu({
 
   if (!visible) return null;
 
-  const portal = getPortalTo();
-  if (portal) {
+  if (createPortal) {
     if (!pos) return null;
-    return portal(
+
+    return createPortal(
       <>
         <Pressable
           style={fixedStyle({ top: 0, left: 0, right: 0, bottom: 0, zIndex: 99998 })}
@@ -248,7 +257,7 @@ function ControlMenu({
           entering={ready ? FadeIn.duration(150) : undefined}
           style={[
             fixedStyle({ top: pos.top, left: pos.left, zIndex: 99999 }),
-            !ready && ({ opacity: 0 } as ViewStyle),
+            !ready && { opacity: 0 },
           ]}
         >
           {children}
@@ -260,6 +269,7 @@ function ControlMenu({
 
   // Native: Modal escapes pane overflow, same as web portal
   if (!pos) return null;
+
   return (
     <Modal visible transparent animationType="none" onRequestClose={onClose}>
       <GestureHandlerRootView style={StyleSheet.absoluteFill}>
@@ -280,8 +290,17 @@ function ControlMenu({
   );
 }
 
-export function MapControls({ mapRef, viewRef }: MapControlsProps) {
+export function MapControls({
+  mapRef,
+  viewRef,
+  paneRef,
+  paneLayout,
+  onInsetChange,
+}: MapControlsProps) {
+  const toolsInset = useMapControlInset("tools", paneRef, paneLayout, onInsetChange);
+  const zoomInset = useMapControlInset("zoom", paneRef, paneLayout, onInsetChange);
   const t = useThemeColors();
+  const experimental = useExperimental();
   const { params } = useUrlParams();
   const paramsRef = useRef(params);
   paramsRef.current = params;
@@ -299,53 +318,46 @@ export function MapControls({ mapRef, viewRef }: MapControlsProps) {
   const layerOpacity = useOverlayStore((state) => state.layerOpacity);
   const setLayerOpacity = useOverlayStore((state) => state.setLayerOpacity);
   const [expandedLayerId, setExpandedLayerId] = useState<string | null>(null);
+
   const mapLayerEntities = useEntityStore(
     useShallow((s) => Array.from(s.entities.values()).filter((e) => e.mapLayer)),
   );
-  const offlineBasemapOptions = mapLayerEntities.filter(isOfflineMap);
+
+  const offlineBasemapOptions = useEntityStore(
+    useShallow(() => Array.from(getLiveEntities().values()).filter(isOfflineMap)),
+  );
+
   const pluginMapLayers = mapLayerEntities.filter((e) => !isOfflineMap(e));
   const expandedLayer = pluginMapLayers.find((e) => e.id === expandedLayerId);
-  // handles proto3 zero-default for opacity
+
+  // proto3 reads an unset opacity as 0
   const expandedOpacity =
     expandedLayer?.mapLayer != null
       ? (layerOpacity[expandedLayer.id] ?? (expandedLayer.mapLayer.opacity || 1))
       : 1;
-  const bullseyePlacing = useBullseyeStore((s) => s.isPlacing);
-  const bullseyeCenter = useBullseyeStore((s) => s.center);
-  const toggleBullseye = useBullseyeStore((s) => s.togglePlacing);
-  const bullseyeActive = bullseyePlacing || bullseyeCenter != null;
-  const pathKind = usePathStore(selectPathKind);
-  const rangeActive = pathKind === "range";
-  const [showLayerMenu, setShowLayerMenu] = useState(false);
-  const [showOverlayMenu, setShowOverlayMenu] = useState(false);
-  const [showShareMenu, setShowShareMenu] = useState(false);
-  const [showRangeTools, setShowRangeTools] = useState(false);
-  const [showDrawTools, setShowDrawTools] = useState(false);
-  const drawingKind = pathKind === "range" ? null : pathKind;
+
+  const armedTool = useMapModeStore(selectArmedTool);
+  const bullseyePlaced = useMapModeStore((s) => s.bullseye !== null);
+  const bullseyeActive = armedTool === "bullseye" || bullseyePlaced;
+  const rangeActive = armedTool === "range";
+
+  const [openMenu, setOpenMenu] = useState<"layer" | "overlay" | "share" | "range" | "draw" | null>(
+    null,
+  );
+
+  const drawingKind = armedTool === "range" || armedTool === "bullseye" ? null : armedTool;
   const layerBtnRef = useRef<View>(null);
   const overlayBtnRef = useRef<View>(null);
   const shareBtnRef = useRef<View>(null);
 
-  const anyMenuOpen =
-    showLayerMenu || showOverlayMenu || showShareMenu || showRangeTools || showDrawTools;
+  const anyMenuOpen = openMenu !== null;
+  const closeAllMenus = useCallback(() => setOpenMenu(null), []);
 
-  const closeAllMenus = () => {
-    setShowLayerMenu(false);
-    setShowOverlayMenu(false);
-    setShowShareMenu(false);
-    setShowRangeTools(false);
-    setShowDrawTools(false);
-  };
+  useMapMenuEscape(anyMenuOpen, closeAllMenus);
 
-  const toggleDrawing = (kind: DrawingKind) => {
+  const toggleTool = (tool: ToolId) => {
     closeAllMenus();
-    useEditStore.getState().cancel();
-    const state = usePathStore.getState();
-    if (selectPathKind(state) === "range") void savePath(state.toggleActive());
-    useBullseyeStore.getState().clear();
-    const current = usePathStore.getState();
-    if (selectPathKind(current) === kind) current.cancel();
-    else current.start(kind);
+    useMapModeStore.getState().toggleTool(tool);
   };
 
   const drawingOption = (id: DrawingKind, icon: LucideIcon, label: string) => ({
@@ -354,11 +366,11 @@ export function MapControls({ mapRef, viewRef }: MapControlsProps) {
     label,
     active: drawingKind === id,
     iconColor: drawingKind === id ? t.activeGreen : undefined,
-    arm: () => toggleDrawing(id),
+    arm: () => toggleTool(id),
   });
 
   const toolOption = (
-    id: Exclude<ActiveTool, "none">,
+    id: Exclude<ActiveTool, "none" | "drawing">,
     icon: LucideIcon,
     label: string,
     active: boolean,
@@ -371,58 +383,18 @@ export function MapControls({ mapRef, viewRef }: MapControlsProps) {
     arm: () => toggleTool(id),
   });
 
-  const toggleTool = (tool: Exclude<ActiveTool, "none">) => {
-    closeAllMenus();
-    useEditStore.getState().cancel();
-    const path = usePathStore.getState();
-    if (selectPathKind(path) !== "range") path.cancel();
-    if (tool === "range") {
-      useBullseyeStore.getState().clear();
-      void savePath(usePathStore.getState().toggleActive());
-    } else {
-      if (rangeActive) void savePath(usePathStore.getState().toggleActive());
-      toggleBullseye();
-    }
-  };
-
-  useKeyboardShortcut(
-    "Escape",
-    () => {
-      if (useEditStore.getState().entityId) {
-        useEditStore.getState().cancel();
-        return true;
-      }
-      if (drawingKind) {
-        usePathStore.getState().cancel();
-        return true;
-      }
-      if (bullseyeActive) {
-        useBullseyeStore.getState().clear();
-        return true;
-      }
-      if (anyMenuOpen) {
-        closeAllMenus();
-        return true;
-      }
-      return false;
-    },
-    { priority: 100 },
-  );
-
   // Enter is whatever the mode bar's primary button is: end the edit, finish
   // the shape, finish the measurement.
   useKeyboardShortcut(
     "Enter",
     () => {
       if (isTextInputFocused()) return false;
-      const edit = useEditStore.getState();
-      if (edit.entityId) {
-        void saveEdit(edit.end());
-        return true;
-      }
-      const path = usePathStore.getState();
-      if (!path.drawingId) return false;
-      void savePath(path.finish());
+      const modes = useMapModeStore.getState();
+
+      if (!isShapeMode(modes.mode)) return false;
+
+      void saveFinished(modes.finish());
+
       return true;
     },
     { priority: 150 },
@@ -432,28 +404,24 @@ export function MapControls({ mapRef, viewRef }: MapControlsProps) {
     "Backspace",
     () => {
       if (isTextInputFocused()) return false;
-      if (useEditStore.getState().entityId) {
-        useEditStore.getState().undo();
-        return true;
-      }
-      if (!pathKind) return false;
-      usePathStore.getState().undo();
-      return true;
+
+      return useMapModeStore.getState().undo();
     },
     { priority: 200 },
   );
 
   const handleLayerSelect = (layer: BaseLayer) => {
     setLayerStore(layer);
-    setShowLayerMenu(false);
+    closeAllMenus();
   };
 
   const handleOfflineSelect = (id: string) => {
     setOfflineBasemap(id);
-    setShowLayerMenu(false);
+    closeAllMenus();
   };
 
   const offlineActive = offlineBasemapOptions.some((e) => e.id === offlineBasemapId);
+
   const basemapOptions = [
     ...LAYER_OPTIONS.map((o) => ({
       key: o.id,
@@ -491,7 +459,9 @@ export function MapControls({ mapRef, viewRef }: MapControlsProps) {
     const selectedEntityId = useSelectionStore.getState().selectedEntityId;
     const view = viewRef?.current ?? mapEngineActions.getView();
     const currentParams = paramsRef.current;
+
     if (!view) return null;
+
     if (selectedEntityId) {
       return getShareableEntityUrl(selectedEntityId, {
         tab: currentParams.tab,
@@ -500,13 +470,16 @@ export function MapControls({ mapRef, viewRef }: MapControlsProps) {
         lng: view.lng,
       });
     }
+
     return getShareableLocationUrl(view.lat, view.lng, { zoom: view.zoom });
   };
 
   const handleCopyLink = () => {
     const url = getBaseShareUrl();
-    if (url) copyShareableLink(url);
-    setShowShareMenu(false);
+
+    if (url) void copyShareableLink(url);
+
+    closeAllMenus();
   };
 
   const handleCopyLinkWithLayout = () => {
@@ -516,19 +489,20 @@ export function MapControls({ mapRef, viewRef }: MapControlsProps) {
         getTab: () => paramsRef.current.tab,
       }),
     );
+
     if (!fullUrl) return;
 
     if (fullUrl.length > 2000) {
       toast.warning("URL is very long and may not work in all browsers");
     }
 
-    copyShareableLink(fullUrl);
-    setShowShareMenu(false);
+    void copyShareableLink(fullUrl);
+    closeAllMenus();
   };
 
   const rangeTools = [
     toolOption("range", TOOL_ICON.range, TOOL.range.label, rangeActive),
-    ...(FEATURE_SHAPE_DRAWING
+    ...(experimental
       ? [drawingOption("rb-circle", TOOL_ICON["rb-circle"], TOOL["rb-circle"].label)]
       : []),
     toolOption("bullseye", TOOL_ICON.bullseye, "Bullseye", bullseyeActive),
@@ -542,29 +516,34 @@ export function MapControls({ mapRef, viewRef }: MapControlsProps) {
 
   return (
     <>
-      {!getPortalTo() && anyMenuOpen && (
+      {!createPortal && anyMenuOpen && (
         <Pressable
           className="absolute inset-0 z-9"
           onPress={closeAllMenus}
           accessibilityLabel="Close menu"
         />
       )}
-      <View className="absolute top-3 right-3 z-10 gap-2" pointerEvents="box-none">
+      <View
+        {...toolsInset}
+        collapsable={false}
+        className="absolute top-3 right-3 z-10 gap-2"
+        pointerEvents="box-none"
+      >
         <View ref={layerBtnRef} className="relative">
           <ControlIconButton
             icon={LAYER_ICONS[currentLayer]}
             iconSize={ICON_SIZE}
-            onPress={() => {
-              setShowLayerMenu(!showLayerMenu);
-              setShowOverlayMenu(false);
-              setShowShareMenu(false);
-            }}
-            variant={showLayerMenu ? "active" : "default"}
+            onPress={() => setOpenMenu(openMenu === "layer" ? null : "layer")}
+            variant={openMenu === "layer" ? "active" : "default"}
             size="lg"
             accessibilityLabel="Base layer"
           />
 
-          <ControlMenu visible={showLayerMenu} anchorRef={layerBtnRef} onClose={closeAllMenus}>
+          <ControlMenu
+            visible={openMenu === "layer"}
+            anchorRef={layerBtnRef}
+            onClose={closeAllMenus}
+          >
             <LinearGradient
               colors={t.gradients.default}
               {...GRADIENT_PROPS}
@@ -603,17 +582,17 @@ export function MapControls({ mapRef, viewRef }: MapControlsProps) {
           <ControlIconButton
             icon={Eye}
             iconSize={ICON_SIZE}
-            onPress={() => {
-              setShowOverlayMenu(!showOverlayMenu);
-              setShowLayerMenu(false);
-              setShowShareMenu(false);
-            }}
-            variant={showOverlayMenu ? "active" : "default"}
+            onPress={() => setOpenMenu(openMenu === "overlay" ? null : "overlay")}
+            variant={openMenu === "overlay" ? "active" : "default"}
             size="lg"
             accessibilityLabel="Overlays"
           />
 
-          <ControlMenu visible={showOverlayMenu} anchorRef={overlayBtnRef} onClose={closeAllMenus}>
+          <ControlMenu
+            visible={openMenu === "overlay"}
+            anchorRef={overlayBtnRef}
+            onClose={closeAllMenus}
+          >
             <LinearGradient
               colors={t.gradients.default}
               {...GRADIENT_PROPS}
@@ -660,6 +639,7 @@ export function MapControls({ mapRef, viewRef }: MapControlsProps) {
                       <View className="flex-row flex-wrap gap-1">
                         {pluginMapLayers.map((e) => {
                           const visible = !hiddenLayers[e.id];
+
                           return (
                             <Pressable
                               key={e.id}
@@ -752,25 +732,19 @@ export function MapControls({ mapRef, viewRef }: MapControlsProps) {
           icon={RulerDimensionLine}
           label="Range tools"
           iconSize={ICON_SIZE}
-          expanded={showRangeTools}
-          onExpandedChange={(next) => {
-            closeAllMenus();
-            setShowRangeTools(next);
-          }}
+          expanded={openMenu === "range"}
+          onExpandedChange={(next) => setOpenMenu(next ? "range" : null)}
           onSelect={(id) => rangeTools.find((tool) => tool.id === id)?.arm()}
           options={rangeTools}
         />
 
-        {FEATURE_SHAPE_DRAWING && (
+        {experimental && (
           <ExpandingIconGroup
             icon={Shapes}
             label="Drawing tools"
             iconSize={ICON_SIZE}
-            expanded={showDrawTools}
-            onExpandedChange={(next) => {
-              closeAllMenus();
-              setShowDrawTools(next);
-            }}
+            expanded={openMenu === "draw"}
+            onExpandedChange={(next) => setOpenMenu(next ? "draw" : null)}
             onSelect={(id) => drawingTools.find((tool) => tool.id === id)?.arm()}
             options={drawingTools}
           />
@@ -780,17 +754,17 @@ export function MapControls({ mapRef, viewRef }: MapControlsProps) {
           <ControlIconButton
             icon={Link2}
             iconSize={ICON_SIZE}
-            onPress={() => {
-              setShowShareMenu(!showShareMenu);
-              setShowLayerMenu(false);
-              setShowOverlayMenu(false);
-            }}
-            variant={showShareMenu ? "active" : "default"}
+            onPress={() => setOpenMenu(openMenu === "share" ? null : "share")}
+            variant={openMenu === "share" ? "active" : "default"}
             size="lg"
             accessibilityLabel="Share"
           />
 
-          <ControlMenu visible={showShareMenu} anchorRef={shareBtnRef} onClose={closeAllMenus}>
+          <ControlMenu
+            visible={openMenu === "share"}
+            anchorRef={shareBtnRef}
+            onClose={closeAllMenus}
+          >
             <LinearGradient
               colors={t.gradients.default}
               {...GRADIENT_PROPS}
@@ -845,7 +819,12 @@ export function MapControls({ mapRef, viewRef }: MapControlsProps) {
         </View>
       </View>
 
-      <View className="absolute bottom-3 left-3 z-10 gap-2" pointerEvents="box-none">
+      <View
+        {...zoomInset}
+        collapsable={false}
+        className="absolute bottom-3 left-3 z-10 gap-2"
+        pointerEvents="box-none"
+      >
         <ControlIconButton
           icon={ZoomIn}
           iconSize={ICON_SIZE}

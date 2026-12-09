@@ -14,8 +14,8 @@ const meta = {
   tags: ["!autodocs"],
   args: { onDone: fn() },
   beforeEach: [
-    () => seed(useMissionHealthStore, { mission: missionPack() }),
-    () => seedEntities(runningVideoService, { isConnected: true }),
+    () => seed(useMissionHealthStore, { status: { kind: "loaded", mission: missionPack() } }),
+    () => seedEntities(runningVideoService, { stream: { kind: "connected" } }),
   ],
   decorators: [
     (Story) => (
@@ -37,7 +37,8 @@ export const Default: Story = {
 };
 
 export const ProceedAnyway: Story = {
-  beforeEach: () => seedEntities([...runningVideoService, startingFeed], { isConnected: true }),
+  beforeEach: () =>
+    seedEntities([...runningVideoService, startingFeed], { stream: { kind: "connected" } }),
   play: async ({ canvas }) => {
     await expect(canvas.getByText("Proceed anyway")).toBeVisible();
     await expect(canvas.queryByText("Done")).toBeNull();
@@ -45,7 +46,14 @@ export const ProceedAnyway: Story = {
 };
 
 export const NoMission: Story = {
-  beforeEach: () => seed(useMissionHealthStore, { mission: null }),
+  beforeEach: () => seed(useMissionHealthStore, { status: { kind: "none" } }),
+  play: async ({ canvas }) => {
+    await expect(canvas.queryByText("Done")).toBeNull();
+  },
+};
+
+export const Unreachable: Story = {
+  beforeEach: () => seed(useMissionHealthStore, { status: { kind: "unreachable" } }),
   play: async ({ canvas }) => {
     await expect(canvas.queryByText("Done")).toBeNull();
   },

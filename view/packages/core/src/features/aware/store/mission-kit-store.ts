@@ -10,11 +10,12 @@ import {
 import { create } from "zustand";
 
 import { worldClient } from "../../../lib/api/world-client";
-import { useEntityStore } from "./entity-store";
+import { str } from "../../../lib/json-field";
+import { getLiveEntity, useEntityStore } from "./entity-store";
 
 type MissionKitLayout = {
   name: string;
-  tree: LayoutNode;
+  tree: unknown;
 };
 
 type PendingLayout = {
@@ -23,30 +24,37 @@ type PendingLayout = {
   tree: LayoutNode;
 };
 
+type SaveOutcome = "saved" | "no-node";
+
 type MissionKitState = {
   layouts: Record<string, MissionKitLayout>;
   nodeId: string | null;
-  loading: boolean;
   pendingLayout: PendingLayout | null;
   fetch: () => Promise<void>;
-  save: (key: string, name: string, tree: LayoutNode) => Promise<void>;
-  saveMany: (updates: Record<string, { name: string; tree: LayoutNode }>) => Promise<void>;
+  save: (key: string, name: string, tree: LayoutNode) => Promise<SaveOutcome>;
+  saveMany: (updates: Record<string, { name: string; tree: LayoutNode }>) => Promise<SaveOutcome>;
   remove: (key: string) => Promise<void>;
   setPendingLayout: (presetId: string, presetName: string, tree: LayoutNode) => void;
   clearPendingLayout: () => void;
   reset: () => void;
 };
 
-function serializeLayout(name: string, tree: LayoutNode): string {
+function serializeLayout(name: string, tree: unknown): string {
   return JSON.stringify({ name, tree });
 }
 
 function deserializeLayout(raw: string): MissionKitLayout | null {
   try {
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || typeof parsed.name !== "string" || !parsed.tree)
-      return null;
-    return { name: parsed.name, tree: parsed.tree };
+    const parsed: unknown = JSON.parse(raw);
+
+    if (!parsed || typeof parsed !== "object") return null;
+
+    const saved: { name?: unknown; tree?: unknown } = parsed;
+    const name = str(saved.name);
+
+    if (name === undefined || !saved.tree) return null;
+
+    return { name, tree: saved.tree };
   } catch {
     return null;
   }
@@ -62,7 +70,7 @@ function resetDedup() {
 }
 
 async function pushMissionKitLayouts(nodeId: string, layouts: Record<string, string>) {
-  const node = useEntityStore.getState().entities.get(nodeId);
+  const node = getLiveEntity(nodeId);
   const entity = node ? clone(EntitySchema, node) : createProto(EntitySchema, { id: nodeId });
   entity.device ??= createProto(DeviceComponentSchema, {});
   entity.device.node ??= createProto(NodeDeviceSchema, {});
@@ -78,11 +86,9 @@ async function pushMissionKitLayouts(nodeId: string, layouts: Record<string, str
 export const useMissionKitStore = create<MissionKitState>((set, get) => ({
   layouts: {},
   nodeId: null,
-  loading: false,
   pendingLayout: null,
 
   fetch: async () => {
-    set({ loading: true });
     try {
       const res = await worldClient.getLocalNode({});
       const nodeId = res.entity?.id ?? res.nodeId;
@@ -92,20 +98,19 @@ export const useMissionKitStore = create<MissionKitState>((set, get) => ({
         const layout = deserializeLayout(value);
         if (layout) layouts[key] = layout;
       }
-      set({ layouts, nodeId, loading: false });
+
+      set({ layouts, nodeId });
     } catch {
-      set({ loading: false });
+      // a failed fetch keeps the layouts from the last fetch
     }
   },
 
-  save: async (key, name, tree) => {
-    await get().saveMany({ [key]: { name, tree } });
-  },
+  save: (key, name, tree) => get().saveMany({ [key]: { name, tree } }),
 
   saveMany: async (updates) => {
     const { nodeId, layouts } = get();
-    if (!nodeId) return;
-    if (Object.keys(updates).length === 0) return;
+
+    if (!nodeId) return "no-node";
 
     const rawLayouts: Record<string, string> = {};
     for (const [k, v] of Object.entries(layouts)) {
@@ -122,6 +127,8 @@ export const useMissionKitStore = create<MissionKitState>((set, get) => ({
       nextLayouts[k] = { name: v.name, tree: v.tree };
     }
     set({ layouts: nextLayouts });
+
+    return "saved";
   },
 
   setPendingLayout: (presetId, presetName, tree) => {
@@ -134,7 +141,7 @@ export const useMissionKitStore = create<MissionKitState>((set, get) => ({
 
   reset: () => {
     resetDedup();
-    set({ layouts: {}, nodeId: null, loading: false, pendingLayout: null });
+    set({ layouts: {}, nodeId: null, pendingLayout: null });
   },
 
   remove: async (key) => {
@@ -176,6 +183,8 @@ function stableSerializeLayouts(raw: Record<string, string>): string {
 // serialized layouts so consumers don't have to re-implement change
 // detection, and so echoes of our own save() are dropped.
 useEntityStore.subscribe((state) => {
+  // a history snapshot must not apply recorded mission layouts
+  if (state.historyAt !== null) return;
   const nodeId = useMissionKitStore.getState().nodeId;
   if (!nodeId) return;
   const node = state.entities.get(nodeId);

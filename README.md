@@ -10,7 +10,7 @@ Integrate once. Deploy everywhere. No vendor lock-in.
 Please see [projectqai.github.io](https://projectqai.github.io/) for documentation.
 
 Building and running Hydris locally?:
-Requires [Go](https://go.dev) 1.27.3+, [Bun](https://bun.sh), and `make`. Then:
+Requires [Go](https://go.dev) 1.27.4+, [Bun](https://bun.sh), and `make`. Then:
 
 ```bash
 make setup      # install git hooks + JS deps
@@ -62,6 +62,5 @@ Runtime dependencies
 The engine shells out to a couple of tools for optional features (it runs fine without
 them otherwise):
 
-- **ffmpeg** — video/RTSP bridging and webcam capture.
 - **arp** (`net-tools` on Debian/Ubuntu) — only for `--allow-netscan`.
 - **clang** Mac needs Xcode Command Line Tools, it's what builds the native WebKit view helper 

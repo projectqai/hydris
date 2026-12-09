@@ -33,15 +33,15 @@ describe("rectangleCorners", () => {
     const square = rectangleCorners(ORIGIN, EAST, { lat: 0.005, lng: 0.01 });
     const skewed = rectangleCorners(ORIGIN, EAST, { lat: 0.005, lng: 0.05 });
 
-    expect(sideLength(skewed[1]!, skewed[2]!)).toBeCloseTo(sideLength(square[1]!, square[2]!), 3);
+    expect(sideLength(skewed[1], skewed[2])).toBeCloseTo(sideLength(square[1], square[2]), 3);
   });
 
   it("builds on whichever side of the edge the third tap fell", () => {
     const north = rectangleCorners(ORIGIN, EAST, { lat: 0.005, lng: 0.01 });
     const south = rectangleCorners(ORIGIN, EAST, { lat: -0.005, lng: 0.01 });
 
-    expect(north[3]!.lat).toBeGreaterThan(0);
-    expect(south[3]!.lat).toBeLessThan(0);
+    expect(north[3].lat).toBeGreaterThan(0);
+    expect(south[3].lat).toBeLessThan(0);
   });
 
   it("erects both base corners square to a wide off-axis geodesic", () => {

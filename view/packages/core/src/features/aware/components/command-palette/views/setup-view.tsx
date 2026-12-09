@@ -2,6 +2,7 @@ import type { JsonObject } from "@bufbuild/protobuf";
 import type { PaletteAction } from "@hydris/ui/command-palette/palette-reducer";
 import { ControlButton, ControlIconButton } from "@hydris/ui/controls";
 import { Empty, EmptyContent, EmptyDescription, EmptyTitle } from "@hydris/ui/empty-state";
+import { FieldGroup } from "@hydris/ui/field";
 import { cn } from "@hydris/ui/lib/utils";
 import type { Entity } from "@projectqai/proto/world";
 import { ArrowLeft, X } from "lucide-react-native";
@@ -23,7 +24,7 @@ import { useOwnState } from "../../../../mission/use-mission-state";
 import { useConfigHandshake } from "../../../hooks/use-config-handshake";
 import { useDiscardUnsavedDevice } from "../../../hooks/use-discard-unsaved-device";
 import { useEntityDelete } from "../../../hooks/use-entity-delete";
-import { useEntityStore } from "../../../store/entity-store";
+import { useLiveEntity } from "../../../store/entity-store";
 import { AddDeviceView, FormScroll, NO_SCHEMA } from "../../configuration-modal/config-panel";
 import { ErrorNotice } from "../../error-notice";
 import {
@@ -37,7 +38,7 @@ import { WaitingForApply } from "../../waiting-for-apply";
 import { BarIconButton } from "../bar-icon-button";
 import { toSteps } from "./setup-pages";
 
-const BUTTON_LABEL_CLASS = "font-mono text-xs font-semibold uppercase";
+export const BUTTON_LABEL_CLASS = "font-mono text-xs font-semibold uppercase";
 
 export function WizardHeader({
   entity,
@@ -97,7 +98,7 @@ function SetupWizard({
     value,
   );
 
-  const { pushDeviceConfig, isPending } = useEntityMutation();
+  const { pushDeviceConfig } = useEntityMutation();
 
   const handshake = useConfigHandshake(entity.configurable, {
     appliedMessage: `${getDeviceName(entity)} configuration applied`,
@@ -106,7 +107,6 @@ function SetupWizard({
 
   const { request: requestDelete, dialog: deleteDialog } = useEntityDelete(onDone);
   const [step, setStep] = useState(0);
-  const isSaving = isPending || handshake.awaiting;
 
   const save = (config: JsonObject) => handshake.push(() => pushDeviceConfig(entity, config));
 
@@ -132,13 +132,15 @@ function SetupWizard({
       <FormScroll contentContainerClassName="grow">
         <View className="flex-1 items-center justify-center px-4 py-6">
           <View className="w-full max-w-[522px]">
-            <SchemaFieldList
-              titled={current.group !== null}
-              fields={current.fields}
-              draft={draft}
-              updateField={updateField}
-              errors={visibleErrors}
-            />
+            <FieldGroup>
+              <SchemaFieldList
+                titled={current.group !== null}
+                fields={current.fields}
+                draft={draft}
+                updateField={updateField}
+                errors={visibleErrors}
+              />
+            </FieldGroup>
           </View>
         </View>
       </FormScroll>
@@ -178,8 +180,8 @@ function SetupWizard({
             onPress={advance}
             label={advanceLabel}
             variant={isValid ? "success" : "default"}
-            disabled={!isValid || isSaving}
-            loading={isSaving}
+            disabled={!isValid || handshake.busy}
+            loading={handshake.busy}
             size="sm"
             labelClassName={BUTTON_LABEL_CLASS}
             accessibilityLabel={advanceLabel}
@@ -207,7 +209,7 @@ function SenderState({ sender }: { sender: Entity }) {
 }
 
 function FormSender({ senderId }: { senderId: string }) {
-  const sender = useEntityStore((s) => s.entities.get(senderId));
+  const sender = useLiveEntity(senderId);
 
   if (!sender) return <EmptyDescription>{SUBJECT_TEXTS.service.gone}</EmptyDescription>;
 
@@ -225,7 +227,7 @@ export function SetupView({
 }) {
   useDiscardUnsavedDevice(created ? entityId : undefined);
 
-  const entity = useEntityStore((s) => s.entities.get(entityId));
+  const entity = useLiveEntity(entityId);
   const schema = entity?.configurable?.schema;
   const [seenAs, setSeenAs] = useState<Subject>();
   const close = () => dispatch({ type: "pop" });

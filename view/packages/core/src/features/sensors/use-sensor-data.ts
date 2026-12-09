@@ -14,10 +14,14 @@ function useAlarmStatus(entityId: string | undefined): "alarm" | null {
 
 export function useSensorData(entityId: string): SensorWidgetData | null {
   const entity = useEntityStore((state) => state.entities.get(entityId));
+  const rewound = useEntityStore((state) => state.historyAt !== null);
   const data = entity ? entityToSensorData(entity) : null;
   const alarmStatus = useAlarmStatus(entityId);
 
   if (!data) return null;
-  if (alarmStatus) return { ...data, status: alarmStatus };
+
+  // while rewound the card shows the recorded status. The alarm popup keeps the live alarm.
+  if (alarmStatus && !rewound) return { ...data, status: alarmStatus };
+
   return data;
 }

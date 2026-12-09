@@ -1,5 +1,5 @@
 import { ChevronsUpDown, Lock, X } from "lucide-react-native";
-import type { ComponentProps, ReactNode } from "react";
+import type { ComponentProps, ReactNode, Ref } from "react";
 import {
   Children,
   createContext,
@@ -11,9 +11,10 @@ import {
   useLayoutEffect,
   useMemo,
   useReducer,
+  useRef,
   useState,
 } from "react";
-import { Pressable, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 
 import { ROW_FRAME, ROW_SIZE, ROW_TEXT_INSET, ROW_TEXT_STYLES } from "../control-row";
 import { FieldTextContext } from "../field";
@@ -22,11 +23,17 @@ import { holdToConfirmEnabled } from "../hooks/hold-to-confirm-flag";
 import { useConfirmPress } from "../hooks/use-confirm-press";
 import { ItemIndexContext, type RovingItem, useRovingFocus } from "../hooks/use-roving-focus";
 import { useKeyboardShortcut } from "../keyboard/use-keyboard-shortcut";
-import { useOnGreenColor, useThemeColors } from "../lib/theme";
+import { useThemeColors } from "../lib/theme";
 import { cn } from "../lib/utils";
 import { Progress, ProgressIndicator, ProgressTrack } from "../progress";
 import { RefusePressCatcher } from "../refuse-press-catcher";
-import { MotionItem, MotionRoot, type MotionRootProps, OPENS_IN_MODAL } from "./picker-motion";
+import {
+  MotionItem,
+  MotionPlaceholder,
+  MotionRoot,
+  type MotionRootProps,
+  OPENS_IN_MODAL,
+} from "./picker-motion";
 
 const CONFIRMED_SHOWN_MS = 600;
 export const LANDED_SHOWN_MS = 3000;
@@ -76,9 +83,10 @@ type PickerContextValue = {
   anchor: string | undefined;
   target: string | undefined;
   expanded: boolean;
-  collapsible: boolean;
   disabled: boolean;
   shakes: Record<string, number>;
+  reveal: () => void;
+  focusFirst: () => void;
   refuse: (value: string) => void;
   holdIn: (value: string) => void;
   holdOut: () => void;
@@ -109,6 +117,7 @@ export function Picker({
   onRefusedChange,
   onDismissInvalid,
   disabled = false,
+  placeholder,
   accessibilityLabel,
   className,
   children,
@@ -122,11 +131,13 @@ export function Picker({
   onRefusedChange: (value: string | undefined) => void;
   onDismissInvalid: (value: string) => void;
   disabled?: boolean;
+  placeholder?: ReactNode;
   accessibilityLabel: string;
   className?: string;
   children: ReactNode;
 }) {
   const [disclosure, dispatch] = useReducer(disclose, { kind: "folded" });
+  const placeholderRow = useRef<View>(null);
   const [shakes, setShakes] = useState<Record<string, number>>({});
   const [focused, setFocused] = useState<string>();
   const [landings, setLandings] = useState(0);
@@ -170,8 +181,7 @@ export function Picker({
     if (invalidValue !== refused) setRefused(undefined);
   }
 
-  const collapsible = value !== undefined;
-  const expanded = !collapsible || disclosure.kind !== "folded";
+  const expanded = disclosure.kind !== "folded";
   // With nothing else to pick, a failed switch cannot be retried, so the current option leads,
   // e.g. one the device entered on its own while everything else is locked
   const stuck =
@@ -202,7 +212,7 @@ export function Picker({
 
   const { confirming, holding } = confirm;
   const target = confirming ?? anchor;
-  const foldable = collapsible && expanded && pendingValue === undefined;
+  const foldable = expanded && pendingValue === undefined;
 
   const foldAfterOutcome = useEffectEvent(() => {
     if (confirming !== undefined || pendingValue !== undefined || invalidValue !== undefined)
@@ -230,7 +240,18 @@ export function Picker({
     onRefusedChange(undefined);
     dispatch({ type: "close" });
 
-    if (focused !== undefined && value !== undefined) roving.focusItem(value);
+    if (focused === undefined) return;
+
+    const home = value ?? anchor;
+
+    if (home === undefined) placeholderRow.current?.focus();
+    else roving.focusItem(home);
+  };
+
+  const reveal = () => {
+    // Opening cancels the fold that a landed switch scheduled
+    setLandings(0);
+    dispatch({ type: "reveal" });
   };
 
   const closeInlineOrEndConfirm = () =>
@@ -277,9 +298,7 @@ export function Picker({
     }
 
     if (!expanded) {
-      // Opening cancels the fold that a landed switch scheduled
-      setLandings(0);
-      dispatch({ type: "reveal" });
+      reveal();
 
       return;
     }
@@ -334,9 +353,10 @@ export function Picker({
     anchor,
     target,
     expanded,
-    collapsible,
     disabled,
     shakes,
+    reveal,
+    focusFirst: roving.focusFirst,
     refuse,
     release,
     holdIn,
@@ -365,17 +385,16 @@ export function Picker({
         className={className}
       >
         <MotionRoot
-          className={cn(
-            "border-border bg-card overflow-hidden rounded-2xl",
-            ROW_FRAME,
-            !collapsible && "border-dashed",
-          )}
-          current={collapsible ? anchor : undefined}
+          className={cn("border-border bg-card overflow-hidden rounded-2xl", ROW_FRAME)}
+          current={anchor}
           expanded={expanded}
           highlight={highlight}
           onPressOutside={foldable ? pressOutside : undefined}
           onEscape={escape}
         >
+          {anchor === undefined && (
+            <PickerPlaceholder ref={placeholderRow}>{placeholder}</PickerPlaceholder>
+          )}
           {Children.map(children, (child, index) => (
             <ItemIndexContext value={index}>{child}</ItemIndexContext>
           ))}
@@ -417,6 +436,61 @@ function usePickerItem() {
   return context;
 }
 
+const ROW_PRESSABLE =
+  "web:focus-visible:ring-2 web:focus-visible:ring-inset web:focus-visible:ring-foreground/30 overflow-hidden rounded-[11px] outline-none select-none";
+
+const PLACEHOLDER_ITEM: PickerItemContextValue = {
+  tone: "plain",
+  locked: false,
+  foldable: true,
+  filled: false,
+  cancellable: false,
+};
+
+function PickerPlaceholder({ ref, children }: { ref: Ref<View>; children: ReactNode }) {
+  const { expanded, disabled, reveal, focusFirst } = usePicker();
+  const [shakes, setShakes] = useState(0);
+  const focused = useRef(false);
+
+  const open = () => {
+    reveal();
+
+    if (focused.current) focusFirst();
+  };
+
+  return (
+    <MotionPlaceholder shakes={shakes}>
+      <Pressable
+        ref={ref}
+        disabled={disabled}
+        accessibilityRole="button"
+        aria-expanded={false}
+        aria-hidden={expanded}
+        tabIndex={expanded || disabled ? -1 : 0}
+        onFocus={() => {
+          focused.current = true;
+        }}
+        onBlur={() => {
+          focused.current = false;
+        }}
+        onPress={open}
+        className={cn(
+          ROW_PRESSABLE,
+          "bg-muted-foreground/10",
+          disabled ? "cursor-default" : "cursor-pointer",
+        )}
+      >
+        <PickerItemContext value={PLACEHOLDER_ITEM}>
+          <FieldTextContext value={ROW_TEXT_STYLES.onGrey}>
+            <PickerItemContent>{children}</PickerItemContent>
+          </FieldTextContext>
+        </PickerItemContext>
+      </Pressable>
+      {disabled && <RefusePressCatcher onRefuse={() => setShakes((count) => count + 1)} />}
+    </MotionPlaceholder>
+  );
+}
+
 // React Native has no aria-invalid styling, so the item draws the invalid state itself
 export function PickerItem({
   value,
@@ -439,7 +513,6 @@ export function PickerItem({
   const filled = current && picker.confirming === undefined;
   const anchored = picker.anchor === value;
   const shown = picker.expanded || anchored;
-  const foldable = current && picker.collapsible;
   const cancellable = picker.pendingValue === value && picker.canCancel;
   const textLook = itemTextLook(filled, locked && !invalid);
   const tone = itemTone(invalid, filled);
@@ -456,8 +529,8 @@ export function PickerItem({
     shown && !pressBlocked && (picker.target === undefined || picker.target === value);
 
   const item = useMemo(
-    () => ({ tone, locked, foldable, filled, cancellable }),
-    [tone, locked, foldable, filled, cancellable],
+    () => ({ tone, locked, foldable: current, filled, cancellable }),
+    [tone, locked, current, filled, cancellable],
   );
 
   const ref = useCallback(
@@ -484,7 +557,7 @@ export function PickerItem({
         onPressOut={picker.holdOut}
         onPress={() => picker.release(value)}
         className={cn(
-          "web:focus-visible:ring-2 web:focus-visible:ring-inset web:focus-visible:ring-foreground/30 overflow-hidden rounded-[11px] outline-none select-none",
+          ROW_PRESSABLE,
           pressBlocked ? "cursor-default" : "cursor-pointer",
           filled && "bg-active-green",
           invalid && "bg-red-foreground/10",
@@ -517,12 +590,100 @@ export function PickerItem({
   );
 }
 
+const SHOW_ALL_GAP = 8;
+const MARKER_WIDTH = 56;
+const CHEVRON_SIZE = 18;
+const CHEVRON_START = (MARKER_WIDTH + CHEVRON_SIZE) / 2;
+const TITLE_BASELINE_NUDGE = "translate-y-px";
+
+type ShowAllFit = "measuring" | "fits" | "overflows";
+
+type FitSizes = {
+  title?: number;
+  description: number;
+  textStart?: number;
+  room?: number;
+  label?: number;
+};
+
+function useShowAllFits() {
+  const [fit, setFit] = useState<ShowAllFit>("measuring");
+  const sizes = useRef<FitSizes>({ description: 0 });
+
+  const measure = useCallback((key: keyof FitSizes, size: number) => {
+    sizes.current[key] = size;
+
+    const { title, description, textStart, room, label } = sizes.current;
+
+    if (
+      title === undefined ||
+      textStart === undefined ||
+      room === undefined ||
+      label === undefined
+    ) {
+      return;
+    }
+
+    const fits = textStart + Math.max(title, description) + SHOW_ALL_GAP <= room - label;
+
+    setFit(fits ? "fits" : "overflows");
+  }, []);
+
+  return { fit, measure };
+}
+
+type ShowAllLabelProps = {
+  filled: boolean;
+  fit: ShowAllFit;
+  measure: (key: keyof FitSizes, size: number) => void;
+};
+
+function ShowAllLabel({ filled, fit, measure }: ShowAllLabelProps) {
+  return (
+    <View
+      onLayout={(event) => measure("room", event.nativeEvent.layout.width)}
+      style={{ right: CHEVRON_START + SHOW_ALL_GAP }}
+      className="pointer-events-none absolute inset-y-0 left-0 flex-row items-center justify-end"
+    >
+      {fit !== "overflows" && (
+        <Text
+          aria-hidden
+          onLayout={(event) => measure("label", event.nativeEvent.layout.width)}
+          className={cn(
+            "font-sans-medium text-10 leading-[18px] uppercase",
+            TITLE_BASELINE_NUDGE,
+            filled ? "text-on-green" : "text-muted-foreground",
+            fit === "measuring" ? "opacity-0" : "opacity-90",
+          )}
+        >
+          Show all
+        </Text>
+      )}
+    </View>
+  );
+}
+
 export function PickerItemContent({ className, children, ...props }: ComponentProps<typeof View>) {
   const t = useThemeColors();
-  const onGreen = useOnGreenColor();
+  const { expanded } = usePicker();
   const { foldable, filled, tone, cancellable } = usePickerItem();
+  const text = use(FieldTextContext);
+  const { fit, measure } = useShowAllFits();
   const dismissible = tone === "danger" && !foldable;
   const marked = foldable || dismissible || cancellable;
+
+  const onTitleWidth = useCallback((width: number) => measure("title", width), [measure]);
+
+  // a new callback resets the description width, and its layout does not fire again to restore it
+  const onDescriptionWidth = useCallback(
+    (width: number) => measure("description", width),
+    [measure],
+  );
+
+  const measuredText = useMemo(
+    () => ({ ...text, onTitleWidth, onDescriptionWidth }),
+    [text, onTitleWidth, onDescriptionWidth],
+  );
 
   return (
     <View className="flex-row" {...props}>
@@ -535,12 +696,26 @@ export function PickerItemContent({ className, children, ...props }: ComponentPr
           className,
         )}
       >
-        {children}
+        <View
+          onLayout={
+            foldable ? (event) => measure("textStart", event.nativeEvent.layout.x) : undefined
+          }
+          className="min-w-0 flex-1 flex-row items-center"
+        >
+          <FieldTextContext value={foldable ? measuredText : text}>{children}</FieldTextContext>
+        </View>
       </View>
       {foldable && (
         <View className="w-14 items-center justify-center">
-          <ChevronsUpDown size={18} strokeWidth={2} color={filled ? onGreen : t.iconMuted} />
+          <ChevronsUpDown
+            size={CHEVRON_SIZE}
+            strokeWidth={2}
+            color={filled ? t.onGreen : t.iconMuted}
+          />
         </View>
+      )}
+      {foldable && !cancellable && !expanded && (
+        <ShowAllLabel filled={filled} fit={fit} measure={measure} />
       )}
       {(dismissible || cancellable) && (
         <View aria-hidden className="w-14 items-center justify-center">

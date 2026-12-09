@@ -2,12 +2,12 @@ package controller
 
 import (
 	"context"
+	pb "github.com/projectqai/proto/go"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 	"log/slog"
 	"sync"
 	"time"
-
-	"github.com/projectqai/hydris/goclient"
-	pb "github.com/projectqai/proto/go"
 )
 
 // ManualLinkTimeout is how long a driver acts on its last control frame. Senders
@@ -46,15 +46,17 @@ func (m *ManualInput) set(axes *pb.ManualControlAxes) {
 // axes, or nil for a release. It is not called when the link is lost: drivers
 // that need to act on that poll Axes.
 //
-// Frames are a component of the vehicle, so every other update to the vehicle
-// repeats the last one. Only a frame with a new receive time counts.
-func WatchManualControl(ctx context.Context, logger *slog.Logger, client pb.WorldServiceClient, entityID string, onFrame func(*pb.ManualControlAxes)) *ManualInput {
+// Frames are samples of the vehicle's target_manual_control, read through a
+// stream session holding only the latest (buffer 1): each value read is a new
+// frame, arbitrated by the engine (manual.admit).
+func WatchManualControl(ctx context.Context, logger *slog.Logger, conn grpc.ClientConnInterface, entityID string, onFrame func(*pb.ManualControlAxes)) *ManualInput {
 	in := &ManualInput{}
+	streams := pb.NewStreamServiceClient(conn)
 	go func() {
 		for ctx.Err() == nil {
-			// receive only returns when the watch breaks
-			if err := in.receive(ctx, client, entityID, onFrame); ctx.Err() == nil {
-				logger.Debug("manual control watch ended", "entity", entityID, "error", err)
+			// receive only returns when the session breaks
+			if err := in.receive(ctx, streams, entityID, onFrame); ctx.Err() == nil {
+				logger.Debug("manual control session ended", "entity", entityID, "error", err)
 			}
 			select {
 			case <-ctx.Done():
@@ -65,42 +67,38 @@ func WatchManualControl(ctx context.Context, logger *slog.Logger, client pb.Worl
 	return in
 }
 
-func (m *ManualInput) receive(ctx context.Context, client pb.WorldServiceClient, entityID string, onFrame func(*pb.ManualControlAxes)) error {
-	id := entityID
-	stream, err := goclient.WatchEntitiesWithRetry(ctx, client, &pb.ListEntitiesRequest{
-		Filter: &pb.EntityFilter{
-			Id:        &id,
-			Component: []uint32{uint32(pb.EntityComponent_EntityComponentTargetManualControl)},
-		},
+func (m *ManualInput) receive(ctx context.Context, streams pb.StreamServiceClient, entityID string, onFrame func(*pb.ManualControlAxes)) error {
+	stream, err := streams.OpenRead(ctx, &pb.OpenStream{
+		Read:   []*pb.StreamScope{{EntityId: entityID, Component: pb.EntityComponent_EntityComponentTargetManualControl}},
+		Buffer: proto.Uint32(1),
 	})
 	if err != nil {
 		return err
 	}
-	var last time.Time
 	for {
-		event, err := stream.Recv()
+		resp, err := stream.Recv()
 		if err != nil {
 			return err
 		}
-		tmc := event.GetEntity().GetTargetManualControl()
-		if tmc == nil || event.T != pb.EntityChange_EntityChangeUpdated {
-			continue
-		}
-		if at := tmc.GetAt().AsTime(); tmc.At != nil && at.Equal(last) {
-			continue // the vehicle changed, the frame didn't
-		} else if tmc.At != nil {
-			last = at
-		}
-		var axes *pb.ManualControlAxes
-		if len(tmc.Input) > 0 {
-			axes = tmc.Input[0].GetAxes()
-			if axes == nil {
-				axes = &pb.ManualControlAxes{}
+		for _, v := range resp.GetValues().GetValues() {
+			tmc := v.GetTargetManualControl()
+			if tmc == nil {
+				continue
 			}
-		}
-		m.set(axes)
-		if onFrame != nil {
-			onFrame(axes)
+			if u := v.GetLifetime().GetUntil(); u.IsValid() && !u.AsTime().After(time.Now()) {
+				continue // lapsed on the way
+			}
+			var axes *pb.ManualControlAxes
+			if len(tmc.Input) > 0 {
+				axes = tmc.Input[0].GetAxes()
+				if axes == nil {
+					axes = &pb.ManualControlAxes{}
+				}
+			}
+			m.set(axes)
+			if onFrame != nil {
+				onFrame(axes)
+			}
 		}
 	}
 }

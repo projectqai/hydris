@@ -1,7 +1,9 @@
 package reolink
 
 import (
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -11,14 +13,34 @@ import (
 	"time"
 )
 
+// apiClient talks to the camera's HTTP API. Reolink cameras ship with
+// self-signed certificates, and newer firmware redirects plain HTTP to the
+// HTTPS root (dropping the /api.cgi path), so we skip verification and never
+// follow redirects; a redirect is treated as "try the other scheme".
+var apiClient = &http.Client{
+	Timeout: 10 * time.Second,
+	Transport: &http.Transport{
+		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // cameras use self-signed certs
+		TLSHandshakeTimeout: 5 * time.Second,
+	},
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 type reolinkSession struct {
+	scheme  string // "https" or "http"
 	baseURL string
 	token   string
+	expires time.Time
 }
 
 var (
 	sessionMu sync.Mutex
-	sessions  = map[string]*reolinkSession{} // keyed by baseURL
+	sessions  = map[string]*reolinkSession{} // keyed by host|user|pass
+	// schemes remembers which scheme last worked per host so re-logins
+	// don't have to probe again.
+	schemes = map[string]string{}
 )
 
 type reolinkCmd struct {
@@ -31,6 +53,15 @@ type reolinkResp struct {
 	Cmd   string                 `json:"cmd"`
 	Code  int                    `json:"code"`
 	Value map[string]interface{} `json:"value"`
+	Range map[string]interface{} `json:"range,omitempty"`
+	Error *struct {
+		Detail          string `json:"detail"`
+		RspCode         int    `json:"rspCode"`
+		AuthWarningInfo *struct {
+			RemainTimes int `json:"remain_times"`
+			UnlockTime  int `json:"unlock_time"`
+		} `json:"auth_warning_info,omitempty"`
+	} `json:"error,omitempty"`
 }
 
 type ptzPosition struct {
@@ -39,8 +70,28 @@ type ptzPosition struct {
 	Zoom float64
 }
 
-// reolinkAPI sends a command to the Reolink HTTP API.
+// errSessionInvalid means the camera rejected our token.
+var errSessionInvalid = errors.New("reolink session invalid")
+
+// errLoginRejected means the camera rejected the username/password. Retrying
+// with the same credentials is pointless and burns the camera's failed-login
+// budget (it locks the account after ~10 attempts).
+var errLoginRejected = errors.New("login rejected")
+
+// reolinkAPI sends a command to the Reolink HTTP API, re-logging in once if
+// the cached session turns out to be stale.
 func reolinkAPI(host, user, pass string, commands []reolinkCmd) ([]reolinkResp, error) {
+	results, err := reolinkAPIOnce(host, user, pass, commands)
+	if err != nil {
+		dropSession(host, user, pass)
+		if errors.Is(err, errSessionInvalid) {
+			return reolinkAPIOnce(host, user, pass, commands)
+		}
+	}
+	return results, err
+}
+
+func reolinkAPIOnce(host, user, pass string, commands []reolinkCmd) ([]reolinkResp, error) {
 	sess, err := getSession(host, user, pass)
 	if err != nil {
 		return nil, err
@@ -48,7 +99,7 @@ func reolinkAPI(host, user, pass string, commands []reolinkCmd) ([]reolinkResp, 
 
 	payload, _ := json.Marshal(commands)
 
-	resp, err := http.Post(
+	resp, err := apiClient.Post(
 		sess.baseURL+"?token="+sess.token,
 		"application/json",
 		strings.NewReader(string(payload)),
@@ -65,71 +116,177 @@ func reolinkAPI(host, user, pass string, commands []reolinkCmd) ([]reolinkResp, 
 
 	var results []reolinkResp
 	if err := json.Unmarshal(body, &results); err != nil {
-		return nil, fmt.Errorf("parse: %w\nraw: %s", err, body)
+		return nil, fmt.Errorf("parse (HTTP %d): %w\nraw: %.200s", resp.StatusCode, err, body)
+	}
+
+	for _, r := range results {
+		if r.Code != 0 && r.Error != nil && (r.Error.RspCode == -6 || strings.Contains(strings.ToLower(r.Error.Detail), "login")) {
+			return nil, fmt.Errorf("%w: %s", errSessionInvalid, r.Error.Detail)
+		}
 	}
 
 	return results, nil
 }
 
+// cameraBaseURL returns scheme://host for the camera, establishing a
+// session if necessary so the working scheme is known.
+func cameraBaseURL(host, user, pass string) string {
+	sess, err := getSession(host, user, pass)
+	if err != nil {
+		return "http://" + host
+	}
+	return sess.scheme + "://" + host
+}
+
+func sessionKey(host, user, pass string) string {
+	return host + "|" + user + "|" + pass
+}
+
+func dropSession(host, user, pass string) {
+	sessionMu.Lock()
+	delete(sessions, sessionKey(host, user, pass))
+	sessionMu.Unlock()
+}
+
+// fingerprintReolink checks, without credentials, whether host runs the
+// Reolink HTTP API: a tokenless command is answered with Reolink's JSON
+// "please login first" error. This is not a login attempt, so it does not
+// count towards the camera's lockout. Returns an error only if the host could
+// not be reached on either scheme (worth retrying later).
+func fingerprintReolink(host string) (bool, error) {
+	payload, _ := json.Marshal([]reolinkCmd{{Cmd: "GetDevInfo", Action: 0, Param: map[string]any{}}})
+	var errs []error
+	answered := false
+	for _, scheme := range []string{"https", "http"} {
+		resp, err := apiClient.Post(scheme+"://"+host+"/api.cgi?cmd=GetDevInfo", "application/json", strings.NewReader(string(payload)))
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", scheme, err))
+			continue
+		}
+		answered = true
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+
+		var results []reolinkResp
+		if json.Unmarshal(body, &results) != nil || len(results) == 0 || results[0].Cmd != "GetDevInfo" {
+			continue
+		}
+		if e := results[0].Error; (e != nil && e.RspCode == -6) || results[0].Code == 0 {
+			sessionMu.Lock()
+			schemes[host] = scheme
+			sessionMu.Unlock()
+			return true, nil
+		}
+	}
+	if answered {
+		return false, nil
+	}
+	return false, errors.Join(errs...)
+}
+
 func getSession(host, user, pass string) (*reolinkSession, error) {
-	baseURL := fmt.Sprintf("http://%s/api.cgi", host)
+	key := sessionKey(host, user, pass)
 
 	sessionMu.Lock()
 	defer sessionMu.Unlock()
 
-	if sess, ok := sessions[baseURL]; ok {
+	if sess, ok := sessions[key]; ok && time.Now().Before(sess.expires) {
 		return sess, nil
 	}
 
-	token, err := reolinkLogin(baseURL, user, pass)
-	if err != nil {
-		return nil, fmt.Errorf("login: %w", err)
+	order := []string{"https", "http"}
+	if s, ok := schemes[host]; ok && s == "http" {
+		order = []string{"http", "https"}
 	}
 
-	sess := &reolinkSession{baseURL: baseURL, token: token}
-	sessions[baseURL] = sess
-	return sess, nil
+	var errs []error
+	for _, scheme := range order {
+		baseURL := fmt.Sprintf("%s://%s/api.cgi", scheme, host)
+		token, lease, err := reolinkLogin(baseURL, user, pass)
+		if errors.Is(err, errLoginRejected) {
+			// The API answered on this scheme; don't spend another failed
+			// login on the other one.
+			schemes[host] = scheme
+			return nil, err
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", scheme, err))
+			continue
+		}
+		// Refresh a minute before the camera-reported lease runs out.
+		if lease <= 0 {
+			lease = time.Hour
+		}
+		expires := time.Now().Add(lease - time.Minute)
+		sess := &reolinkSession{scheme: scheme, baseURL: baseURL, token: token, expires: expires}
+		sessions[key] = sess
+		schemes[host] = scheme
+		return sess, nil
+	}
+	return nil, fmt.Errorf("login: %w", errors.Join(errs...))
 }
 
-func reolinkLogin(baseURL, user, pass string) (string, error) {
-	payload := fmt.Sprintf(`[{"cmd":"Login","action":0,"param":{"User":{"userName":"%s","password":"%s"}}}]`, user, pass)
+func reolinkLogin(baseURL, user, pass string) (string, time.Duration, error) {
+	payload, _ := json.Marshal([]reolinkCmd{{
+		Cmd:    "Login",
+		Action: 0,
+		Param: map[string]any{"User": map[string]any{
+			"userName": user,
+			"password": pass,
+		}},
+	}})
 
-	resp, err := http.Post(baseURL+"?cmd=Login", "application/json", strings.NewReader(payload))
+	resp, err := apiClient.Post(baseURL+"?cmd=Login", "application/json", strings.NewReader(string(payload)))
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return "", 0, fmt.Errorf("redirected to %q", resp.Header.Get("Location"))
+	}
+
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 
 	var results []reolinkResp
 	if err := json.Unmarshal(body, &results); err != nil {
-		return "", fmt.Errorf("parse login: %w", err)
+		return "", 0, fmt.Errorf("parse login (HTTP %d): %w", resp.StatusCode, err)
 	}
 
 	if len(results) == 0 {
-		return "", fmt.Errorf("empty login response")
+		return "", 0, fmt.Errorf("empty login response")
+	}
+	if e := results[0].Error; e != nil {
+		msg := fmt.Sprintf("%s (rspCode %d)", e.Detail, e.RspCode)
+		if w := e.AuthWarningInfo; w != nil {
+			msg += fmt.Sprintf(", %d attempts left before lockout", w.RemainTimes)
+			if w.UnlockTime > 0 {
+				msg += fmt.Sprintf(", locked for %ds", w.UnlockTime)
+			}
+		}
+		return "", 0, fmt.Errorf("%w: %s", errLoginRejected, msg)
 	}
 
 	token, ok := results[0].Value["Token"]
 	if !ok {
-		return "", fmt.Errorf("no token in login response: %s", body)
+		return "", 0, fmt.Errorf("no token in login response: %s", body)
 	}
 
 	tokenMap, ok := token.(map[string]interface{})
 	if !ok {
-		return "", fmt.Errorf("unexpected token format: %s", body)
+		return "", 0, fmt.Errorf("unexpected token format: %s", body)
 	}
 
 	name, ok := tokenMap["name"].(string)
 	if !ok {
-		return "", fmt.Errorf("no token name: %s", body)
+		return "", 0, fmt.Errorf("no token name: %s", body)
 	}
 
-	return name, nil
+	lease := time.Duration(toFloat(tokenMap["leaseTime"])) * time.Second
+	return name, lease, nil
 }
 
 // getPTZPosition reads the current pan/tilt/zoom from the camera.
@@ -324,4 +481,176 @@ func tiltSpeedProfile(err float64) (int, time.Duration) {
 	// Single brief nudge at minimum speed. The stop command follows
 	// immediately — actual pulse length is bounded by network RTT.
 	return 1, 0
+}
+
+// encOption is one main-stream resolution the camera offers, with the codecs,
+// bit rates and frame rates allowed at it.
+type encOption struct {
+	Size       string // "2560*1440"
+	Width      int
+	Height     int
+	VTypes     []string // "h264", "h265"
+	BitRates   []int
+	FrameRates []int
+}
+
+func (o encOption) pixels() int { return o.Width * o.Height }
+
+func (o encOption) has(vType string) bool {
+	for _, v := range o.VTypes {
+		if v == vType {
+			return true
+		}
+	}
+	return false
+}
+
+// encoderState is a camera's current encoder config (as the camera returned
+// it, to be sent back modified) and the main-stream options it allows.
+type encoderState struct {
+	enc     map[string]any
+	options []encOption
+}
+
+func (e encoderState) stream(name string) map[string]any {
+	m, _ := e.enc[name].(map[string]any)
+	return m
+}
+
+func getEncoder(host, user, pass string) (encoderState, error) {
+	results, err := reolinkAPI(host, user, pass, []reolinkCmd{
+		{Cmd: "GetEnc", Action: 1, Param: map[string]any{"channel": 0}},
+	})
+	if err != nil {
+		return encoderState{}, err
+	}
+	for _, r := range results {
+		if r.Cmd != "GetEnc" {
+			continue
+		}
+		if err := cmdError(r); err != nil {
+			return encoderState{}, err
+		}
+		enc, ok := r.Value["Enc"].(map[string]any)
+		if !ok {
+			return encoderState{}, fmt.Errorf("GetEnc: no Enc in response")
+		}
+		st := encoderState{enc: enc}
+		ranges, _ := r.Range["Enc"].([]any)
+		for _, rg := range ranges {
+			rm, _ := rg.(map[string]any)
+			main, _ := rm["mainStream"].(map[string]any)
+			if main == nil {
+				continue
+			}
+			o := encOption{
+				Width:      int(toFloat(main["width"])),
+				Height:     int(toFloat(main["height"])),
+				VTypes:     stringList(main["vType"]),
+				BitRates:   intList(main["bitRate"]),
+				FrameRates: intList(main["frameRate"]),
+			}
+			o.Size, _ = main["size"].(string)
+			st.options = append(st.options, o)
+		}
+		return st, nil
+	}
+	return encoderState{}, fmt.Errorf("GetEnc: no response")
+}
+
+// setMainStream switches the main stream to the given option and codec,
+// keeping bit rate and frame rate where the option allows them.
+func setMainStream(host, user, pass string, st encoderState, opt encOption, vType string) error {
+	main := st.stream("mainStream")
+	if main == nil {
+		return fmt.Errorf("SetEnc: camera reported no main stream")
+	}
+	next := make(map[string]any, len(main))
+	for k, v := range main {
+		next[k] = v
+	}
+	next["size"] = opt.Size
+	next["width"] = opt.Width
+	next["height"] = opt.Height
+	next["vType"] = vType
+	next["bitRate"] = closestAllowed(int(toFloat(main["bitRate"])), opt.BitRates)
+	next["frameRate"] = closestAllowed(int(toFloat(main["frameRate"])), opt.FrameRates)
+
+	enc := make(map[string]any, len(st.enc))
+	for k, v := range st.enc {
+		enc[k] = v
+	}
+	enc["mainStream"] = next
+
+	results, err := reolinkAPI(host, user, pass, []reolinkCmd{
+		{Cmd: "SetEnc", Action: 0, Param: map[string]any{"Enc": enc}},
+	})
+	if err != nil {
+		return err
+	}
+	for _, r := range results {
+		if r.Cmd == "SetEnc" {
+			return cmdError(r)
+		}
+	}
+	return fmt.Errorf("SetEnc: no response")
+}
+
+func cmdError(r reolinkResp) error {
+	if r.Code == 0 {
+		return nil
+	}
+	if r.Error != nil {
+		return fmt.Errorf("%s: %s (rspCode %d)", r.Cmd, r.Error.Detail, r.Error.RspCode)
+	}
+	return fmt.Errorf("%s: code %d", r.Cmd, r.Code)
+}
+
+// closestAllowed returns want if allowed (or nothing is listed), else the
+// largest allowed value not above it, else the smallest allowed value.
+func closestAllowed(want int, allowed []int) int {
+	if len(allowed) == 0 {
+		return want
+	}
+	best, found := 0, false
+	lowest := allowed[0]
+	for _, a := range allowed {
+		if a == want {
+			return want
+		}
+		if a < want && (!found || a > best) {
+			best, found = a, true
+		}
+		lowest = min(lowest, a)
+	}
+	if found {
+		return best
+	}
+	return lowest
+}
+
+// stringList accepts the camera's "a" or ["a", "b"].
+func stringList(v any) []string {
+	switch t := v.(type) {
+	case string:
+		return []string{t}
+	case []any:
+		var out []string
+		for _, x := range t {
+			if s, ok := x.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func intList(v any) []int {
+	l, _ := v.([]any)
+	out := make([]int, 0, len(l))
+	for _, x := range l {
+		out = append(out, int(toFloat(x)))
+	}
+	return out
 }

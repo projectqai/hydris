@@ -1,5 +1,3 @@
-"use no memo";
-
 import { ScrollShadow } from "@hydris/ui/scroll-shadow";
 import { ScrollView, View } from "react-native";
 

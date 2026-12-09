@@ -1,5 +1,3 @@
-"use no memo";
-
 import { cn } from "@hydris/ui/lib/utils";
 import { Pressable, Text, View } from "react-native";
 

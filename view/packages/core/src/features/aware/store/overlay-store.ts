@@ -9,7 +9,8 @@ export const DEFAULT_OVERLAYS = {
   visualization: {
     coverage: false,
     shapes: true,
-    detections: false,
+    detections: true,
+    mgrsGrid: false,
     trackHistory: false,
     clustering: true,
   },
@@ -44,6 +45,7 @@ export const useOverlayStore = create<OverlayState>()(
       toggleLayer: (id) =>
         set((state) => {
           const next = { ...state.hiddenLayers };
+
           if (next[id]) delete next[id];
           else next[id] = true;
           return { hiddenLayers: next };
@@ -60,6 +62,7 @@ export const useOverlayStore = create<OverlayState>()(
       // new key as undefined.
       merge: (persisted, current) => {
         const p = (persisted ?? {}) as Partial<OverlayState>;
+
         return {
           ...current,
           ...p,

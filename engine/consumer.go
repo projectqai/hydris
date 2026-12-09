@@ -11,6 +11,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // dirtyEntry is a pending change for one entity. trace is the span of the
@@ -21,21 +22,36 @@ type dirtyEntry struct {
 	change pb.EntityChange
 	trace  trace.SpanContext
 	queued time.Time
+	// full forces the whole entity even for diff consumers (keepalives).
+	full bool
 }
 
 type Consumer struct {
 	world   *WorldServer
 	limiter *pb.WatchBehavior
 	filter  *pb.EntityFilter
+	// onlyID is set when the filter matches a single entity ID and nothing
+	// else can widen it (no Or, no Not): changes to any other entity are
+	// dropped when they are marked rather than queued and filtered later.
+	onlyID *string
 
 	// actor and builtin identify the watcher, for the send spans.
 	actor   string
 	builtin string
 
-	mu               sync.Mutex
-	dirty            [4]map[string]dirtyEntry // [priority]map[entityID]pending change
-	expiredSnapshots map[string]*pb.Entity    // last known entity for expired IDs
-	observed         map[string]struct{}      // entity IDs sent to this client
+	mu    sync.Mutex
+	dirty [4]map[string]dirtyEntry // [priority]map[entityID]pending change
+	// dirtyPeak is the most entries one dirty map held since the maps were
+	// last made: Go maps keep their largest size, so after a burst they are
+	// replaced once drained (see popNext).
+	dirtyPeak        int
+	expiredSnapshots map[string]*pb.Entity // last known entity for expired IDs
+	observed         map[string]struct{}   // entity IDs sent to this client
+
+	// sent is, for diff consumers, what this client holds of each entity:
+	// the component version it was last sent at and which components it
+	// has. Only touched by SenderLoop.
+	sent map[string]sentState
 
 	signal      chan struct{}
 	cancel      context.CancelFunc // cancels SenderLoop's ctx; set by WatchEntities
@@ -52,11 +68,16 @@ func NewConsumer(world *WorldServer, limiter *pb.WatchBehavior, filter *pb.Entit
 		signal:  make(chan struct{}, 1),
 	}
 
-	for i := range c.dirty {
-		c.dirty[i] = make(map[string]dirtyEntry)
+	if filter != nil && filter.Id != nil && len(filter.Or) == 0 && filter.Not == nil {
+		c.onlyID = filter.Id
 	}
+
+	c.resetDirty()
 	c.expiredSnapshots = make(map[string]*pb.Entity)
 	c.observed = make(map[string]struct{})
+	if limiter.GetDiff() {
+		c.sent = make(map[string]sentState)
+	}
 
 	if limiter != nil && limiter.MaxRateHz != nil && *limiter.MaxRateHz > 0 {
 		interval := time.Duration(float64(time.Second) / float64(*limiter.MaxRateHz))
@@ -100,8 +121,33 @@ func (c *Consumer) minPriority() pb.Priority {
 	return pb.Priority_PriorityRoutine
 }
 
+// shrinkDirtyAbove is the size past which drained dirty maps are replaced.
+const shrinkDirtyAbove = 1024
+
+// resetDirty makes empty dirty maps. Called with c.mu held, or before c is shared.
+func (c *Consumer) resetDirty() {
+	for i := range c.dirty {
+		c.dirty[i] = make(map[string]dirtyEntry)
+	}
+	c.dirtyPeak = 0
+}
+
 func (c *Consumer) markDirty(entityID string, priority pb.Priority, change pb.EntityChange, entity *pb.Entity, sc trace.SpanContext) {
+	c.markDirtyAt(entityID, priority, change, entity, sc, time.Now())
+}
+
+// markDirtyAt is markDirty for a change marked at now, so the bus reads the
+// clock once per change rather than once per consumer.
+func (c *Consumer) markDirtyAt(entityID string, priority pb.Priority, change pb.EntityChange, entity *pb.Entity, sc trace.SpanContext, now time.Time) {
+	c.mark(entityID, priority, change, entity, sc, false, now)
+}
+
+func (c *Consumer) mark(entityID string, priority pb.Priority, change pb.EntityChange, entity *pb.Entity, sc trace.SpanContext, full bool, now time.Time) {
 	if priority < c.minPriority() {
+		return
+	}
+	// Flash changes are sent without the filter (SenderLoop), so they are kept.
+	if c.onlyID != nil && entityID != *c.onlyID && priority != pb.Priority_PriorityFlash {
 		return
 	}
 
@@ -111,7 +157,8 @@ func (c *Consumer) markDirty(entityID string, priority pb.Priority, change pb.En
 	for p := range c.dirty {
 		delete(c.dirty[p], entityID)
 	}
-	c.dirty[priority][entityID] = dirtyEntry{change: change, trace: sc, queued: time.Now()}
+	c.dirty[priority][entityID] = dirtyEntry{change: change, trace: sc, queued: now, full: full}
+	c.dirtyPeak = max(c.dirtyPeak, len(c.dirty[priority]))
 
 	if change == pb.EntityChange_EntityChangeExpired && entity != nil {
 		c.expiredSnapshots[entityID] = entity
@@ -143,6 +190,9 @@ func (c *Consumer) popNext() (entityID string, entry dirtyEntry, priority pb.Pri
 			return id, ch, p, true
 		}
 	}
+	if c.dirtyPeak > shrinkDirtyAbove {
+		c.resetDirty()
+	}
 	return "", dirtyEntry{}, 0, false
 }
 
@@ -151,7 +201,8 @@ func (c *Consumer) popNext() (entityID string, entry dirtyEntry, priority pb.Pri
 // a "watch.send" span under that write: it starts when the change was queued,
 // marks the drain as an event, and ends when the stream write returns, so
 // queueing and send time are both visible.
-func (c *Consumer) send(ctx context.Context, sendFn func(*pb.EntityChangeEvent) error, entity *pb.Entity, change pb.EntityChange, entry dirtyEntry) error {
+func (c *Consumer) send(ctx context.Context, sendFn func(*pb.EntityChangeEvent) error, entity *pb.Entity, change pb.EntityChange, entry dirtyEntry, ch changes) error {
+	entity, change = c.diffFor(entity, change, entry.full, ch)
 	ev := &pb.EntityChangeEvent{Entity: entity, T: change}
 	drained := time.Now()
 	queueLatency := drained.Sub(entry.queued)
@@ -231,6 +282,12 @@ func (c *Consumer) SenderLoop(ctx context.Context, sendFn func(*pb.EntityChangeE
 			continue
 		}
 
+		// read before head: what head then holds is at least as new as the
+		// versions, so a change is at worst sent twice, never missed
+		var ch changes
+		if c.sent != nil && change == pb.EntityChange_EntityChangeUpdated {
+			ch = c.world.bus.versions.since(entityID, c.sent[entityID].seq)
+		}
 		entity := c.world.GetHead(entityID)
 
 		if entity == nil && change == pb.EntityChange_EntityChangeExpired {
@@ -246,7 +303,7 @@ func (c *Consumer) SenderLoop(ctx context.Context, sendFn func(*pb.EntityChangeE
 
 		if priority == pb.Priority_PriorityFlash {
 			if entity != nil || change == pb.EntityChange_EntityChangeExpired {
-				if err := c.send(ctx, send, entity, change, entry); err != nil {
+				if err := c.send(ctx, send, entity, change, entry, ch); err != nil {
 					return err
 				}
 			}
@@ -261,6 +318,7 @@ func (c *Consumer) SenderLoop(ctx context.Context, sendFn func(*pb.EntityChangeE
 			// Entity no longer matches filter — send Unobserved if we previously sent it.
 			if _, wasObserved := c.observed[entityID]; wasObserved {
 				delete(c.observed, entityID)
+				c.forget(entityID)
 				if err := send(&pb.EntityChangeEvent{Entity: entity, T: pb.EntityChange_EntityChangeUnobserved}); err != nil {
 					return err
 				}
@@ -282,13 +340,14 @@ func (c *Consumer) SenderLoop(ctx context.Context, sendFn func(*pb.EntityChangeE
 			c.observed[entityID] = struct{}{}
 		}
 
-		if err := c.send(ctx, send, entity, change, entry); err != nil {
+		if err := c.send(ctx, send, entity, change, entry, ch); err != nil {
 			return err
 		}
 	}
 }
 
 func (c *Consumer) requeueAll() {
+	now := time.Now()
 	c.world.l.RLock()
 	for id, es := range c.world.head {
 		e := es.entity
@@ -296,7 +355,58 @@ func (c *Consumer) requeueAll() {
 		if e.Priority != nil {
 			priority = *e.Priority
 		}
-		c.markDirty(id, priority, pb.EntityChange_EntityChangeUpdated, e, trace.SpanContext{})
+		c.mark(id, priority, pb.EntityChange_EntityChangeUpdated, e, trace.SpanContext{}, true, now)
 	}
 	c.world.l.RUnlock()
+}
+
+// forget drops what a diff consumer remembers about an entity.
+func (c *Consumer) forget(id string) {
+	if c.sent != nil {
+		delete(c.sent, id)
+	}
+}
+
+// sentState is what a diff consumer holds of an entity.
+type sentState struct {
+	seq   uint64  // component version it was last sent at
+	comps compSet // the components it has
+}
+
+// diffFor returns what a diff consumer should receive for entity, and as
+// what change. On updates that is only the components changed since this
+// consumer was last sent the entity (ch, from the bus's component
+// versions), plus id, lifetime and controller, as EntityChangeUpdated. The
+// first send, keepalives, and updates where a component was removed (not
+// expressible as a diff) carry the whole entity as EntityChangeReplaced.
+// Non-diff consumers always get the entity unchanged.
+func (c *Consumer) diffFor(entity *pb.Entity, change pb.EntityChange, full bool, ch changes) (*pb.Entity, pb.EntityChange) {
+	if c.sent == nil || entity == nil {
+		return entity, change
+	}
+	if change != pb.EntityChange_EntityChangeUpdated {
+		c.forget(entity.Id)
+		return entity, change
+	}
+	has := components(entity)
+	last, seen := c.sent[entity.Id]
+	c.sent[entity.Id] = sentState{seq: ch.seq, comps: has}
+	if !seen || full || !ch.ok || !last.comps.minus(has).empty() {
+		return entity, pb.EntityChange_EntityChangeReplaced
+	}
+	// a component the client lacks is sent even before its version is
+	// recorded
+	send := ch.changed
+	added := has.minus(last.comps)
+	send[0] |= added[0]
+	send[1] |= added[1]
+	out := &pb.Entity{Id: entity.Id, Lifetime: entity.Lifetime, Controller: entity.Controller}
+	em, om := entity.ProtoReflect(), out.ProtoReflect()
+	em.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if send.has(fd.Number()) {
+			om.Set(fd, v)
+		}
+		return true
+	})
+	return out, pb.EntityChange_EntityChangeUpdated
 }

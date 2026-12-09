@@ -96,7 +96,7 @@ export const Default: Story = {
 };
 
 export const ReportedKinds: Story = {
-  beforeEach: () => seedEntities(reportingServices, { isConnected: true }),
+  beforeEach: () => seedEntities(reportingServices, { stream: { kind: "connected" } }),
   play: async ({ args, canvas }) => {
     await userEvent.click(canvas.getByRole("button", { name: /^Ew/ }));
     await expect(args.dispatch).toHaveBeenCalledWith({
@@ -107,7 +107,7 @@ export const ReportedKinds: Story = {
 };
 
 export const OtherServices: Story = {
-  beforeEach: () => seedEntities([...runningCameras, relay], { isConnected: true }),
+  beforeEach: () => seedEntities([...runningCameras, relay], { stream: { kind: "connected" } }),
   play: async ({ args, canvas }) => {
     const tile = canvas.getByRole("button", { name: /^Other services/ });
 
@@ -128,7 +128,7 @@ export const DevicesWithoutService: Story = {
         dockWebcam(ConfigurableState.ConfigurableStateFailed, "no frames"),
         mastWithoutService,
       ],
-      { isConnected: true },
+      { stream: { kind: "connected" } },
     ),
   play: async ({ args, canvas, step }) => {
     await step("the tile shows the failing device's state word, not its error", async () => {
@@ -149,11 +149,11 @@ export const DevicesWithoutService: Story = {
 
 export const HighlightStaysWhenATileLeaves: Story = {
   beforeEach: () =>
-    seedEntities([...runningCameras, relay, mastWithoutService], { isConnected: true }),
+    seedEntities([...runningCameras, relay, mastWithoutService], { stream: { kind: "connected" } }),
   play: async ({ args, canvas }) => {
     await userEvent.keyboard("{ArrowDown}{ArrowDown}");
 
-    seedEntities([...runningCameras, mastWithoutService], { isConnected: true });
+    seedEntities([...runningCameras, mastWithoutService], { stream: { kind: "connected" } });
     await waitFor(() =>
       expect(canvas.queryByRole("button", { name: /^Other services/ })).toBeNull(),
     );

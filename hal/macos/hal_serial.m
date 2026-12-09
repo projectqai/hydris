@@ -6,6 +6,7 @@
 #import <IOKit/usb/IOUSBLib.h>
 #import <sys/ioctl.h>
 #import <termios.h>
+#import <poll.h>
 #import "hal.h"
 
 // ---------------------------------------------------------------------------
@@ -43,8 +44,18 @@ int32_t HalGetError(uint8_t *buf, int32_t n) {
 // Handle maps
 // ---------------------------------------------------------------------------
 
+// A port's fd stays open while a read or write uses it, so a close cannot give
+// its number to the next port opened in the middle of that call.
+@interface HalSerialPort : NSObject
+@property int fd;
+@property int users;
+@property BOOL closed;
+@end
+@implementation HalSerialPort
+@end
+
 static NSLock *_serialLock;
-static NSMutableDictionary<NSNumber *, NSNumber *> *_serialFDs;  // handle -> fd
+static NSMutableDictionary<NSNumber *, HalSerialPort *> *_serialPorts;  // handle -> port
 static int64_t _serialNextHandle = 1;
 
 NSLock *_watchLock;
@@ -54,7 +65,7 @@ int64_t _watchNextHandle = 1;
 __attribute__((constructor))
 static void hal_init_serial(void) {
     _serialLock = [[NSLock alloc] init];
-    _serialFDs = [NSMutableDictionary new];
+    _serialPorts = [NSMutableDictionary new];
     _watchLock = [[NSLock alloc] init];
     _watches = [NSMutableDictionary new];
 }
@@ -142,6 +153,7 @@ done:
 @interface HalSerialWatcher : NSObject {
     HalDataCallback _cb;
     IONotificationPortRef _notifyPort;
+    dispatch_queue_t _queue;
     io_iterator_t _addIter;
     io_iterator_t _removeIter;
     BOOL _stopped;
@@ -158,8 +170,8 @@ done:
     _notifyPort = IONotificationPortCreate(kIOMainPortDefault);
     if (!_notifyPort) return self;
 
-    dispatch_queue_t q = dispatch_queue_create("hydris.serial.watch", DISPATCH_QUEUE_SERIAL);
-    IONotificationPortSetDispatchQueue(_notifyPort, q);
+    _queue = dispatch_queue_create("hydris.serial.watch", DISPATCH_QUEUE_SERIAL);
+    IONotificationPortSetDispatchQueue(_notifyPort, _queue);
 
     // Add notification
     CFMutableDictionaryRef addMatch = IOServiceMatching(kIOSerialBSDServiceValue);
@@ -175,7 +187,7 @@ done:
         hal_serial_notify, (__bridge void *)self, &_removeIter);
     while (IOIteratorNext(_removeIter)) {}  // drain
 
-    [self sendSnapshot];
+    dispatch_sync(_queue, ^{ [self sendSnapshot]; });
     return self;
 }
 
@@ -185,11 +197,15 @@ done:
     if (json) _cb((const uint8_t *)json.bytes, (int32_t)json.length);
 }
 
+// On the queue the notifications run on, so none is running or runs after stop returns.
 - (void)stop {
-    _stopped = YES;
-    if (_addIter) { IOObjectRelease(_addIter); _addIter = 0; }
-    if (_removeIter) { IOObjectRelease(_removeIter); _removeIter = 0; }
-    if (_notifyPort) { IONotificationPortDestroy(_notifyPort); _notifyPort = nil; }
+    void (^teardown)(void) = ^{
+        self->_stopped = YES;
+        if (self->_addIter) { IOObjectRelease(self->_addIter); self->_addIter = 0; }
+        if (self->_removeIter) { IOObjectRelease(self->_removeIter); self->_removeIter = 0; }
+        if (self->_notifyPort) { IONotificationPortDestroy(self->_notifyPort); self->_notifyPort = nil; }
+    };
+    if (_queue) dispatch_sync(_queue, teardown); else teardown();
 }
 
 static void hal_serial_notify(void *refcon, io_iterator_t iterator) {
@@ -259,7 +275,8 @@ int64_t HalSerialOpen(const char *path, int32_t baud) {
         cfsetospeed(&opts, speed);
     }
 
-    opts.c_cc[VMIN] = 1;
+    // A read after poll must not block, or a close would wait on it.
+    opts.c_cc[VMIN] = 0;
     opts.c_cc[VTIME] = 0;
     tcsetattr(fd, TCSANOW, &opts);
 
@@ -277,43 +294,86 @@ int64_t HalSerialOpen(const char *path, int32_t baud) {
     int flags = fcntl(fd, F_GETFL);
     fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
 
+    HalSerialPort *port = [HalSerialPort new];
+    port.fd = fd;
     [_serialLock lock];
     int64_t handle = _serialNextHandle++;
-    _serialFDs[@(handle)] = @(fd);
+    _serialPorts[@(handle)] = port;
     [_serialLock unlock];
 
     return handle;
 }
 
-int32_t HalSerialRead(int64_t handle, uint8_t *buf, int32_t n) {
+static HalSerialPort *serial_acquire(int64_t handle) {
     [_serialLock lock];
-    NSNumber *fdNum = _serialFDs[@(handle)];
+    HalSerialPort *port = _serialPorts[@(handle)];
+    if (port) port.users++;
     [_serialLock unlock];
-    if (!fdNum) { hal_set_error(@"unknown serial handle"); return -1; }
+    if (!port) hal_set_error(@"unknown serial handle");
+    return port;
+}
 
-    ssize_t r = read(fdNum.intValue, buf, n);
-    if (r < 0) { hal_set_error([NSString stringWithFormat:@"%s", strerror(errno)]); return -1; }
-    return (int32_t)r;
+static void serial_release(HalSerialPort *port) {
+    [_serialLock lock];
+    BOOL last = --port.users == 0 && port.closed;
+    [_serialLock unlock];
+    if (last) close(port.fd);
+}
+
+static BOOL serial_closed(HalSerialPort *port) {
+    [_serialLock lock];
+    BOOL closed = port.closed;
+    [_serialLock unlock];
+    return closed;
+}
+
+// A read blocked on a tty is not woken by close(), so it waits in slices and
+// returns 0 bytes after each, letting a closed handle end the reader.
+int32_t HalSerialRead(int64_t handle, uint8_t *buf, int32_t n) {
+    HalSerialPort *port = serial_acquire(handle);
+    if (!port) return -1;
+
+    int32_t result = -1;
+    struct pollfd p = { .fd = port.fd, .events = POLLIN };
+    int ready = poll(&p, 1, 200);
+    if (serial_closed(port)) {
+        hal_set_error(@"serial port closed");
+    } else if (ready < 0) {
+        if (errno == EINTR) result = 0;
+        else hal_set_error([NSString stringWithFormat:@"%s", strerror(errno)]);
+    } else if (ready == 0) {
+        result = 0;
+    } else if (p.revents & (POLLNVAL | POLLERR | POLLHUP)) {
+        hal_set_error(@"serial port closed");
+    } else {
+        ssize_t r = read(port.fd, buf, n);
+        if (r < 0) hal_set_error([NSString stringWithFormat:@"%s", strerror(errno)]);
+        else result = (int32_t)r;
+    }
+    serial_release(port);
+    return result;
 }
 
 int32_t HalSerialWrite(int64_t handle, const uint8_t *buf, int32_t n) {
-    [_serialLock lock];
-    NSNumber *fdNum = _serialFDs[@(handle)];
-    [_serialLock unlock];
-    if (!fdNum) { hal_set_error(@"unknown serial handle"); return -1; }
+    HalSerialPort *port = serial_acquire(handle);
+    if (!port) return -1;
 
-    ssize_t w = write(fdNum.intValue, buf, n);
-    if (w < 0) { hal_set_error([NSString stringWithFormat:@"%s", strerror(errno)]); return -1; }
-    return (int32_t)w;
+    ssize_t w = write(port.fd, buf, n);
+    if (w < 0) hal_set_error([NSString stringWithFormat:@"%s", strerror(errno)]);
+    serial_release(port);
+    return w < 0 ? -1 : (int32_t)w;
 }
 
+// The fd closes now, or when the last read or write on it returns.
 int32_t HalSerialClose(int64_t handle) {
     [_serialLock lock];
-    NSNumber *fdNum = _serialFDs[@(handle)];
-    [_serialFDs removeObjectForKey:@(handle)];
+    HalSerialPort *port = _serialPorts[@(handle)];
+    [_serialPorts removeObjectForKey:@(handle)];
+    port.closed = YES;
+    BOOL idle = port.users == 0;
     [_serialLock unlock];
-    if (!fdNum) { hal_set_error(@"unknown serial handle"); return -1; }
+    if (!port) { hal_set_error(@"unknown serial handle"); return -1; }
 
-    close(fdNum.intValue);
+    if (idle) close(port.fd);
     return 0;
 }

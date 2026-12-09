@@ -1,10 +1,12 @@
 import type { BuildShareViewUrlDeps } from "../../../lib/use-url-params";
 import { layoutSnapshotRef } from "../hooks/layout-snapshot";
+import { useEntityStore } from "../store/entity-store";
 import { useLeftPanelStore } from "../store/left-panel-store";
 import { useMapStore } from "../store/map-store";
 import { DEFAULT_OVERLAYS, useOverlayStore } from "../store/overlay-store";
 import { useSelectionStore } from "../store/selection-store";
 import { useTabStore } from "../store/tab-store";
+import { shownDetailTab } from "./detail-tabs";
 
 export function shareViewUrlDeps({
   getMapView,
@@ -30,6 +32,13 @@ export function shareViewUrlDeps({
     getLayerOpacity: () => useOverlayStore.getState().layerOpacity,
     getLayer: () => useMapStore.getState().layer,
     getListMode: () => useLeftPanelStore.getState().listMode,
-    getDetailTab: () => useTabStore.getState().activeDetailTab,
+    getDetailTab: shownDetailTabOfSelection,
   };
+}
+
+export function shownDetailTabOfSelection(): string {
+  const id = useSelectionStore.getState().selectedEntityId;
+  const entity = id ? useEntityStore.getState().entities.get(id) : undefined;
+
+  return shownDetailTab(entity, useTabStore.getState().activeDetailTab);
 }

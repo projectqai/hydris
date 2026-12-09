@@ -15,15 +15,15 @@ import {
   entity,
   metric,
   radiationSensor,
+  rtsp,
   track,
-  webrtc,
 } from "../../../../storybook/entities";
 import { coreProviders } from "../../../../storybook/providers";
 import { seed, seedEntities } from "../../../../storybook/seed";
 import { useSelectionStore } from "../../store/selection-store";
 import { PaneEntityPickerModal } from "./pane-entity-picker-modal";
 
-const stream = webrtc("Main", "/whep/main");
+const stream = rtsp("Main", "rtsp://10.0.4.17/main");
 
 const heartRate = metric(MetricKind.MetricKindHeartRate, MetricUnit.MetricUnitUnspecified, 72);
 

@@ -9,7 +9,7 @@ import type { PlacementContextValue } from "../placement-context";
 import { translatePath } from "../utils/map-paths";
 import { buildPathLayerData } from "../utils/path-layer-data";
 import { readDrawing, shapeCentroid } from "../utils/transform-entities";
-import { liveAnchors } from "./edit-store";
+import { liveAnchors } from "./map-mode-store";
 
 export function prepareDrawingMove(
   entity: Entity,

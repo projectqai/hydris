@@ -10,7 +10,6 @@ import {
 import { cn } from "@hydris/ui/lib/utils";
 import type { Entity } from "@projectqai/proto/world";
 import { TaskExecutionState } from "@projectqai/proto/world";
-import { useState } from "react";
 import { View } from "react-native";
 
 import { useRunTaskable } from "../../../../lib/api/use-run-task";
@@ -21,6 +20,7 @@ import {
   useModeTaskables,
   useTaskExecutions,
 } from "../../hooks/use-entity-taskables";
+import { useRefusalUntilAvailable } from "../../hooks/use-refusal-until-available";
 import { useFailureDismissal, useLandedDone } from "../../hooks/use-task-feedback";
 import { getTaskableIcon } from "../../utils/entity-helpers";
 import { formatTaskExecutionState } from "../../utils/format-entity";
@@ -114,7 +114,10 @@ function TaskableButton({ taskable, entityId }: { taskable: Entity; entityId: st
 
   const done = useLandedDone(run);
   const failure = useFailureDismissal(failedRun?.id, failedRun?.id ?? taskable.id);
-  const [refusedTap, setRefusedTap] = useState(false);
+
+  const [refusedTap, setRefusedTap] = useRefusalUntilAvailable<true>(
+    () => unavailable === undefined,
+  );
 
   const refusedReason = refusedTap ? unavailable : undefined;
   const refused = refusedReason !== undefined;
@@ -132,8 +135,8 @@ function TaskableButton({ taskable, entityId }: { taskable: Entity; entityId: st
   const description = describe(status, taskable, run, refusedReason, underway);
 
   const dismiss = () => {
-    if (refused) setRefusedTap(false);
-    else failure.dismiss();
+    if (refused) setRefusedTap(undefined);
+    else void failure.dismiss();
   };
 
   const button = (

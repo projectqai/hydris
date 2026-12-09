@@ -1,10 +1,10 @@
-import type { Entity } from "@projectqai/proto/world";
 import { DeviceState } from "@projectqai/proto/world";
 import { describe, expect, it } from "vitest";
 
 import type { EntityInit } from "../../storybook/entities";
 import { entity as entityMessage } from "../../storybook/entities";
 import {
+  formatTaxonomyKey,
   getAssetCategory,
   getBattleDimension,
   getBattleDimensionRank,
@@ -17,61 +17,63 @@ import {
 const SYMBOL = { milStd2525C: "SFGPU-----" };
 const GEO = { latitude: 1, longitude: 2 };
 
-function entity(partial: Partial<Entity> = {}): Entity {
-  return { id: "e", ...partial } as Entity;
-}
+const entity = (init: EntityInit = {}) => entityMessage("e", init);
 
 describe("isAsset", () => {
   it("is true with a device state and a symbol, even when pending (zero)", () => {
     const withState = (state: DeviceState) =>
-      isAsset(entity({ symbol: SYMBOL, device: { state } } as Partial<Entity>));
+      isAsset(entity({ symbol: SYMBOL, device: { state } }));
     expect(withState(DeviceState.DeviceStateActive)).toBe(true);
     expect(withState(DeviceState.DeviceStatePending)).toBe(true);
   });
 
   it("is false without a device state, or without a symbol", () => {
-    expect(isAsset(entity({ symbol: SYMBOL } as Partial<Entity>))).toBe(false);
-    expect(
-      isAsset(entity({ device: { state: DeviceState.DeviceStateActive } } as Partial<Entity>)),
-    ).toBe(false);
-    expect(isAsset(entity({ symbol: SYMBOL, geo: GEO } as Partial<Entity>))).toBe(false);
+    expect(isAsset(entity({ symbol: SYMBOL }))).toBe(false);
+    expect(isAsset(entity({ device: { state: DeviceState.DeviceStateActive } }))).toBe(false);
+    expect(isAsset(entity({ symbol: SYMBOL, geo: GEO }))).toBe(false);
   });
 });
 
 describe("isTrack", () => {
   it("is true only with geo, symbol, and a track component", () => {
-    expect(isTrack(entity({ symbol: SYMBOL, geo: GEO, track: {} } as Partial<Entity>))).toBe(true);
+    expect(isTrack(entity({ symbol: SYMBOL, geo: GEO, track: {} }))).toBe(true);
   });
 
-  it("is false when geo, symbol, or track is missing", () => {
-    expect(isTrack(entity({ symbol: SYMBOL, geo: GEO } as Partial<Entity>))).toBe(false);
-    expect(isTrack(entity({ symbol: SYMBOL, track: {} } as Partial<Entity>))).toBe(false);
-    expect(isTrack(entity({ geo: GEO, track: {} } as Partial<Entity>))).toBe(false);
+  it("is true for a track seen in a camera's image, which has no geo", () => {
+    expect(isTrack(entity({ symbol: SYMBOL, track: {}, detection: {} }))).toBe(true);
+  });
+
+  it("is false when geo (or a detection), symbol, or track is missing", () => {
+    expect(isTrack(entity({ symbol: SYMBOL, geo: GEO }))).toBe(false);
+    expect(isTrack(entity({ symbol: SYMBOL, track: {} }))).toBe(false);
+    expect(isTrack(entity({ geo: GEO, track: {} }))).toBe(false);
+    expect(isTrack(entity({ symbol: SYMBOL, detection: {} }))).toBe(false);
   });
 });
 
 describe("isRepositionable", () => {
   it("is true with a symbol and no pose, even when track-owned without geo", () => {
-    expect(isRepositionable(entity({ symbol: SYMBOL } as Partial<Entity>))).toBe(true);
-    expect(isRepositionable(entity({ symbol: SYMBOL, track: {} } as Partial<Entity>))).toBe(true);
+    expect(isRepositionable(entity({ symbol: SYMBOL }))).toBe(true);
+    expect(isRepositionable(entity({ symbol: SYMBOL, track: {} }))).toBe(true);
   });
 
   it("is false without a symbol, or when pose-attached", () => {
     expect(isRepositionable(entity())).toBe(false);
-    expect(isRepositionable(entity({ symbol: SYMBOL, pose: {} } as Partial<Entity>))).toBe(false);
+    expect(isRepositionable(entity({ symbol: SYMBOL, pose: {} }))).toBe(false);
   });
 });
 
-function classified(kind: string, value: object = {}): Partial<Entity> {
-  return { classification: { taxonomy: [{ kind: { case: kind, value } }] } } as Partial<Entity>;
-}
-
-const symbol = (milStd2525C: string): Partial<Entity> =>
-  ({ symbol: { milStd2525C } }) as Partial<Entity>;
+const symbol = (milStd2525C: string): EntityInit => ({ symbol: { milStd2525C } });
 
 describe("getAssetCategory", () => {
   it("splits a camelCase oneof case, so a new proto kind needs no client change", () => {
-    expect(getAssetCategory(entity(classified("electroOptical")))).toBe("Electro Optical");
+    const newerKind = entity({
+      classification: { taxonomy: [{ kind: { case: "other", value: {} } }] },
+    });
+    const kind: { case?: string } = newerKind.classification!.taxonomy[0]!.kind;
+    kind.case = "electroOptical";
+
+    expect(getAssetCategory(newerKind)).toBe("Electro Optical");
   });
 
   it("is Unclassified when the engine sets no taxonomy", () => {
@@ -143,6 +145,28 @@ describe("getDetectionLabel", () => {
 
   it("is null when the engine sets no taxonomy, so callers pick their own fallback", () => {
     expect(getDetectionLabel(detected())).toBeNull();
+  });
+});
+
+describe("formatTaxonomyKey", () => {
+  it("labels the history's taxonomy key as the entity's own taxonomy is labelled", () => {
+    const lighterThanAir = detected({
+      kind: {
+        case: "vehicle",
+        value: {
+          unmanned: {},
+          domain: { case: "air", value: { kind: { case: "lighterThanAir", value: {} } } },
+        },
+      },
+    });
+
+    expect(formatTaxonomyKey("vehicle.unmanned.air.lighter_than_air")).toBe(
+      getDetectionLabel(lighterThanAir)?.text,
+    );
+  });
+
+  it("labels no taxonomy as unclassified", () => {
+    expect(formatTaxonomyKey("")).toBe("Unclassified");
   });
 });
 

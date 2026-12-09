@@ -16,6 +16,22 @@ if (goAar.exists()) {
     }
 }
 
+// ONNX Runtime and the other libraries moxgo's runtime rules bundle for
+// Android (see the Makefile's moxgo runtime bundle), from
+// -PonnxruntimeJni=<dir> holding arm64-v8a/lib*.so. moxgo finds them in the
+// app's native library directory.
+val onnxDir = file("${layout.buildDirectory.get()}/onnxruntime-jni")
+onnxDir.deleteRecursively()
+val onnxJni = findProperty("onnxruntimeJni") as String?
+if (onnxJni != null) {
+    copy {
+        from(file(onnxJni)) { include("**/*.so") }
+        into(onnxDir)
+    }
+} else {
+    logger.warn("onnxruntimeJni not set: the AAR has no ONNX Runtime, embedded moxgo will not run (make android sets it)")
+}
+
 android {
     namespace = "ai.projectq.hydris"
     compileSdk = 34
@@ -35,6 +51,7 @@ android {
     }
 
     sourceSets["main"].jniLibs.srcDir("${extractDir}/jni")
+    sourceSets["main"].jniLibs.srcDir(onnxDir)
 }
 
 dependencies {

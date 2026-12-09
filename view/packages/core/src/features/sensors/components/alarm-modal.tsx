@@ -78,7 +78,11 @@ export function AlarmModal({ alarm, onAcknowledge }: Props) {
               </View>
             </View>
 
-            <Pressable onPress={onAcknowledge} className="bg-white py-4 active:opacity-80">
+            <Pressable
+              onPress={onAcknowledge}
+              accessibilityRole="button"
+              className="bg-white py-4 active:opacity-80"
+            >
               <Text
                 className="font-sans-bold text-center text-xl uppercase"
                 style={{ color: t.destructiveRed }}

@@ -650,3 +650,38 @@ task_execution:
 		t.Errorf("a finished execution is kept, got %v", got)
 	}
 }
+
+// A preview of a stream in head (a sampled component) is never written to the
+// world file, though it has no lifetime: it is live, and stale after a restart.
+func TestPersistableStub_DropsSamples(t *testing.T) {
+	w := NewWorldServer()
+	w.nodeID = "n1"
+	ctx := context.Background()
+	if _, err := w.Push(ctx, peerRequest(&pb.EntityChangeRequest{
+		Changes: []*pb.Entity{{
+			Id:     "cam1",
+			Config: &pb.ConfigurationComponent{},
+			Video:  &pb.VideoComponent{Codec: "avc1"},
+		}},
+	})); err != nil {
+		t.Fatal(err)
+	}
+	w.l.Lock()
+	es := w.head["cam1"]
+	e := proto.Clone(es.entity).(*pb.Entity)
+	e.VideoFrame = &pb.VideoFrameComponent{Body: []byte("keyframe"), Keyframe: proto.Bool(true)}
+	e.Image = &pb.ImageComponent{Encoding: &pb.ImageComponent_Codec{Codec: &pb.ImageCodec{Type: "image/jpeg"}}, Data: []byte("jpeg")}
+	es.entity = e
+	w.l.Unlock()
+
+	if !w.isPersisted(es) {
+		t.Fatal("a local permanent camera must be persisted")
+	}
+	stub := es.persistableStub()
+	if stub.VideoFrame != nil || stub.Image != nil {
+		t.Error("previews of samples must not survive in the stub")
+	}
+	if stub.Video == nil || stub.Config == nil {
+		t.Error("the camera's other components must survive in the stub")
+	}
+}

@@ -27,7 +27,8 @@ export async function expectFillGrows(fill: HTMLElement) {
   await waitFor(
     () => {
       first = fillShown(fill);
-      expect(first).toBeGreaterThan(0);
+
+      return expect(first).toBeGreaterThan(0);
     },
     { interval: 16, timeout: 2_000 },
   );

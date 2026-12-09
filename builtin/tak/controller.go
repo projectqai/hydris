@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -30,7 +31,15 @@ var (
 // handleConn runs bidirectional CoT streaming on a TCP connection.
 // It reads inbound CoT from the remote side (parsing and pushing to Hydris)
 // and writes outbound entity changes as CoT XML.
-func handleConn(ctx context.Context, conn net.Conn, logger *slog.Logger, trackerID string) {
+//
+// local says the peer is a TAK client on this device (a loopback client of
+// our server): its self report is then the local node's, see identity.go.
+// selfPosition says that self report also sets the node's position, see
+// selfposition.go.
+func handleConn(ctx context.Context, conn net.Conn, logger *slog.Logger, trackerID string, local, selfPosition bool) {
+	// Every way out closes the link: a peer left on a socket nobody reads or
+	// writes sees a server that is up and silent, and never reconnects.
+	defer func() { _ = conn.Close() }()
 	clientID := clientCount.Add(1)
 	logger.Info("Connection active", "clientID", clientID, "remoteAddr", conn.RemoteAddr())
 
@@ -51,11 +60,22 @@ func handleConn(ctx context.Context, conn net.Conn, logger *slog.Logger, tracker
 
 	client := pb.NewWorldServiceClient(grpcConn)
 
+	var nodeID string
+	if local {
+		resp, err := client.GetLocalNode(ctx, &pb.GetLocalNodeRequest{})
+		if err != nil {
+			logger.Error("Get local node failed", "clientID", clientID, "error", err)
+			return
+		}
+		nodeID = resp.GetEntity().GetId()
+	}
+
 	// Read incoming CoT from remote side
 	go func() {
 		defer cancel()
 		reader := bufio.NewReader(conn)
 		buffer := make([]byte, 8192)
+		var split cotSplitter
 		for {
 			select {
 			case <-ctx.Done():
@@ -68,29 +88,35 @@ func handleConn(ctx context.Context, conn net.Conn, logger *slog.Logger, tracker
 				logger.Error("Read error", "clientID", clientID, "error", err)
 				return
 			}
-			if n > 0 {
-				logger.Info("Received bytes", "clientID", clientID, "bytes", n)
+			logger.Debug("Received bytes", "clientID", clientID, "bytes", n)
+			for _, msg := range split.feed(buffer[:n]) {
 				if verbose {
-					logger.Debug("RAW STRING", "clientID", clientID, "data", string(buffer[:n]))
+					logger.Debug("RAW STRING", "clientID", clientID, "data", string(msg))
 				}
 
-				data := string(buffer[:n])
+				data := string(msg)
 
 				if strings.Contains(data, `type="t-x-c-t"`) {
 					logger.Debug("Detected ping, sending pong", "clientID", clientID)
-					if _, err := conn.Write(buffer[:n]); err != nil {
+					if _, err := conn.Write(msg); err != nil {
 						logger.Error("Pong write error", "clientID", clientID, "error", err)
 						return
 					}
 				}
 
 				if cot.IsChatCoT(data) {
-					entity, err := cot.CoTChatToEntity(buffer[:n], "tak", trackerID)
+					entity, err := cot.CoTChatToEntity(msg, "tak", trackerID)
 					if err != nil {
 						logger.Error("Error parsing GeoChat CoT", "clientID", clientID, "error", err)
 					} else if entity != nil {
 						entity.Routing = &pb.Routing{Channels: []*pb.Channel{{}}}
 						entity.Id = fmt.Sprintf("tak.%s", entity.Id)
+						if entity.Chat.Sender != nil {
+							entity.Chat.Sender = proto.String(localTAK.fromTAK(*entity.Chat.Sender))
+						}
+						if entity.Chat.To != nil {
+							entity.Chat.To = proto.String(localTAK.fromTAK(*entity.Chat.To))
+						}
 
 						if _, err := client.Push(ctx, &pb.EntityChangeRequest{Changes: []*pb.Entity{entity}}); err != nil {
 							logger.Error("Error pushing chat to Hydris", "clientID", clientID, "error", err)
@@ -100,10 +126,24 @@ func handleConn(ctx context.Context, conn net.Conn, logger *slog.Logger, tracker
 					}
 				}
 
-				if strings.Contains(data, `type="a-`) && !strings.Contains(data, `type="t-`) {
-					entity, err := cot.CoTToEntity(buffer[:n], "tak", trackerID)
+				if strings.HasPrefix(cot.EventType(data), "a-") {
+					entity, err := cot.CoTToEntity(msg, "tak", trackerID)
 					if err != nil {
 						logger.Error("Error parsing CoT", "clientID", clientID, "error", err)
+					} else if local && isSelfReport(data) {
+						// the phone itself, already the local node
+						if localTAK.learn(entity.Id, nodeID) {
+							logger.Info("Mapped local TAK client to node", "uid", entity.Id, "node", nodeID)
+							// it may have been a track of its own before
+							_, _ = client.ExpireEntity(ctx, &pb.ExpireEntityRequest{Id: "tak." + entity.Id})
+						}
+						if selfPosition {
+							if pos := selfPositionEntity(nodeID, msg, time.Now()); pos != nil {
+								if _, err := client.Push(ctx, &pb.EntityChangeRequest{Changes: []*pb.Entity{pos}}); err != nil {
+									logger.Error("Error pushing self position", "clientID", clientID, "error", err)
+								}
+							}
+						}
 					} else {
 						entity.Routing = &pb.Routing{Channels: []*pb.Channel{{}}}
 						entity.Id = fmt.Sprintf("tak.%s", entity.Id)
@@ -133,6 +173,16 @@ func handleConn(ctx context.Context, conn net.Conn, logger *slog.Logger, tracker
 	sentCount := 0
 	connectedAt := time.Now()
 
+	// A client on this device is the node: it draws itself, so the node is
+	// never sent to it. Earlier sessions may have, under the node's own id;
+	// remove that from its map.
+	if local {
+		if del, err := cot.EntityDeleteCoT(&pb.Entity{Id: nodeID}); err == nil {
+			_, _ = writer.Write(del)
+			_ = writer.Flush()
+		}
+	}
+
 	for {
 		event, err := stream.Recv()
 		if err != nil {
@@ -146,6 +196,10 @@ func handleConn(ctx context.Context, conn net.Conn, logger *slog.Logger, tracker
 
 		// Anti-loop: don't reflect entities back to the connection that sent them
 		if event.Entity.Controller != nil && event.Entity.Controller.Origin != nil && *event.Entity.Controller.Origin == trackerID {
+			continue
+		}
+
+		if local && event.Entity.Id == nodeID {
 			continue
 		}
 
@@ -193,8 +247,14 @@ func Run(ctx context.Context, logger *slog.Logger, _ string) error {
 				"type":           "string",
 				"title":          "Listen Address",
 				"description":    "TCP address to accept incoming TAK connections",
-				"default":        ":8088",
+				"default":        tcpServerDefaultListen,
 				"ui:placeholder": "e.g. :8088 or 0.0.0.0:8088",
+			},
+			"self_position": map[string]any{
+				"type":        "boolean",
+				"title":       "Device Position from ATAK",
+				"description": "Use the position ATAK on this device reports for itself as this device's position",
+				"default":     false,
 			},
 		},
 	})
@@ -314,6 +374,21 @@ func Run(ctx context.Context, logger *slog.Logger, _ string) error {
 				"ui:unit":     "Hz",
 				"ui:order":    1,
 			},
+			"receive": map[string]any{
+				"type":        "boolean",
+				"title":       "Receive",
+				"description": "Also take in CoT from the group, and ATAK's mesh chat from the chat group",
+				"default":     true,
+				"ui:order":    2,
+			},
+			"chat_address": map[string]any{
+				"type":           "string",
+				"title":          "Chat Group",
+				"description":    "Multicast group ATAK sends All Chat Rooms to; empty to not receive mesh chat",
+				"default":        meshChatGroup,
+				"ui:placeholder": "e.g. " + meshChatGroup,
+				"ui:order":       3,
+			},
 		},
 	})
 
@@ -353,7 +428,7 @@ func Run(ctx context.Context, logger *slog.Logger, _ string) error {
 				{
 					Class:       "multicast",
 					Label:       "Multicast",
-					Description: "Send and/or receive CoT on a UDP multicast group. Use this for local-network TAK mesh discovery (default 239.2.3.1:6969).",
+					Description: "Send and receive CoT on a UDP multicast group, as ATAK's mesh does: position reports on 239.2.3.1:6969, chat on 224.10.10.1:17012. Use this to join a local-network TAK mesh without a server.",
 				},
 			},
 		},
@@ -371,6 +446,8 @@ func Run(ctx context.Context, logger *slog.Logger, _ string) error {
 		{Class: "udp_receive", Label: "UDP Receive", Schema: udpReceiveSchema},
 		{Class: "multicast", Label: "Multicast", Schema: multicastSchema},
 	}
+
+	go runATAK(ctx, logger, serviceID)
 
 	return controller.WatchChildren(ctx, controllerName, serviceID, controllerName, classes, func(ctx context.Context, entityID string) error {
 		return controller.Run(ctx, controllerName, entityID, func(ctx context.Context, entity *pb.Entity, ready func()) error {
@@ -410,6 +487,26 @@ func configFloat32(entity *pb.Entity, key string, fallback float32) float32 {
 	return fallback
 }
 
+// configStringOr is configString, except that a value set to "" is kept:
+// it lets a user turn off what the fallback would turn on.
+func configStringOr(entity *pb.Entity, key, fallback string) string {
+	if entity.Config != nil && entity.Config.Value != nil && entity.Config.Value.Fields != nil {
+		if v, ok := entity.Config.Value.Fields[key]; ok {
+			return v.GetStringValue()
+		}
+	}
+	return fallback
+}
+
+func configBoolDefault(entity *pb.Entity, key string, fallback bool) bool {
+	if entity.Config != nil && entity.Config.Value != nil && entity.Config.Value.Fields != nil {
+		if v, ok := entity.Config.Value.Fields[key]; ok {
+			return v.GetBoolValue()
+		}
+	}
+	return fallback
+}
+
 func configBool(entity *pb.Entity, key string) bool {
 	if entity.Config != nil && entity.Config.Value != nil && entity.Config.Value.Fields != nil {
 		if v, ok := entity.Config.Value.Fields[key]; ok {
@@ -422,7 +519,9 @@ func configBool(entity *pb.Entity, key string) bool {
 // --- TCP Server ---
 
 func runTcpServer(ctx context.Context, logger *slog.Logger, entity *pb.Entity) error {
-	listenAddr := configString(entity, "listen", ":8088")
+	listenAddr := configString(entity, "listen", tcpServerDefaultListen)
+	// on by default for the server added for ATAK, which predates the option
+	selfPosition := configBoolDefault(entity, "self_position", entity.Id == atakServerID)
 
 	for {
 		select {
@@ -468,7 +567,7 @@ func runTcpServer(ctx context.Context, logger *slog.Logger, entity *pb.Entity) e
 				acceptErr = true
 				break
 			}
-			go handleConn(ctx, conn, logger, entity.Id)
+			go handleConn(ctx, conn, logger, entity.Id, isLocalTAKClient(entity.Id, conn.RemoteAddr()), selfPosition)
 		}
 
 		close(done)
@@ -547,6 +646,20 @@ func runTcpClient(ctx context.Context, logger *slog.Logger, entity *pb.Entity) e
 		}
 	}
 
+	// Not pushed on exit: the entity may have just been expired, and a push
+	// would resurrect it.
+	var lastLink pb.LinkStatus
+	pushLink := func(status pb.LinkStatus) {
+		if status == lastLink || ctx.Err() != nil {
+			return
+		}
+		lastLink = status
+		_ = controller.Push(ctx, "tak", &pb.Entity{
+			Id:   entity.Id,
+			Link: &pb.LinkComponent{Status: status.Enum()},
+		})
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -565,6 +678,7 @@ func runTcpClient(ctx context.Context, logger *slog.Logger, entity *pb.Entity) e
 		}
 		if err != nil {
 			logger.Error("Connection failed, retrying in 5s", "entityID", entity.Id, "error", err)
+			pushLink(pb.LinkStatus_LinkStatusLost)
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -574,6 +688,7 @@ func runTcpClient(ctx context.Context, logger *slog.Logger, entity *pb.Entity) e
 		}
 
 		logger.Info("Connected to TAK server", "entityID", entity.Id, "address", address)
+		pushLink(pb.LinkStatus_LinkStatusConnected)
 
 		// handleConn blocks until the connection drops
 		done := make(chan struct{})
@@ -585,7 +700,7 @@ func runTcpClient(ctx context.Context, logger *slog.Logger, entity *pb.Entity) e
 			}
 		}()
 
-		handleConn(ctx, conn, logger, entity.Id)
+		handleConn(ctx, conn, logger, entity.Id, false, false)
 		_ = conn.Close()
 		close(done)
 
@@ -594,6 +709,7 @@ func runTcpClient(ctx context.Context, logger *slog.Logger, entity *pb.Entity) e
 		}
 
 		logger.Info("Disconnected, reconnecting in 5s", "entityID", entity.Id)
+		pushLink(pb.LinkStatus_LinkStatusLost)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -746,82 +862,77 @@ func runUdpReceive(ctx context.Context, logger *slog.Logger, entity *pb.Entity) 
 			logger.Debug("Received UDP datagram", "bytes", n, "data", string(buffer[:n]))
 		}
 
-		data := string(buffer[:n])
-
-		if cot.IsChatCoT(data) {
-			chatEnt, err := cot.CoTChatToEntity(buffer[:n], "tak", entity.Id)
-			if err != nil {
-				logger.Error("Error parsing GeoChat CoT", "error", err)
-			} else if chatEnt != nil {
-				chatEnt.Routing = &pb.Routing{Channels: []*pb.Channel{{}}}
-				chatEnt.Id = fmt.Sprintf("tak.%s", chatEnt.Id)
-				if _, err := client.Push(ctx, &pb.EntityChangeRequest{Changes: []*pb.Entity{chatEnt}}); err != nil {
-					logger.Error("Error pushing chat entity", "entityID", chatEnt.Id, "error", err)
-				} else {
-					logger.Info("Pushed chat entity", "entityID", chatEnt.Id)
-				}
-			}
-			continue
-		}
-
-		ent, err := cot.CoTToEntity(buffer[:n], "tak", entity.Id)
-		if err != nil {
-			logger.Error("Error parsing CoT", "error", err)
-			continue
-		}
-
-		ent.Routing = &pb.Routing{Channels: []*pb.Channel{{}}}
-		ent.Id = fmt.Sprintf("tak.%s", ent.Id)
-		cot.SetControllerOrigin(ent, entity.Id)
-
-		if _, err := client.Push(ctx, &pb.EntityChangeRequest{Changes: []*pb.Entity{ent}}); err != nil {
-			logger.Error("Error pushing entity", "entityID", ent.Id, "error", err)
-		} else {
+		if ingestDatagram(ctx, logger, client, entity.Id, buffer[:n]) {
 			entitiesReceived++
-			logger.Info("Pushed entity", "entityID", ent.Id)
-			_, _ = client.Push(ctx, &pb.EntityChangeRequest{
-				Changes: []*pb.Entity{{
-					Id: entity.Id,
-					Metric: &pb.MetricComponent{Metrics: []*pb.Metric{
-						{Kind: pb.MetricKind_MetricKindCount.Enum(), Unit: pb.MetricUnit_MetricUnitCount, Label: proto.String("entities received"), Id: proto.Uint32(1), Val: &pb.Metric_Uint64{Uint64: entitiesReceived}},
-					}},
-				}},
-			})
+			pushReceivedMetric(ctx, client, entity.Id, entitiesReceived)
 		}
 	}
 }
+
+// tcpServerDefaultListen is where a tcp_server listens unless configured.
+const tcpServerDefaultListen = ":8088"
 
 // --- Multicast ---
 
 func runMulticast(ctx context.Context, logger *slog.Logger, entity *pb.Entity) error {
-	multicastAddr := configString(entity, "address", "239.2.3.1:6969")
+	multicastAddr := configString(entity, "address", meshSAGroup)
 	maxRateHz := configFloat32(entity, "max_rate_hz", 0)
+	receive := configBoolDefault(entity, "receive", true)
+	groups := []string{multicastAddr}
+	if chat := configStringOr(entity, "chat_address", meshChatGroup); chat != "" && chat != multicastAddr {
+		groups = append(groups, chat)
+	}
 
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
+	logger.Info("Starting UDP multicast", "entityID", entity.Id, "multicastAddr", multicastAddr, "maxRateHz", maxRateHz, "receive", receive)
 
-		logger.Info("Starting UDP multicast", "entityID", entity.Id, "multicastAddr", multicastAddr, "maxRateHz", maxRateHz)
-
-		err := runMulticastBroadcaster(ctx, logger, entity.Id, multicastAddr, maxRateHz)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-
-		logger.Error("Multicast error, retrying in 5s", "entityID", entity.Id, "error", err)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(5 * time.Second):
-			continue
+	// Sending and receiving retry on their own: a receiver that cannot join
+	// the group must not keep the broadcaster from sending.
+	self := &multicastSelf{}
+	jobs := map[string]func(context.Context) error{
+		"send": func(ctx context.Context) error {
+			return runMulticastBroadcaster(ctx, logger, entity.Id, multicastAddr, maxRateHz, self)
+		},
+	}
+	if receive {
+		jobs["receive"] = func(ctx context.Context) error {
+			return runMulticastReceiver(ctx, logger, entity.Id, groups, self)
 		}
 	}
+	retryEach(ctx, jobs, multicastRetryDelay, func(name string, err error) {
+		logger.Error("Multicast error, retrying", "entityID", entity.Id, "side", name, "error", err, "in", multicastRetryDelay)
+	})
+	return ctx.Err()
 }
 
-func runMulticastBroadcaster(ctx context.Context, logger *slog.Logger, entityID string, multicastAddress string, maxRateHz float32) error {
+const multicastRetryDelay = 5 * time.Second
+
+// retryEach runs every job until ctx ends, each in its own goroutine. A job
+// that returns before then is reported and run again after delay, without
+// touching the others. It returns once all jobs have stopped.
+func retryEach(ctx context.Context, jobs map[string]func(context.Context) error, delay time.Duration, failed func(name string, err error)) {
+	var wg sync.WaitGroup
+	for name, job := range jobs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				err := job(ctx)
+				if ctx.Err() != nil {
+					return
+				}
+				failed(name, err)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(delay):
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func runMulticastBroadcaster(ctx context.Context, logger *slog.Logger, entityID string, multicastAddress string, maxRateHz float32, self *multicastSelf) error {
 	mcastAddr, err := net.ResolveUDPAddr("udp", multicastAddress)
 	if err != nil {
 		return err
@@ -839,6 +950,13 @@ func runMulticastBroadcaster(ctx context.Context, logger *slog.Logger, entityID 
 	defer func() { _ = udpConn.Close() }()
 
 	logger.Info("UDP multicast connection", "local", udpConn.LocalAddr(), "multicast", multicastAddress)
+
+	// Loopback stays on, so TAK clients on this device hear the mesh from
+	// us too; our own receiver drops what this socket sent.
+	if a, ok := udpConn.LocalAddr().(*net.UDPAddr); ok {
+		self.setPort(a.Port)
+		defer self.setPort(0)
+	}
 
 	grpcConn, err := builtin.BuiltinClientConn("tak")
 	if err != nil {
@@ -874,6 +992,11 @@ func runMulticastBroadcaster(ctx context.Context, logger *slog.Logger, entityID 
 		}
 
 		if event.Entity == nil {
+			continue
+		}
+
+		// what this link took in from the mesh goes not back out to it
+		if event.Entity.Controller.GetOrigin() == entityID {
 			continue
 		}
 
@@ -914,6 +1037,7 @@ func runMulticastBroadcaster(ctx context.Context, logger *slog.Logger, entityID 
 // --- Helpers ---
 
 func entityToCoTBytes(event *pb.EntityChangeEvent) ([]byte, error) {
+	event = &pb.EntityChangeEvent{T: event.T, Entity: localTAK.outbound(event.Entity)}
 	if event.T == pb.EntityChange_EntityChangeExpired {
 		del, err := cot.EntityDeleteCoT(event.Entity)
 		if err != nil {

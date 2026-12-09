@@ -1,13 +1,19 @@
+import { isBaseLayer } from "@hydris/map-engine/constants";
 import type { PaletteMode } from "@hydris/ui/command-palette/palette-reducer";
 import { validateLayoutNode } from "@hydris/ui/layout/tree-utils";
 import type { LayoutNode } from "@hydris/ui/layout/types";
+import { toast } from "@hydris/ui/lib/sonner";
 import { useEffect, useRef, useState } from "react";
 
-import { toast } from "../../../lib/sonner";
-import { type AwareUrlParams, decodeViewState, useUrlParams } from "../../../lib/use-url-params";
+import {
+  type AwareUrlParams,
+  decodeViewState,
+  ENTITY_NAV_PARAMS,
+  useUrlParams,
+} from "../../../lib/use-url-params";
 import { COMPONENT_REGISTRY } from "../layouts";
 import { PRESETS } from "../presets";
-import { useEntityStore } from "../store/entity-store";
+import { selectIsConnected, useEntityStore } from "../store/entity-store";
 import { useLeftPanelStore } from "../store/left-panel-store";
 import { mapEngineActions } from "../store/map-engine-store";
 import { useMapStore } from "../store/map-store";
@@ -76,7 +82,7 @@ export function useDeepLink(mapReady: boolean, options: DeepLinkOptions) {
   optionsRef.current = options;
   const layoutProcessedRef = useRef(false);
   const entities = useEntityStore((s) => s.entities);
-  const isConnected = useEntityStore((s) => s.isConnected);
+  const isConnected = useEntityStore(selectIsConnected);
   const fetchEntity = useEntityStore((s) => s.fetchEntity);
   const [pendingSharedLayout, setPendingSharedLayout] = useState<PendingSharedLayout | null>(null);
 
@@ -92,7 +98,9 @@ export function useDeepLink(mapReady: boolean, options: DeepLinkOptions) {
       duration: Infinity,
       action: {
         label: "Save",
-        onClick: () => {
+        // web sonner closes a toast on its action unless prevented; a failed save needs this toast to retry from
+        onClick: (event?: { preventDefault(): void }) => {
+          event?.preventDefault();
           optionsRef.current.openPalette({
             kind: "command-group",
             groupId: "save-shared-view",
@@ -133,16 +141,16 @@ export function useDeepLink(mapReady: boolean, options: DeepLinkOptions) {
           useOverlayStore.setState(merged);
         }
 
-        if (payload.hl && typeof payload.hl === "object") {
+        if (payload.hl) {
           useOverlayStore.setState({ hiddenLayers: payload.hl });
         }
 
-        if (payload.lo && typeof payload.lo === "object") {
+        if (payload.lo) {
           useOverlayStore.setState({ layerOpacity: payload.lo });
         }
 
-        if (payload.l) {
-          useMapStore.getState().setLayer(payload.l as "dark" | "satellite" | "street");
+        if (payload.l && isBaseLayer(payload.l)) {
+          useMapStore.getState().setLayer(payload.l);
         }
 
         if (payload.list === "assets" || payload.list === "tracks") {
@@ -162,7 +170,14 @@ export function useDeepLink(mapReady: boolean, options: DeepLinkOptions) {
     }
 
     const hasDeepLinkParams = entityId !== undefined || lat || lng;
-    if (!hasDeepLinkParams) return;
+
+    // a handled link's params are cleared, so opening the same link again counts as new
+    if (!hasDeepLinkParams) {
+      processedKeyRef.current = null;
+      positionAppliedRef.current = null;
+
+      return;
+    }
 
     const paramsKey = getParamsKey(params);
     if (processedKeyRef.current === paramsKey) return;
@@ -195,11 +210,12 @@ export function useDeepLink(mapReady: boolean, options: DeepLinkOptions) {
     // Entity selection happens async — may still be loading
     if (entityId) {
       if (!isConnected) return;
-      handleEntityDeepLink(entityId, { tab, lat, lng, alt, zoom: targetZoom });
+      void handleEntityDeepLink(entityId, { tab, lat, lng, alt, zoom: targetZoom });
     }
 
     // Mark fully processed only when all parts are handled
     processedKeyRef.current = paramsKey;
+    requestAnimationFrame(() => clearParams(ENTITY_NAV_PARAMS));
 
     async function handleEntityDeepLink(
       id: string,

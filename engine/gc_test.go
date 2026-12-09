@@ -325,3 +325,34 @@ func TestGC_NoLifetimeUntil(t *testing.T) {
 		t.Error("entity with lifetime.from but no until should not be removed")
 	}
 }
+
+func TestGC_NodeSurvivesExpiringComponent(t *testing.T) {
+	for name, world := range map[string]map[string]*pb.Entity{
+		"created": {},
+		"existing": {"node.a": {
+			Id:     "node.a",
+			Device: &pb.DeviceComponent{Node: &pb.NodeDevice{}},
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := testWorld(world)
+			w.InitNodeIdentity()
+			id := w.nodeEntity.Id
+
+			past := time.Now().Add(-time.Second)
+			es := w.head[id]
+			es.lifetimes[int32(pb.EntityComponent_EntityComponentGeo)] = meta.Component{Fresh: past, Until: past}
+			es.entity.Geo = &pb.GeoSpatialComponent{Latitude: 1, Longitude: 2}
+
+			w.GC()
+
+			e := w.GetHead(id)
+			if e == nil {
+				t.Fatal("the node must outlive its position")
+			}
+			if e.Geo != nil {
+				t.Error("the expired position should be gone")
+			}
+		})
+	}
+}

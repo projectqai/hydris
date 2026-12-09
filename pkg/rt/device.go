@@ -3,6 +3,9 @@ package rt
 import (
 	"fmt"
 	"io"
+	"slices"
+	"strings"
+	"sync"
 
 	"github.com/dop251/goja"
 	"github.com/dop251/goja_nodejs/eventloop"
@@ -14,13 +17,19 @@ var ConnectBLEFunc = func(address string) (hal.BLEConnection, error) {
 	return hal.ConnectBLE(address)
 }
 
+// WatchBLEAdvertisementsFunc subscribes to received BLE advertisements via the HAL.
+var WatchBLEAdvertisementsFunc = func(cb func(hal.BLEDevice)) func() {
+	return hal.WatchBLEAdvertisements(cb)
+}
+
 // OpenSerialFunc opens a serial port via the HAL.
 var OpenSerialFunc = func(path string, baudRate int) (io.ReadWriteCloser, error) {
 	return hal.OpenSerial(path, baudRate)
 }
 
-// setupDevice registers the Hydris.bluetooth and Hydris.serial namespaces on the VM.
-func setupDevice(loop *eventloop.EventLoop, vm *goja.Runtime) {
+// setupDevice registers the Hydris.bluetooth and Hydris.serial namespaces on
+// the VM. What they open is tracked in res and closed when the runtime ends.
+func setupDevice(loop *eventloop.EventLoop, vm *goja.Runtime, res *resources) {
 	bluetooth := vm.NewObject()
 
 	// requestDevice(address) → BluetoothDevice
@@ -28,7 +37,7 @@ func setupDevice(loop *eventloop.EventLoop, vm *goja.Runtime) {
 	// Returns a device object with a .gatt property for connecting.
 	bluetooth.Set("requestDevice", func(call goja.FunctionCall) goja.Value {
 		address := call.Argument(0).String()
-		return wrapBluetoothDevice(loop, vm, address)
+		return wrapBluetoothDevice(loop, vm, address, res)
 	})
 
 	serial := vm.NewObject()
@@ -58,8 +67,9 @@ func setupDevice(loop *eventloop.EventLoop, vm *goja.Runtime) {
 				return
 			}
 
+			release := res.add(func() { _ = port.Close() })
 			loop.RunOnLoop(func(vm *goja.Runtime) {
-				obj := wrapSerialPort(loop, vm, port)
+				obj := wrapSerialPort(loop, vm, port, release)
 				_ = resolve(obj)
 			})
 		}()
@@ -102,8 +112,9 @@ func setupDevice(loop *eventloop.EventLoop, vm *goja.Runtime) {
 				return
 			}
 
+			release := res.add(func() { _ = stream.Close() })
 			loop.RunOnLoop(func(vm *goja.Runtime) {
-				obj := wrapSerialPort(loop, vm, stream)
+				obj := wrapSerialPort(loop, vm, stream, release)
 				_ = resolve(obj)
 			})
 		}()
@@ -119,6 +130,23 @@ func setupDevice(loop *eventloop.EventLoop, vm *goja.Runtime) {
 	} else {
 		hydrisObj = hydris.ToObject(vm)
 	}
+	// watchAdvertisements(callback) → stop()
+	// Calls callback(event) for every received advertisement, with the
+	// same fields as a Web Bluetooth "advertisementreceived" event.
+	bluetooth.Set("watchAdvertisements", func(call goja.FunctionCall) goja.Value {
+		cb, ok := goja.AssertFunction(call.Argument(0))
+		if !ok {
+			panic(vm.NewTypeError("watchAdvertisements: callback required"))
+		}
+		stop := res.add(watchAdvertisements(loop, WatchBLEAdvertisementsFunc, func(vm *goja.Runtime, d hal.BLEDevice) {
+			_, _ = cb(goja.Undefined(), advertisementEvent(vm, nil, d))
+		}))
+		return vm.ToValue(func(goja.FunctionCall) goja.Value {
+			stop()
+			return goja.Undefined()
+		})
+	})
+
 	hydrisObj.Set("bluetooth", bluetooth)
 	hydrisObj.Set("serial", serial)
 
@@ -135,57 +163,147 @@ func setupDevice(loop *eventloop.EventLoop, vm *goja.Runtime) {
 //   char.addEventListener("characteristicvaluechanged", (evt) => {
 //       const data = evt.target.value; // ArrayBuffer
 //   });
-//   await char.writeValue(new Uint8Array([...]));
+//   await char.writeValue(new Uint8Array([...]));              // without response
+//   await char.writeValueWithResponse(new Uint8Array([...]));  // acknowledged
+//   await device.watchAdvertisements();
+//   device.addEventListener("advertisementreceived", (evt) => {
+//       evt.rssi; evt.manufacturerData; /* Map<companyId, ArrayBuffer> */
+//       evt.serviceData;                /* Map<uuid, ArrayBuffer> */
+//   });
 //   const val = await char.readValue(); // ArrayBuffer
 //   device.gatt.disconnect();
 
+// bleListener is one addEventListener registration.
+type bleListener struct {
+	fn      goja.Value
+	cb      goja.Callable
+	once    bool
+	removed bool
+}
+
+// bleListeners holds the listeners of one event. Callbacks may add or remove
+// listeners while the event is firing.
+type bleListeners struct {
+	items []*bleListener
+}
+
+// add registers the handler and options of an addEventListener call.
+func (ls *bleListeners) add(vm *goja.Runtime, call goja.FunctionCall) {
+	fn := call.Argument(1)
+	cb, ok := goja.AssertFunction(fn)
+	if !ok {
+		return
+	}
+	once := false
+	if len(call.Arguments) > 2 && !goja.IsUndefined(call.Argument(2)) {
+		opts := call.Argument(2).ToObject(vm)
+		if v := opts.Get("once"); v != nil {
+			once = v.ToBoolean()
+		}
+	}
+	ls.items = append(ls.items, &bleListener{fn: fn, cb: cb, once: once})
+}
+
+// remove unregisters the first listener using fn, if there is one.
+func (ls *bleListeners) remove(fn goja.Value) {
+	for _, l := range ls.items {
+		if l.fn.StrictEquals(fn) {
+			ls.drop(l)
+			return
+		}
+	}
+}
+
+func (ls *bleListeners) drop(target *bleListener) {
+	target.removed = true
+	ls.items = slices.DeleteFunc(slices.Clone(ls.items), func(l *bleListener) bool {
+		return l == target
+	})
+}
+
+// fire calls the listeners registered when the event started, skipping any
+// that an earlier callback removed.
+func (ls *bleListeners) fire(this goja.Value, args ...goja.Value) {
+	for _, l := range slices.Clone(ls.items) {
+		if l.removed {
+			continue
+		}
+		if l.once {
+			ls.drop(l)
+		}
+		_, _ = l.cb(this, args...)
+	}
+}
+
 // wrapBluetoothDevice creates a BluetoothDevice-like object.
-func wrapBluetoothDevice(loop *eventloop.EventLoop, vm *goja.Runtime, address string) *goja.Object {
+func wrapBluetoothDevice(loop *eventloop.EventLoop, vm *goja.Runtime, address string, res *resources) *goja.Object {
 	device := vm.NewObject()
 	device.Set("id", address)
 	device.Set("name", address)
 
-	type listener struct {
-		cb   goja.Callable
-		once bool
+	// One listener list per supported event.
+	deviceListeners := map[string]*bleListeners{
+		"gattserverdisconnected": {},
+		"advertisementreceived":  {},
 	}
-	var deviceListeners []listener
 
 	gatt := vm.NewObject()
 
 	device.Set("addEventListener", func(call goja.FunctionCall) goja.Value {
-		event := call.Argument(0).String()
-		cb, ok := goja.AssertFunction(call.Argument(1))
-		if !ok || event != "gattserverdisconnected" {
-			return goja.Undefined()
+		if ls, ok := deviceListeners[call.Argument(0).String()]; ok {
+			ls.add(vm, call)
 		}
-		once := false
-		if len(call.Arguments) > 2 && !goja.IsUndefined(call.Argument(2)) {
-			opts := call.Argument(2).ToObject(vm)
-			if v := opts.Get("once"); v != nil {
-				once = v.ToBoolean()
-			}
-		}
-		deviceListeners = append(deviceListeners, listener{cb, once})
 		return goja.Undefined()
 	})
 
+	device.Set("removeEventListener", func(call goja.FunctionCall) goja.Value {
+		if ls, ok := deviceListeners[call.Argument(0).String()]; ok {
+			ls.remove(call.Argument(1))
+		}
+		return goja.Undefined()
+	})
+
+	fireEvent := func(event string, evt *goja.Object) {
+		deviceListeners[event].fire(device, evt)
+	}
 	fireDisconnect := func() {
 		gatt.Set("connected", false)
 		evt := vm.NewObject()
 		evt.Set("type", "gattserverdisconnected")
-		remaining := deviceListeners[:0]
-		for _, l := range deviceListeners {
-			_, _ = l.cb(device, evt)
-			if !l.once {
-				remaining = append(remaining, l)
-			}
-		}
-		deviceListeners = remaining
+		fireEvent("gattserverdisconnected", evt)
 	}
+
+	// watchAdvertisements() → Promise<void>
+	// Starts delivering "advertisementreceived" events for this device.
+	var stopAdverts func()
+	device.Set("watchingAdvertisements", false)
+	device.Set("watchAdvertisements", func(call goja.FunctionCall) goja.Value {
+		promise, resolve, _ := vm.NewPromise()
+		if stopAdverts == nil {
+			stopAdverts = res.add(watchAdvertisements(loop, WatchBLEAdvertisementsFunc, func(vm *goja.Runtime, d hal.BLEDevice) {
+				if !strings.EqualFold(d.Address, address) {
+					return
+				}
+				fireEvent("advertisementreceived", advertisementEvent(vm, device, d))
+			}))
+			device.Set("watchingAdvertisements", true)
+		}
+		_ = resolve(goja.Undefined())
+		return vm.ToValue(promise)
+	})
+	device.Set("unwatchAdvertisements", func(call goja.FunctionCall) goja.Value {
+		if stopAdverts != nil {
+			stopAdverts()
+			stopAdverts = nil
+			device.Set("watchingAdvertisements", false)
+		}
+		return goja.Undefined()
+	})
 	gatt.Set("connected", false)
 
-	var conn hal.BLEConnection
+	// set on the loop once connected: closes the connection and stops
+	// tracking it
+	var closeConn func()
 
 	// gatt.connect() → Promise<BluetoothRemoteGATTServer>
 	gatt.Set("connect", func(call goja.FunctionCall) goja.Value {
@@ -207,16 +325,19 @@ func wrapBluetoothDevice(loop *eventloop.EventLoop, vm *goja.Runtime, address st
 				return
 			}
 
-			conn = c
+			release := res.add(func() { _ = c.Close() })
 			go func() {
 				<-c.Disconnected()
+				// a link the device dropped is closed here and no longer tracked
+				release()
 				loop.RunOnLoop(func(vm *goja.Runtime) {
 					fireDisconnect()
 				})
 			}()
 			loop.RunOnLoop(func(vm *goja.Runtime) {
+				closeConn = release
 				gatt.Set("connected", true)
-				server := wrapGATTServer(loop, vm, conn, gatt)
+				server := wrapGATTServer(loop, vm, c, gatt)
 				_ = resolve(server)
 			})
 		}()
@@ -226,10 +347,8 @@ func wrapBluetoothDevice(loop *eventloop.EventLoop, vm *goja.Runtime, address st
 
 	// gatt.disconnect()
 	gatt.Set("disconnect", func(call goja.FunctionCall) goja.Value {
-		if conn != nil {
-			go func() {
-				_ = conn.Close()
-			}()
+		if closeConn != nil {
+			go closeConn()
 		}
 		return goja.Undefined()
 	})
@@ -283,38 +402,28 @@ func wrapGATTCharacteristic(loop *eventloop.EventLoop, vm *goja.Runtime, conn ha
 	char := vm.NewObject()
 	char.Set("uuid", charUUID)
 
-	type listener struct {
-		cb   goja.Callable
-		once bool
+	listeners := map[string]*bleListeners{}
+	listenersFor := func(event string) *bleListeners {
+		ls := listeners[event]
+		if ls == nil {
+			ls = &bleListeners{}
+			listeners[event] = ls
+		}
+		return ls
 	}
-	listeners := map[string][]listener{}
 
 	char.Set("addEventListener", func(call goja.FunctionCall) goja.Value {
-		event := call.Argument(0).String()
-		cb, ok := goja.AssertFunction(call.Argument(1))
-		if !ok {
-			return goja.Undefined()
-		}
-		once := false
-		if len(call.Arguments) > 2 && !goja.IsUndefined(call.Argument(2)) {
-			opts := call.Argument(2).ToObject(vm)
-			if v := opts.Get("once"); v != nil {
-				once = v.ToBoolean()
-			}
-		}
-		listeners[event] = append(listeners[event], listener{cb, once})
+		listenersFor(call.Argument(0).String()).add(vm, call)
+		return goja.Undefined()
+	})
+
+	char.Set("removeEventListener", func(call goja.FunctionCall) goja.Value {
+		listenersFor(call.Argument(0).String()).remove(call.Argument(1))
 		return goja.Undefined()
 	})
 
 	fire := func(event string, args ...goja.Value) {
-		remaining := listeners[event][:0]
-		for _, l := range listeners[event] {
-			_, _ = l.cb(nil, args...)
-			if !l.once {
-				remaining = append(remaining, l)
-			}
-		}
-		listeners[event] = remaining
+		listenersFor(event).fire(nil, args...)
 	}
 
 	// startNotifications() → Promise<void>
@@ -371,24 +480,31 @@ func wrapGATTCharacteristic(loop *eventloop.EventLoop, vm *goja.Runtime, conn ha
 		return vm.ToValue(promise)
 	})
 
-	// writeValue(data) → Promise<void>
-	char.Set("writeValue", func(call goja.FunctionCall) goja.Value {
-		data := exportBytes(vm, call.Argument(0))
-		promise, resolve, reject := vm.NewPromise()
+	// writeValue / writeValueWithoutResponse: ATT write command.
+	// writeValueWithResponse: ATT write request, resolves on acknowledgement.
+	// All → Promise<void>
+	writer := func(write func(string, []byte) error) func(goja.FunctionCall) goja.Value {
+		return func(call goja.FunctionCall) goja.Value {
+			data := exportBytes(vm, call.Argument(0))
+			promise, resolve, reject := vm.NewPromise()
 
-		go func() {
-			err := conn.WriteCharacteristic(charUUID, data)
-			loop.RunOnLoop(func(vm *goja.Runtime) {
-				if err != nil {
-					_ = reject(vm.NewGoError(err))
-				} else {
-					_ = resolve(goja.Undefined())
-				}
-			})
-		}()
+			go func() {
+				err := write(charUUID, data)
+				loop.RunOnLoop(func(vm *goja.Runtime) {
+					if err != nil {
+						_ = reject(vm.NewGoError(err))
+					} else {
+						_ = resolve(goja.Undefined())
+					}
+				})
+			}()
 
-		return vm.ToValue(promise)
-	})
+			return vm.ToValue(promise)
+		}
+	}
+	char.Set("writeValue", writer(conn.WriteCharacteristic))
+	char.Set("writeValueWithoutResponse", writer(conn.WriteCharacteristic))
+	char.Set("writeValueWithResponse", writer(conn.WriteCharacteristicWithResponse))
 
 	// readValue() → Promise<ArrayBuffer>
 	char.Set("readValue", func(call goja.FunctionCall) goja.Value {
@@ -414,8 +530,9 @@ func wrapGATTCharacteristic(loop *eventloop.EventLoop, vm *goja.Runtime, conn ha
 // --- Serial Port API ---
 
 // wrapSerialPort wraps an io.ReadWriteCloser in a JS object with
-// addEventListener("data"), write(), close().
-func wrapSerialPort(loop *eventloop.EventLoop, vm *goja.Runtime, port io.ReadWriteCloser) *goja.Object {
+// addEventListener("data"), write(), close(). close() closes the port through
+// release, which the runtime's resources also run when it ends.
+func wrapSerialPort(loop *eventloop.EventLoop, vm *goja.Runtime, port io.ReadWriteCloser, release func()) *goja.Object {
 	obj := vm.NewObject()
 	obj.Set("readyState", 1) // OPEN
 
@@ -506,7 +623,7 @@ func wrapSerialPort(loop *eventloop.EventLoop, vm *goja.Runtime, port io.ReadWri
 	obj.Set("close", func(call goja.FunctionCall) goja.Value {
 		obj.Set("readyState", 3)
 		go func() {
-			_ = port.Close()
+			release()
 			loop.RunOnLoop(func(vm *goja.Runtime) {
 				evt := vm.NewObject()
 				evt.Set("type", "close")
@@ -517,4 +634,67 @@ func wrapSerialPort(loop *eventloop.EventLoop, vm *goja.Runtime, port io.ReadWri
 	})
 
 	return obj
+}
+
+// watchAdvertisements subscribes via sub and runs handle on the event
+// loop for each advertisement. Returns a stop function.
+func watchAdvertisements(
+	loop *eventloop.EventLoop,
+	sub func(func(hal.BLEDevice)) func(),
+	handle func(vm *goja.Runtime, d hal.BLEDevice),
+) (stop func()) {
+	var mu sync.Mutex
+	stopped := false
+	unsub := sub(func(d hal.BLEDevice) {
+		loop.RunOnLoop(func(vm *goja.Runtime) {
+			mu.Lock()
+			s := stopped
+			mu.Unlock()
+			if !s {
+				handle(vm, d)
+			}
+		})
+	})
+	return func() {
+		mu.Lock()
+		stopped = true
+		mu.Unlock()
+		unsub()
+	}
+}
+
+// advertisementEvent builds a Web Bluetooth BluetoothAdvertisingEvent-like
+// object. manufacturerData is a Map<companyId, ArrayBuffer> and
+// serviceData a Map<uuid, ArrayBuffer>.
+func advertisementEvent(vm *goja.Runtime, device *goja.Object, d hal.BLEDevice) *goja.Object {
+	newMap := func() (*goja.Object, func(k, v goja.Value)) {
+		ctor, _ := goja.AssertConstructor(vm.Get("Map"))
+		m, _ := ctor(nil)
+		setFn, _ := goja.AssertFunction(m.Get("set"))
+		return m, func(k, v goja.Value) { _, _ = setFn(m, k, v) }
+	}
+
+	evt := vm.NewObject()
+	evt.Set("type", "advertisementreceived")
+	if device != nil {
+		evt.Set("device", device)
+	}
+	evt.Set("address", d.Address)
+	evt.Set("name", d.Name)
+	evt.Set("rssi", d.RSSI)
+	// a copy: JS may change the array, and the slice is the watcher's
+	evt.Set("uuids", slices.Clone(d.ServiceUUIDs))
+
+	mfg, mfgSet := newMap()
+	for _, m := range d.ManufacturerData {
+		mfgSet(vm.ToValue(int(m.CompanyID)), vm.ToValue(vm.NewArrayBuffer(append([]byte(nil), m.Data...))))
+	}
+	evt.Set("manufacturerData", mfg)
+
+	svc, svcSet := newMap()
+	for _, sd := range d.ServiceData {
+		svcSet(vm.ToValue(sd.UUID), vm.ToValue(vm.NewArrayBuffer(append([]byte(nil), sd.Data...))))
+	}
+	evt.Set("serviceData", svc)
+	return evt
 }

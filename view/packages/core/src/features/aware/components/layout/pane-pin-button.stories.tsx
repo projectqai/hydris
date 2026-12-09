@@ -8,7 +8,7 @@ const meta = {
   title: "Core/Aware/Layout/PinButton",
   component: PinButton,
   args: { pinned: false, onPress: fn() },
-  parameters: { layout: "centered", a11y: { test: "todo" } },
+  parameters: { layout: "centered" },
 } satisfies Meta<typeof PinButton>;
 
 export default meta;

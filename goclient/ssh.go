@@ -173,6 +173,7 @@ func ConnectWithSSH(serverAddr string, destination string) (*Connection, error) 
 		serverAddr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithContextDialer(tunnel.Dial),
+		MessageSize(),
 	)
 	if err != nil {
 		_ = tunnel.Close()

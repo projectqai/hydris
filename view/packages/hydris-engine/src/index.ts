@@ -12,6 +12,15 @@ export function startEngineService(): Promise<string> {
   return HydrisEngineModule.startEngineService();
 }
 
+/**
+ * Says the UI is up, so the app and the engine may ask for permissions now.
+ * Their system dialogs pause the app.
+ */
+export function uiReady(): Promise<boolean> {
+  if (!isAndroid) return Promise.resolve(true);
+  return HydrisEngineModule.uiReady();
+}
+
 export function stopEngine(): Promise<string> {
   if (!isAndroid) return Promise.resolve("unsupported");
   return HydrisEngineModule.stopEngine();

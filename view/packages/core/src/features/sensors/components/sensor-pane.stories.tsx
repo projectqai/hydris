@@ -4,9 +4,11 @@ import type { ComponentProps } from "react";
 import { View } from "react-native";
 import { expect, fn, userEvent } from "storybook/test";
 
+import { alarm, DOSE_RATE } from "../../../storybook/alarms";
+import { ago, STORY_NOW } from "../../../storybook/clock";
 import { chemicalSensor, entity, metric, radiationSensor } from "../../../storybook/entities";
 import { paneEntity } from "../../../storybook/providers";
-import { seedEntities } from "../../../storybook/seed";
+import { rewindTo, seedAlarms, seedEntities } from "../../../storybook/seed";
 import { SensorPane } from "./sensor-pane";
 
 type Args = ComponentProps<typeof SensorPane> & { onPin: () => void };
@@ -81,6 +83,38 @@ export const Radiation: Story = {
 
     await expect(doseRate).toHaveTextContent("0.42 µSv/h");
     await expect(doseRate.nextElementSibling).toHaveTextContent("Radiation");
+  },
+};
+
+export const RewoundWhileLiveAlarm: Story = {
+  args: { entityId: "rad-1" },
+  beforeEach: [
+    () => seedEntities([radiationSensor("rad-1", 4.2, { label: "Radiation sensor" })]),
+    () => seedAlarms([alarm("rad-1", DOSE_RATE)]),
+    () =>
+      rewindTo(
+        [
+          radiationSensor("rad-1", 0.18, {
+            label: "Radiation sensor",
+            metric: {
+              metrics: [
+                metric(radiation, MetricUnit.MetricUnitMicrosievertPerHour, 0.18, {
+                  id: 1,
+                  measuredAt: ago(660),
+                }),
+              ],
+            },
+          }),
+        ],
+        STORY_NOW - 600_000,
+      ),
+  ],
+  play: async ({ canvas }) => {
+    const doseRate = await canvas.findByText("0.18");
+
+    await expect(doseRate).toHaveTextContent("0.18 µSv/h");
+    await expect(canvas.getByText("Recorded")).toBeVisible();
+    await expect(canvas.queryByText("Alarm")).toBeNull();
   },
 };
 

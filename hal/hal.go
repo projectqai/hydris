@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -41,6 +42,27 @@ func ReadSensors() []SensorReading {
 	return P.ReadSensors()
 }
 
+// LocationSupported reports whether this platform can locate the device.
+func LocationSupported() bool {
+	return P.LocationWatch != nil
+}
+
+// AutoLocationAccuracy returns the accuracy that suits this platform best.
+func AutoLocationAccuracy() LocationAccuracy {
+	if P.LocationAuto == "" {
+		return LocationCoarse
+	}
+	return P.LocationAuto
+}
+
+// WatchLocation delivers position fixes of the device until stopped.
+func WatchLocation(accuracy LocationAccuracy, onFix func(Location), onLost func()) (stop func()) {
+	if P.LocationWatch == nil {
+		return func() {}
+	}
+	return P.LocationWatch(accuracy, onFix, onLost)
+}
+
 // WatchSerial starts serial port discovery. The callback receives full
 // snapshots whenever the port list changes. Returns a stop function.
 func WatchSerial(cb func(ports []SerialPort)) (stop func()) {
@@ -60,9 +82,37 @@ func WatchBLE(serviceUUIDs []string, cb func(devices []BLEDevice)) (stop func())
 			for j := range devices[i].ServiceUUIDs {
 				devices[i].ServiceUUIDs[j] = strings.ToLower(devices[i].ServiceUUIDs[j])
 			}
+			for j := range devices[i].ServiceData {
+				devices[i].ServiceData[j].UUID = strings.ToLower(devices[i].ServiceData[j].UUID)
+			}
 			devices[i].Address = strings.ToLower(devices[i].Address)
 		}
 		cb(devices)
+	})
+}
+
+// WatchBLEAdvertisements delivers each received advertisement as it
+// arrives, including manufacturer and service data. Returns a stop
+// function; it is a no-op where the platform lacks support.
+func WatchBLEAdvertisements(cb func(BLEDevice)) (stop func()) {
+	if P.BLEWatchAdvertisements == nil {
+		return func() {}
+	}
+	return P.BLEWatchAdvertisements(func(d BLEDevice) {
+		// Every watcher gets the same advertisement: each takes its own
+		// slices before changing them, and keeps them, as it may read them
+		// later on another goroutine.
+		d.ServiceUUIDs = slices.Clone(d.ServiceUUIDs)
+		for j := range d.ServiceUUIDs {
+			d.ServiceUUIDs[j] = strings.ToLower(d.ServiceUUIDs[j])
+		}
+		d.ServiceData = slices.Clone(d.ServiceData)
+		for j := range d.ServiceData {
+			d.ServiceData[j].UUID = strings.ToLower(d.ServiceData[j].UUID)
+		}
+		d.ManufacturerData = slices.Clone(d.ManufacturerData)
+		d.Address = strings.ToLower(d.Address)
+		cb(d)
 	})
 }
 
@@ -103,7 +153,7 @@ func ConnectBLE(address string) (BLEConnection, error) {
 	if err != nil {
 		return nil, err
 	}
-	bh := &bleHandle{handle: handle, subs: make(map[string]struct{}), disconnected: make(chan struct{})}
+	bh := &bleHandle{handle: handle, subs: make(map[string]*bleSub), disconnected: make(chan struct{})}
 	if P.BLEOnDisconnect != nil {
 		P.BLEOnDisconnect(handle, func() {
 			bh.closeDisconnected()
@@ -142,6 +192,60 @@ func (j *Joystick) Read() (JoystickState, error) { return P.JoystickRead(j.handl
 
 func (j *Joystick) Close() error { return P.JoystickClose(j.handle) }
 
+// WatchCameras starts camera discovery. The callback receives full snapshots
+// whenever the set of connected cameras changes.
+func WatchCameras(cb func(devices []CameraDevice)) (stop func()) {
+	if P.CameraWatch == nil {
+		return func() {}
+	}
+	return P.CameraWatch(cb)
+}
+
+// CamerasSupported says whether this platform can capture from cameras.
+func CamerasSupported() bool { return P.CameraOpen != nil }
+
+// Camera is an open camera.
+type Camera struct{ handle int64 }
+
+// OpenCamera opens a discovered camera by its ID.
+func OpenCamera(id string, opts CameraOptions) (*Camera, error) {
+	if P.CameraOpen == nil {
+		return nil, fmt.Errorf("cameras not supported on this platform")
+	}
+	handle, err := P.CameraOpen(id, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &Camera{handle: handle}, nil
+}
+
+// Read blocks until the next frame. Frames that arrived while the caller was
+// busy are dropped: Read returns the newest.
+func (c *Camera) Read() (CameraFrame, error) { return P.CameraRead(c.handle) }
+
+func (c *Camera) Close() error { return P.CameraClose(c.handle) }
+
+// CameraControls lists the controls a camera offers, with their values now.
+// None on a platform without them.
+func CameraControls(id string) ([]CameraControl, error) {
+	if P.CameraControls == nil {
+		return nil, nil
+	}
+	return P.CameraControls(id)
+}
+
+// SetCameraControls sets controls of a camera by Key. It sets every one it
+// can and fails with the ones it could not.
+func SetCameraControls(id string, values map[string]int64) error {
+	if len(values) == 0 {
+		return nil
+	}
+	if P.CameraSetControls == nil {
+		return fmt.Errorf("camera controls not supported on this platform")
+	}
+	return P.CameraSetControls(id, values)
+}
+
 // serialHandle wraps a platform serial handle as io.ReadWriteCloser.
 // SerialRead returns chunks; we buffer them for Go's io.Reader interface.
 type serialHandle struct {
@@ -149,8 +253,9 @@ type serialHandle struct {
 	pending []byte
 }
 
+// A platform read may return no bytes when it times out, so that a close can end it; Read waits on.
 func (s *serialHandle) Read(buf []byte) (int, error) {
-	if len(s.pending) == 0 {
+	for len(s.pending) == 0 {
 		data, err := P.SerialRead(s.handle, len(buf))
 		if err != nil {
 			return 0, err
@@ -169,9 +274,38 @@ func (s *serialHandle) Close() error                   { return P.SerialClose(s.
 type bleHandle struct {
 	handle       int64
 	mu           sync.Mutex
-	subs         map[string]struct{}
+	subs         map[string]*bleSub
 	disconnected chan struct{}
 	disconnOnce  sync.Once
+}
+
+// bleSub is a notification subscription. The channel is closed exactly
+// once, under mu, so a late platform callback never sends on it.
+type bleSub struct {
+	mu     sync.Mutex
+	ch     chan []byte
+	closed bool
+}
+
+func (s *bleSub) send(data []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	select {
+	case s.ch <- data:
+	default:
+	}
+}
+
+func (s *bleSub) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
+		s.closed = true
+		close(s.ch)
+	}
 }
 
 func (b *bleHandle) ReadCharacteristic(uuid string) ([]byte, error) {
@@ -182,46 +316,65 @@ func (b *bleHandle) WriteCharacteristic(uuid string, data []byte) error {
 	return P.BLEWrite(b.handle, uuid, data)
 }
 
+func (b *bleHandle) WriteCharacteristicWithResponse(uuid string, data []byte) error {
+	if P.BLEWriteWithResponse == nil {
+		return P.BLEWrite(b.handle, uuid, data)
+	}
+	return P.BLEWriteWithResponse(b.handle, uuid, data)
+}
+
 func (b *bleHandle) Subscribe(uuid string) (<-chan []byte, error) {
-	ch := make(chan []byte, 64)
-	err := P.BLESubscribe(b.handle, uuid, func(data []byte) {
-		select {
-		case ch <- data:
-		default:
-		}
-	})
+	sub := &bleSub{ch: make(chan []byte, 64)}
+	err := P.BLESubscribe(b.handle, uuid, sub.send)
 	if err != nil {
-		close(ch)
+		sub.close()
 		return nil, err
 	}
 	b.mu.Lock()
-	b.subs[uuid] = struct{}{}
+	b.subs[uuid] = sub
 	b.mu.Unlock()
-	return ch, nil
+	return sub.ch, nil
 }
 
 func (b *bleHandle) Unsubscribe(uuid string) error {
 	b.mu.Lock()
+	sub := b.subs[uuid]
 	delete(b.subs, uuid)
 	b.mu.Unlock()
-	return P.BLEUnsubscribe(b.handle, uuid)
+	err := P.BLEUnsubscribe(b.handle, uuid)
+	if sub != nil {
+		sub.close()
+	}
+	return err
 }
 
 func (b *bleHandle) Disconnected() <-chan struct{} {
 	return b.disconnected
 }
 
+// closeDisconnected marks the connection gone and ends all
+// notification streams so readers do not block forever.
 func (b *bleHandle) closeDisconnected() {
 	b.disconnOnce.Do(func() { close(b.disconnected) })
+	b.mu.Lock()
+	subs := b.subs
+	b.subs = make(map[string]*bleSub)
+	b.mu.Unlock()
+	for _, sub := range subs {
+		sub.close()
+	}
 }
 
 func (b *bleHandle) Close() error {
 	b.mu.Lock()
+	uuids := make([]string, 0, len(b.subs))
 	for uuid := range b.subs {
-		_ = P.BLEUnsubscribe(b.handle, uuid)
-		delete(b.subs, uuid)
+		uuids = append(uuids, uuid)
 	}
 	b.mu.Unlock()
+	for _, uuid := range uuids {
+		_ = b.Unsubscribe(uuid)
+	}
 	b.closeDisconnected()
 	return P.BLEDisconnect(b.handle)
 }

@@ -1,6 +1,8 @@
 import type { Metric } from "@projectqai/proto/metrics";
 import { MetricKind, MetricUnit } from "@projectqai/proto/metrics";
-import { formatDistanceToNowStrict } from "date-fns";
+import { formatDistanceStrict } from "date-fns";
+
+import { type Timestamp, timestampToMs } from "../../../lib/api/use-track-utils";
 
 const UNIT_SYMBOLS: Partial<Record<MetricUnit, string>> = {
   [MetricUnit.MetricUnitUnspecified]: "",
@@ -298,11 +300,12 @@ export function getMetricLabel(metric: Metric): string {
   return "Metric";
 }
 
-export function formatRelativeTime(timestamp: { seconds: bigint }): string {
-  const date = new Date(Number(timestamp.seconds) * 1000);
-  const diffMs = Date.now() - date.getTime();
-  if (diffMs < 1000) return "just now";
-  return formatDistanceToNowStrict(date, { addSuffix: true });
+export function formatRelativeTime(timestamp: Timestamp, now: number): string {
+  const since = timestampToMs(timestamp);
+
+  if (now - since < 1000) return "just now";
+
+  return formatDistanceStrict(since, now, { addSuffix: true, roundingMethod: "floor" });
 }
 
 export function formatCompactDuration(seconds: number): string {
@@ -315,8 +318,8 @@ export function formatCompactDuration(seconds: number): string {
   return `${Math.floor(seconds / 86400)}d`;
 }
 
-export function formatCompactRelativeTime(timestamp: { seconds: bigint }): string {
-  const diffS = Math.max(0, Math.floor(Date.now() / 1000 - Number(timestamp.seconds)));
+export function formatCompactRelativeTime(timestamp: Timestamp, now: number): string {
+  const diffS = Math.max(0, Math.floor((now - timestampToMs(timestamp)) / 1000));
 
   return diffS < 10 ? "now" : `${formatCompactDuration(diffS)} ago`;
 }
@@ -324,9 +327,9 @@ export function formatCompactRelativeTime(timestamp: { seconds: bigint }): strin
 export function getSharedTimestamp(
   metrics: readonly Metric[],
   { strict = true }: { strict?: boolean } = {},
-): { seconds: bigint } | null {
+): Timestamp | null {
   if (metrics.length === 0) return null;
-  let shared: { seconds: bigint } | null = null;
+  let shared: Timestamp | null = null;
   for (const m of metrics) {
     if (!m.measuredAt) {
       if (strict) return null;

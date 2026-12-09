@@ -1,4 +1,4 @@
-import { TileFrame } from "@hydris/ui/tile-frame";
+import { Tile, TileContent } from "@hydris/ui/tile";
 import type { Metric } from "@projectqai/proto/metrics";
 import { AlertLevel, MetricKind, MetricUnit } from "@projectqai/proto/metrics";
 import type { Meta, StoryObj } from "@storybook/react-native-web-vite";
@@ -66,9 +66,11 @@ const meta = {
   decorators: [
     (Story, { parameters }) => (
       <View className={parameters.tileSize}>
-        <TileFrame>
-          <Story />
-        </TileFrame>
+        <Tile>
+          <TileContent>
+            <Story />
+          </TileContent>
+        </Tile>
       </View>
     ),
   ],
@@ -79,7 +81,6 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const Default: Story = {
-  parameters: { a11y: { test: "todo" } },
   play: async ({ canvas }) => {
     await expect(await canvas.findByText("Air temperature")).toBeVisible();
     await expect(canvas.getByText("Weather mast")).toBeVisible();
@@ -91,7 +92,6 @@ export const Default: Story = {
 };
 
 export const Paged: Story = {
-  parameters: { a11y: { test: "todo" } },
   beforeEach: () => seedEntities([pagedMast]),
   play: async ({ canvas }) => {
     await expect(await canvas.findByText("1/3")).toBeVisible();
@@ -101,7 +101,6 @@ export const Paged: Story = {
 };
 
 export const NextPage: Story = {
-  parameters: { a11y: { test: "todo" } },
   beforeEach: () => seedEntities([pagedMast]),
   play: async ({ canvas }) => {
     await userEvent.click(await canvas.findByLabelText("Next page"));
@@ -112,7 +111,6 @@ export const NextPage: Story = {
 };
 
 export const PreviousPageWraps: Story = {
-  parameters: { a11y: { test: "todo" } },
   beforeEach: () => seedEntities([pagedMast]),
   play: async ({ canvas }) => {
     await userEvent.click(await canvas.findByLabelText("Previous page"));
@@ -122,7 +120,6 @@ export const PreviousPageWraps: Story = {
 };
 
 export const HeroOnly: Story = {
-  parameters: { a11y: { test: "todo" } },
   beforeEach: () => seedEntities([weatherMast([co2])]),
   play: async ({ canvas }) => {
     await expect(await canvas.findByRole("progressbar", { name: "CO₂" })).toHaveAttribute(
@@ -134,7 +131,6 @@ export const HeroOnly: Story = {
 
 export const HeroPriority: Story = {
   args: { config: VITAL_CONFIG, entityId: "vit-1" },
-  parameters: { a11y: { test: "todo" } },
   beforeEach: () => seedEntities([medic]),
   play: async ({ canvas }) => {
     const label = await canvas.findByText("Heart Rate");
@@ -144,7 +140,6 @@ export const HeroPriority: Story = {
 };
 
 export const Alerting: Story = {
-  parameters: { a11y: { test: "todo" } },
   beforeEach: () =>
     seedEntities([
       weatherMast([
@@ -163,7 +158,6 @@ export const Alerting: Story = {
 };
 
 export const RowWarning: Story = {
-  parameters: { a11y: { test: "todo" } },
   beforeEach: () =>
     seedEntities([
       weatherMast([
@@ -197,7 +191,6 @@ export const NothingSelected: Story = {
 
 export const PinnedPane: Story = {
   args: { entityId: undefined },
-  parameters: { a11y: { test: "todo" } },
   decorators: [paneEntity("env-1")],
   play: async ({ args, canvas }) => {
     await expect(canvas.getByText("Weather mast")).toBeVisible();
@@ -209,7 +202,6 @@ export const PinnedPane: Story = {
 
 export const PinnableEmpty: Story = {
   args: { entityId: undefined },
-  parameters: { a11y: { test: "todo" } },
   beforeEach: () => seedEntities([]),
   decorators: [paneEntity()],
   play: async ({ args, canvas }) => {
@@ -220,7 +212,6 @@ export const PinnableEmpty: Story = {
 
 export const CustomHeader: Story = {
   args: { header: { name: "Radiation sensor", timestamp: "--:--" } },
-  parameters: { a11y: { test: "todo" } },
   play: async ({ canvas }) => {
     await expect(canvas.getByText("Radiation sensor")).toBeVisible();
     await expect(canvas.getByText("--:--")).toBeVisible();
@@ -229,13 +220,13 @@ export const CustomHeader: Story = {
 };
 
 export const Compact: Story = {
-  parameters: { tileSize: "h-40 w-56", a11y: { test: "todo" } },
+  parameters: { tileSize: "h-40 w-56" },
   play: async ({ canvas }) => {
     await expect(await canvas.findByText("Air")).toBeVisible();
   },
 };
 
 export const Wide: Story = {
-  parameters: { tileSize: "h-48 w-[560px]", a11y: { test: "todo" } },
+  parameters: { tileSize: "h-48 w-[560px]" },
   beforeEach: () => seedEntities([pagedMast]),
 };

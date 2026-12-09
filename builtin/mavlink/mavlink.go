@@ -11,6 +11,7 @@ import (
 	"github.com/bluenviron/gomavlib/v3/pkg/dialects/common"
 	"github.com/projectqai/hydris/builtin"
 	"github.com/projectqai/hydris/builtin/controller"
+	"github.com/projectqai/hydris/pkg/attitude"
 	pb "github.com/projectqai/proto/go"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -262,7 +263,7 @@ func runEndpoint(ctx context.Context, logger *slog.Logger, entity *pb.Entity) er
 	worldClient := pb.NewWorldServiceClient(grpcConn)
 	controllerName := "mavlink"
 	trackerID := entity.Id
-	startedAt := timestamppb.Now()
+	startedAt := timestamppb.New(time.Now())
 
 	var messagesReceived, entitiesPushed uint64
 
@@ -352,7 +353,7 @@ func baseEntity(entityID, controllerName, trackerID string, startedAt *timestamp
 		Lifetime: &pb.Lifetime{
 			From:  startedAt,
 			Until: timestamppb.New(time.Now().Add(expiry)),
-			Fresh: timestamppb.Now(),
+			Fresh: timestamppb.New(time.Now()),
 		},
 	}
 }
@@ -424,15 +425,7 @@ func globalPositionToEntity(entityID, controllerName, trackerID string, startedA
 	// Heading from velocity or hdg field
 	if msg.Hdg != 65535 {
 		hdgRad := float64(msg.Hdg) / 100.0 * math.Pi / 180.0
-		halfRad := hdgRad / 2.0
-		ent.Orientation = &pb.OrientationComponent{
-			Orientation: &pb.Quaternion{
-				X: 0,
-				Y: 0,
-				Z: math.Sin(halfRad),
-				W: math.Cos(halfRad),
-			},
-		}
+		ent.Orientation = &pb.OrientationComponent{Orientation: attitude.FromHeading(hdgRad)}
 	}
 
 	return ent
@@ -441,26 +434,17 @@ func globalPositionToEntity(entityID, controllerName, trackerID string, startedA
 func attitudeToEntity(entityID, controllerName, trackerID string, startedAt *timestamppb.Timestamp, msg *common.MessageAttitude, expiry time.Duration) *pb.Entity {
 	ent := baseEntity(entityID, controllerName, trackerID, startedAt, expiry)
 
-	// Convert Euler angles (roll, pitch, yaw) to quaternion
-	// MAVLink uses aerospace convention: ZYX intrinsic
-	cr := math.Cos(float64(msg.Roll) / 2)
-	sr := math.Sin(float64(msg.Roll) / 2)
-	cp := math.Cos(float64(msg.Pitch) / 2)
-	sp := math.Sin(float64(msg.Pitch) / 2)
-	cy := math.Cos(float64(msg.Yaw) / 2)
-	sy := math.Sin(float64(msg.Yaw) / 2)
-
+	// MAVLink attitude is aerospace (NED) Euler angles: yaw is the compass
+	// heading, pitch nose up and roll right wing down, which map directly
+	// onto the ENU convention of pkg/attitude.
 	rollRate := float64(msg.Rollspeed)
 	pitchRate := float64(msg.Pitchspeed)
-	yawRate := float64(msg.Yawspeed)
+	// NED yaw rate is about down (positive turning right); the body z axis
+	// here points up.
+	yawRate := -float64(msg.Yawspeed)
 
 	ent.Orientation = &pb.OrientationComponent{
-		Orientation: &pb.Quaternion{
-			W: cr*cp*cy + sr*sp*sy,
-			X: sr*cp*cy - cr*sp*sy,
-			Y: cr*sp*cy + sr*cp*sy,
-			Z: cr*cp*sy - sr*sp*cy,
-		},
+		Orientation: attitude.FromHeadingPitchRoll(float64(msg.Yaw), float64(msg.Pitch), float64(msg.Roll)),
 	}
 
 	ent.Kinematics = &pb.KinematicsComponent{

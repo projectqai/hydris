@@ -17,7 +17,7 @@ function makeCtx(overrides?: Partial<ShapeVisibilityContext>): ShapeVisibilityCo
     filter: ALL_TRACKS_ON,
     selectedId: null,
     selectedTrackShapeIds: new Set(),
-    entityMap: new Map(),
+    entities: new Map(),
     detectionsVisible: true,
     trackHistoryVisible: false,
     shapesVisible: true,
@@ -49,7 +49,7 @@ describe("isShapeVisible", () => {
     const blueEntity = makeEntity("blue-shape", { label: "Geofence", affiliation: "blue" });
     const ctx = makeCtx({
       filter,
-      entityMap: new Map([
+      entities: new Map([
         ["red-shape", redEntity],
         ["blue-shape", blueEntity],
       ]),
@@ -62,7 +62,7 @@ describe("isShapeVisible", () => {
     const entity = makeEntity("shape-1", { label: "Geofence", affiliation: "blue" });
     const ctx = makeCtx({
       selectedId: "shape-1",
-      entityMap: new Map([["shape-1", entity]]),
+      entities: new Map([["shape-1", entity]]),
       shapesVisible: false,
     });
     expect(isShapeVisible("shape-1", "blue", ctx)).toBe(true);
@@ -77,28 +77,51 @@ describe("isShapeVisible", () => {
     const ctx = makeCtx({
       filter,
       selectedId: "shape-1",
-      entityMap: new Map([["shape-1", entity]]),
+      entities: new Map([["shape-1", entity]]),
     });
     expect(isShapeVisible("shape-1", "red", ctx)).toBe(false);
   });
 
   describe("detection shapes", () => {
-    it("visible when detectionsVisible=true", () => {
-      const entity = makeEntity("det-1", { isDetection: true, label: "drone" });
+    // rays are the only detections that become shape features
+    const ray = makeEntity("det-1", {
+      isDetection: true,
+      label: "drone",
+      shape: {
+        type: "polyline",
+        points: [
+          { lat: 69.71, lng: 18.94 },
+          { lat: 69.78, lng: 19.12 },
+        ],
+      },
+    });
+
+    it("visible when detectionsVisible=true, even with shapesVisible=false", () => {
       const ctx = makeCtx({
-        entityMap: new Map([["det-1", entity]]),
+        entities: new Map([["det-1", ray]]),
         detectionsVisible: true,
+        shapesVisible: false,
       });
       expect(isShapeVisible("det-1", "blue", ctx)).toBe(true);
     });
 
     it("hidden when detectionsVisible=false", () => {
-      const entity = makeEntity("det-1", { isDetection: true, label: "drone" });
       const ctx = makeCtx({
-        entityMap: new Map([["det-1", entity]]),
+        entities: new Map([["det-1", ray]]),
         detectionsVisible: false,
       });
       expect(isShapeVisible("det-1", "blue", ctx)).toBe(false);
+    });
+
+    it("selected ray visible when detectionsVisible=false", () => {
+      const ctx = makeCtx({
+        selectedId: "det-1",
+        entities: new Map([["det-1", ray]]),
+        detectionsVisible: false,
+        shapesVisible: false,
+      });
+
+      expect(isShapeVisible("det-1", "blue", ctx)).toBe(true);
     });
   });
 
@@ -106,7 +129,7 @@ describe("isShapeVisible", () => {
     it("hidden by default when trackHistoryVisible=false", () => {
       const entity = makeEntity("hist-1", { label: undefined });
       const ctx = makeCtx({
-        entityMap: new Map([["hist-1", entity]]),
+        entities: new Map([["hist-1", entity]]),
         trackShapeIds: new Set(["hist-1"]),
         trackHistoryVisible: false,
       });
@@ -116,7 +139,7 @@ describe("isShapeVisible", () => {
     it("visible when trackHistoryVisible=true", () => {
       const entity = makeEntity("hist-1", { label: undefined });
       const ctx = makeCtx({
-        entityMap: new Map([["hist-1", entity]]),
+        entities: new Map([["hist-1", entity]]),
         trackShapeIds: new Set(["hist-1"]),
         trackHistoryVisible: true,
       });
@@ -126,7 +149,7 @@ describe("isShapeVisible", () => {
     it("visible when selected track history regardless of toggle", () => {
       const entity = makeEntity("hist-1", { label: undefined });
       const ctx = makeCtx({
-        entityMap: new Map([["hist-1", entity]]),
+        entities: new Map([["hist-1", entity]]),
         trackShapeIds: new Set(["hist-1"]),
         trackHistoryVisible: false,
         selectedTrackShapeIds: new Set(["hist-1"]),
@@ -139,7 +162,7 @@ describe("isShapeVisible", () => {
     it("labeled shape hidden when shapesVisible=false", () => {
       const entity = makeEntity("shape-1", { label: "Geofence A" });
       const ctx = makeCtx({
-        entityMap: new Map([["shape-1", entity]]),
+        entities: new Map([["shape-1", entity]]),
         shapesVisible: false,
       });
       expect(isShapeVisible("shape-1", "blue", ctx)).toBe(false);
@@ -148,7 +171,7 @@ describe("isShapeVisible", () => {
     it("label-less, non-track shape is a geoshape, not a track line", () => {
       const entity = makeEntity("shape-1", { label: undefined });
       const ctx = makeCtx({
-        entityMap: new Map([["shape-1", entity]]),
+        entities: new Map([["shape-1", entity]]),
         shapesVisible: true,
         trackHistoryVisible: false,
       });

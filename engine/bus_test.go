@@ -5,6 +5,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -1180,5 +1181,58 @@ func TestSenderLoop_Keepalive(t *testing.T) {
 	// Keepalive should requeue entities, so we should get at least 1 send
 	if numSent < 1 {
 		t.Errorf("expected at least 1 send from keepalive, got %d", numSent)
+	}
+}
+
+// A watch of one entity ID drops changes to others as they are marked, except
+// Flash ones, which are sent unfiltered. Or/Not can widen an ID filter, so it
+// then queues everything as before.
+func TestConsumer_IDOnlyFilterDropsOthers(t *testing.T) {
+	routine := pb.Priority_PriorityRoutine
+	queued := func(c *Consumer) map[string]bool {
+		got := map[string]bool{}
+		for {
+			id, _, _, ok := c.popNext()
+			if !ok {
+				return got
+			}
+			got[id] = true
+		}
+	}
+
+	c := NewConsumer(nil, nil, &pb.EntityFilter{Id: proto.String("e1")})
+	c.markDirty("e1", routine, pb.EntityChange_EntityChangeUpdated, nil, trace.SpanContext{})
+	c.markDirty("e2", routine, pb.EntityChange_EntityChangeUpdated, nil, trace.SpanContext{})
+	c.markDirty("e3", pb.Priority_PriorityFlash, pb.EntityChange_EntityChangeUpdated, nil, trace.SpanContext{})
+	if got := queued(c); len(got) != 2 || !got["e1"] || !got["e3"] {
+		t.Errorf("ID-only watch queued %v, want e1 and the Flash e3", got)
+	}
+
+	for _, f := range []*pb.EntityFilter{
+		{Id: proto.String("e1"), Or: []*pb.EntityFilter{{Id: proto.String("e2")}}},
+		{Id: proto.String("e1"), Not: &pb.EntityFilter{Id: proto.String("e3")}},
+	} {
+		c := NewConsumer(nil, nil, f)
+		c.markDirty("e2", routine, pb.EntityChange_EntityChangeUpdated, nil, trace.SpanContext{})
+		if got := queued(c); !got["e2"] {
+			t.Errorf("filter %v: e2 dropped at mark, want it queued", f)
+		}
+	}
+}
+
+// Dirty maps that grew in a burst are replaced once drained.
+func TestConsumer_DirtyShrinksAfterBurst(t *testing.T) {
+	c := NewConsumer(nil, nil, nil)
+	for i := range shrinkDirtyAbove + 1 {
+		c.markDirty(fmt.Sprintf("e%d", i), pb.Priority_PriorityRoutine, pb.EntityChange_EntityChangeUpdated, nil, trace.SpanContext{})
+	}
+	before := c.dirty[pb.Priority_PriorityRoutine]
+	for {
+		if _, _, _, ok := c.popNext(); !ok {
+			break
+		}
+	}
+	if reflect.ValueOf(c.dirty[pb.Priority_PriorityRoutine]).UnsafePointer() == reflect.ValueOf(before).UnsafePointer() || c.dirtyPeak != 0 {
+		t.Error("drained burst queue kept its map")
 	}
 }

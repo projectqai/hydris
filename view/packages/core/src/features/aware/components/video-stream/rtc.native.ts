@@ -1,1 +1,1 @@
-export { MediaStream, RTCPeerConnection, RTCSessionDescription } from "react-native-webrtc";
+export { RTCPeerConnection, RTCSessionDescription } from "react-native-webrtc";

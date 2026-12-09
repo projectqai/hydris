@@ -1,5 +1,7 @@
 import { MetricKind, MetricUnit } from "@projectqai/proto/metrics";
 
+import type { Timestamp } from "../../lib/api/use-track-utils";
+
 export type SensorKind = MetricKind.MetricKindRadiationHazard | MetricKind.MetricKindChemicalHazard;
 
 export type MetricValue = { value: number; unit: MetricUnit };
@@ -26,7 +28,7 @@ export type SensorWidgetData = {
   isSilent?: boolean;
   isInitializing?: boolean;
   hasSensorError?: boolean;
-  measuredAt?: { seconds: bigint };
+  measuredAt?: Timestamp;
 };
 
 export type ThresholdConfig =

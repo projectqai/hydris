@@ -86,10 +86,24 @@ func (r *Runtime) RunScript(ctx context.Context, name, src string) error {
 	// to jobCount). RunOnLoop schedules the script on the running loop.
 	r.loop.Start()
 
+	tr := newTracer(name)
+	defer tr.close()
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+	go tr.watch(watchCtx, r.loop)
+
+	// devices the script opened stay open in the platform after the loop
+	// stops; close what it left open however the script ends. The loop is
+	// terminated by then (defers run last in, first out), so no callback
+	// races the close.
+	res := newResources()
+	defer res.closeAll()
+
 	errCh := make(chan error, 1)
 	r.loop.RunOnLoop(func(vm *goja.Runtime) {
-		setupGlobals(r.loop, vm)
-		setupFetch(r.loop, vm, r.serverURL, r.serverClient)
+		setupGlobals(r.loop, vm, res)
+		traceTimers(vm, tr)
+		setupFetch(r.loop, vm, r.serverURL, r.serverClient, tr)
 		setupArtifactStore(r.loop, vm, ctx)
 		if r.dataDir != "" {
 			setupFileAccess(r.loop, vm, r.dataDir)

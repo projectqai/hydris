@@ -9,6 +9,7 @@ import (
 
 	"github.com/lmittmann/tint"
 	"github.com/projectqai/hydris/engine"
+	"github.com/projectqai/hydris/pkg/otelrecord"
 )
 
 type modulePrefixHandler struct {
@@ -62,6 +63,11 @@ func (h *modulePrefixHandler) Handle(ctx context.Context, r slog.Record) error {
 // and serves it over HTTP via /logs.
 var Ring *engine.LogRing
 
+// Records hands every log record to the history recorder as OTLP
+// (otel/logs), once the engine attaches it; the records from before are
+// kept for it.
+var Records *otelrecord.LogHandler
+
 func init() {
 	level := slog.LevelInfo
 	if os.Getenv("HYDRIS_DEBUG") != "" {
@@ -76,5 +82,6 @@ func init() {
 			TimeFormat: time.Kitchen,
 		}),
 	}
-	slog.SetDefault(slog.New(handler))
+	Records = otelrecord.NewLogHandler(handler)
+	slog.SetDefault(slog.New(Records))
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/projectqai/hydris/engine"
 	"github.com/projectqai/hydris/pkg/missionpkg"
@@ -21,7 +22,7 @@ func init() {
 
 	exportCmd := &cobra.Command{
 		Use:   "export",
-		Short: "fetch a diagnostic bundle from a running hydris",
+		Short: "fetch a diagnostic dump (.mcap) from a running hydris",
 		RunE: func(_ *cobra.Command, _ []string) error {
 			return runDiagnosticExport(server, out)
 		},
@@ -31,7 +32,7 @@ func init() {
 
 	inspectCmd := &cobra.Command{
 		Use:   "inspect <file>",
-		Short: "summarize a mission or diagnostic pack offline (no engine connection)",
+		Short: "summarize a mission pack (.zip) or diagnostic dump (.mcap) offline (no engine connection)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runDiagnosticInspect(cmd.Context(), cmd.OutOrStdout(), args[0])
@@ -60,7 +61,7 @@ func runDiagnosticExport(server, out string) error {
 		if m := cdFilenameRe.FindStringSubmatch(resp.Header.Get("Content-Disposition")); len(m) == 2 {
 			out = m[1]
 		} else {
-			out = "diagnostic.zip"
+			out = "diagnostic.mcap"
 		}
 	}
 
@@ -140,6 +141,14 @@ func runDiagnosticInspect(ctx context.Context, w io.Writer, path string) error {
 
 	if len(unpacked.Artifacts) > 0 {
 		fmt.Fprintf(w, "artifacts: %d (%s)\n", len(unpacked.Artifacts), formatBytes(artifactBytes))
+	}
+
+	if h := unpacked.History; h != nil {
+		fmt.Fprintf(w, "history:   %d messages, %s .. %s (%s)\n", h.Messages,
+			h.Start.UTC().Format(time.RFC3339), h.End.UTC().Format(time.RFC3339), h.End.Sub(h.Start).Round(time.Second))
+		if h.Logs > 0 || h.Spans > 0 {
+			fmt.Fprintf(w, "telemetry: %d log records, %d span batches (otel/logs, otel/traces)\n", h.Logs, h.Spans)
+		}
 	}
 
 	if len(unpacked.Logs) > 0 {

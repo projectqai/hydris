@@ -3,7 +3,8 @@
 //	_ "github.com/projectqai/hydris/builtin/all"
 //
 // is enough to register every built-in. Keep this list in sync
-// when adding or removing builtins.
+// when adding or removing builtins. moxgo.go imports moxgo, which
+// 32-bit ARM builds leave out.
 package all
 
 import (
@@ -12,6 +13,7 @@ import (
 	_ "github.com/projectqai/hydris/builtin/asterix"
 	_ "github.com/projectqai/hydris/builtin/authn"
 	_ "github.com/projectqai/hydris/builtin/axis"
+	_ "github.com/projectqai/hydris/builtin/camera"
 	_ "github.com/projectqai/hydris/builtin/edgetx"
 	_ "github.com/projectqai/hydris/builtin/federation"
 	_ "github.com/projectqai/hydris/builtin/hal"
@@ -26,9 +28,11 @@ import (
 	_ "github.com/projectqai/hydris/builtin/onvif"
 	_ "github.com/projectqai/hydris/builtin/playground"
 	_ "github.com/projectqai/hydris/builtin/plugins"
+	_ "github.com/projectqai/hydris/builtin/recorder"
 	_ "github.com/projectqai/hydris/builtin/reolink"
 	_ "github.com/projectqai/hydris/builtin/simcam"
 	_ "github.com/projectqai/hydris/builtin/spacetrack"
 	_ "github.com/projectqai/hydris/builtin/tailscale"
 	_ "github.com/projectqai/hydris/builtin/tak"
+	_ "github.com/projectqai/hydris/builtin/webcam"
 )

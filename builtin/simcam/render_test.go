@@ -6,13 +6,8 @@ import (
 	"fmt"
 	"image/jpeg"
 	"image/png"
-	"io"
 	"log/slog"
 	"math"
-	"mime"
-	"mime/multipart"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"sync"
 	"testing"
@@ -20,6 +15,8 @@ import (
 
 	pb "github.com/projectqai/proto/go"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // syntheticTile draws a continuous street grid so ground projection can be
@@ -226,29 +223,6 @@ func TestCamStateMotion(t *testing.T) {
 	}
 }
 
-func TestFrameStoreViewers(t *testing.T) {
-	fs := newFrameStore()
-	if fs.hasViewers() {
-		t.Fatal("new store has viewers")
-	}
-	fs.addViewer()
-	select {
-	case <-fs.joined:
-	default:
-		t.Fatal("joining did not signal")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	go fs.put([]byte{1})
-	if f, seq, err := fs.wait(ctx, 0); err != nil || seq != 1 || len(f) != 1 {
-		t.Fatalf("wait: %v %d %v", f, seq, err)
-	}
-	fs.removeViewer()
-	if fs.hasViewers() {
-		t.Fatal("viewer not removed")
-	}
-}
-
 func benchRenderer(b *testing.B) (*renderer, *frameInput) {
 	r := newRenderer(streamWidth, streamHeight, newTileCache(syntheticTile), newAssetCache(func(string) *texture { return nil }))
 	in := testScene()
@@ -313,9 +287,9 @@ func BenchmarkRenderAndEncode(b *testing.B) {
 	}
 }
 
-// A config change restarts a camera without waiting for the old instance;
-// its late teardown must not unregister the new instance's stream.
-func TestCameraRestartKeepsStream(t *testing.T) {
+// A config change restarts a camera without waiting for the old instance:
+// the new one waits until the old one has torn down.
+func TestCameraRestartWaitsForTeardown(t *testing.T) {
 	ctx := context.Background()
 	const id = "restart.cam"
 
@@ -323,8 +297,6 @@ func TestCameraRestartKeepsStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldStore := newFrameStore()
-	registerFrameStore(id, oldStore)
 
 	// the new instance must wait for the old one to finish tearing down
 	claimed := make(chan func())
@@ -338,21 +310,9 @@ func TestCameraRestartKeepsStream(t *testing.T) {
 	case <-time.After(20 * time.Millisecond):
 	}
 
-	// even if a successor registered first, a stale unregister is harmless
-	newStore := newFrameStore()
-	registerFrameStore(id, newStore)
-	unregisterFrameStore(id, oldStore)
-	if getFrameStore(id) != newStore {
-		t.Fatal("old instance unregistered the new instance's stream")
-	}
-
 	releaseOld()
 	releaseNew := <-claimed
-	unregisterFrameStore(id, newStore)
 	releaseNew()
-	if getFrameStore(id) != nil {
-		t.Fatal("stream still registered after shutdown")
-	}
 }
 
 // Detections must line up with what the same frame actually shows.
@@ -392,6 +352,7 @@ func TestDetectionsMatchRenderedFrame(t *testing.T) {
 type fakeWorld struct {
 	pb.WorldServiceClient
 	pushed  [][]string
+	changes [][]*pb.Entity
 	expired []string
 }
 
@@ -401,6 +362,7 @@ func (f *fakeWorld) Push(_ context.Context, req *pb.EntityChangeRequest, _ ...gr
 		ids = append(ids, e.Id)
 	}
 	f.pushed = append(f.pushed, ids)
+	f.changes = append(f.changes, req.Changes)
 	return &pb.EntityChangeResponse{}, nil
 }
 
@@ -429,51 +391,32 @@ func TestDetectionPublisherSkipsUnchanged(t *testing.T) {
 	}
 }
 
-// Each MJPEG part must be complete (next boundary sent) as soon as its frame
-// is published, not when the following frame arrives: browsers display a
-// part only once the next part's headers are in.
-func TestMJPEGFrameCompleteWithoutSuccessor(t *testing.T) {
-	const id = "mjpeg.cam"
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /cam/{id}", handleMJPEG)
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-
-	// stopping the store releases the handler, so srv.Close cannot hang
-	fs := newFrameStore()
-	registerFrameStore(id, fs)
-	defer unregisterFrameStore(id, fs)
-
-	resp, err := http.Get(srv.URL + "/cam/" + id)
-	if err != nil {
-		t.Fatal(err)
+// Detections of a written frame name it, all of them, changed or not.
+func TestDetectionPublisherNamesFrame(t *testing.T) {
+	fw := &fakeWorld{}
+	d := &detectionPublisher{cam: &camera{id: "cam", logger: slog.Default()}, client: fw}
+	det := func(id string) *pb.Entity {
+		return &pb.Entity{Id: id, Detection: &pb.DetectionComponent{ImageBbox: &pb.ImageBoundingBox{X: 1, Width: 10, Height: 10}}}
 	}
-	defer func() { _ = resp.Body.Close() }()
-	_, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil {
-		t.Fatal(err)
+	frame := func(sec int64) *pb.Reference {
+		return frameReference("cam", timestamppb.New(time.Unix(sec, 0)))
 	}
-	mr := multipart.NewReader(resp.Body, params["boundary"])
+	ctx := context.Background()
+	d.publishFrame(ctx, []*pb.Entity{det("a"), det("b")}, frame(1))
+	d.publishFrame(ctx, []*pb.Entity{det("a"), det("b")}, frame(2)) // unchanged boxes, a new frame
 
-	for _, frame := range [][]byte{[]byte("first-frame"), []byte("second-frame")} {
-		fs.put(frame)
-		got := make(chan []byte, 1)
-		go func() {
-			part, err := mr.NextPart()
-			if err != nil {
-				got <- nil
-				return
+	if len(fw.changes) != 2 {
+		t.Fatalf("pushes: %v", fw.pushed)
+	}
+	for i, sec := range []int64{1, 2} {
+		dets := fw.changes[i]
+		if len(dets) != 2 {
+			t.Fatalf("frame %d: pushed %d detections, want both", sec, len(dets))
+		}
+		for _, e := range dets {
+			if !proto.Equal(e.GetDetection().GetFrame(), frame(sec)) {
+				t.Errorf("frame %d: detection %s names %v", sec, e.Id, e.GetDetection().GetFrame())
 			}
-			b, _ := io.ReadAll(part)
-			got <- b
-		}()
-		select {
-		case b := <-got:
-			if !bytes.Equal(b, frame) {
-				t.Fatalf("got part %q, want %q", b, frame)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("part %q not complete until a later frame arrives", frame)
 		}
 	}
 }

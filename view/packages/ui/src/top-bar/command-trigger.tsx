@@ -1,5 +1,3 @@
-"use no memo";
-
 import { Command } from "lucide-react-native";
 import { Platform, Text, View } from "react-native";
 
@@ -26,25 +24,32 @@ const BADGE_STYLES: Record<BadgeSeverity, { pill: string; label: StatusLabelVari
 export function CommandTrigger({
   onPress,
   status,
+  label = "Mission",
+  frame,
+  accessibilityLabel,
 }: {
   onPress: () => void;
   status?: CommandTriggerStatus;
+  label?: string;
+  /** a frame around the whole button in this color, for a mode it is in */
+  frame?: string;
+  accessibilityLabel?: string;
 }) {
   const t = useThemeColors();
   const badge = status?.severity === "success" ? undefined : status;
 
-  return (
-    <ControlButton onPress={onPress}>
+  const button = (
+    <ControlButton onPress={onPress} accessibilityLabel={accessibilityLabel}>
       {status?.severity === "success" && (
         <View aria-hidden className={cn(SEVERITY_DOT.success, "size-1.5 rounded-full")} />
       )}
-      <Text className="font-sans-medium text-13 text-on-surface/75">Mission</Text>
+      <Text className="font-sans-medium text-13 text-on-surface/75">{label}</Text>
       {badge && (
         <View className={cn("h-5 justify-center rounded", BADGE_STYLES[badge.severity].pill)}>
           <StatusLabel variant={BADGE_STYLES[badge.severity].label}>{badge.label}</StatusLabel>
         </View>
       )}
-      {Platform.OS === "web" && !badge && (
+      {Platform.OS === "web" && !badge && !frame && (
         <View className="bg-surface-overlay/6 h-5 flex-row items-center justify-center gap-0.5 rounded px-1.5">
           {IS_MAC ? (
             <Command aria-hidden size={10} strokeWidth={2} color={t.iconSubtle} />
@@ -59,5 +64,13 @@ export function CommandTrigger({
         </View>
       )}
     </ControlButton>
+  );
+
+  if (!frame) return button;
+
+  return (
+    <View style={{ borderWidth: 1.5, borderColor: frame, borderRadius: 10, padding: 1 }}>
+      {button}
+    </View>
   );
 }

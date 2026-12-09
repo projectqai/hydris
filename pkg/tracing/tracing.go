@@ -16,10 +16,12 @@
 //	OTEL_SERVICE_NAME=hydris                            # default "hydris"
 //	OTEL_TRACES_SAMPLER_ARG=0.1                         # ratio of traces to keep (by trace id), default all
 //	HYDRIS_TRACE_ROUTINE=1                              # also trace routine reads, telemetry and housekeeping
+//	HYDRIS_TRACE_RECORD_RATE=1                          # traces/s the recorder keeps without an endpoint (0: none)
 //
 // Without an endpoint no spans are exported, but trace context is still
 // propagated (headers in and out), so a node that does export sees a
-// complete trace.
+// complete trace, and the recorder keeps a few traces a second
+// (otel/traces), or every span with its "traces" option.
 package tracing
 
 import (
@@ -29,6 +31,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -54,7 +57,24 @@ type Options struct {
 	// NodeID becomes service.instance.id, so spans from different hydris nodes
 	// in one trace can be told apart.
 	NodeID string
+	// Processors see every sampled span besides the OTLP exporter (the
+	// history recorder keeps them). With one set, the provider is installed
+	// even without an exporter; which spans reach it is the sampler's
+	// decision (see SetRecordAll).
+	Processors []sdktrace.SpanProcessor
 }
+
+// recordAll makes the sampler keep every span, routine ones included, for
+// the processors: the recorder's "traces" option.
+var recordAll atomic.Bool
+
+// SetRecordAll keeps every span that starts on this node from now on (on),
+// or goes back to the configured sampling (off). Spans are only kept when a
+// provider is installed, that is when Init had an exporter or a processor.
+func SetRecordAll(on bool) { recordAll.Store(on) }
+
+// RecordAll reports whether every span is kept.
+func RecordAll() bool { return recordAll.Load() }
 
 var provider *sdktrace.TracerProvider
 
@@ -67,25 +87,25 @@ func Init(ctx context.Context, opts Options) error {
 		propagation.Baggage{},
 	))
 
-	endpoint, protocol, ok := exporterConfig()
-	if !ok {
+	endpoint, protocol, exporting := exporterConfig()
+	if !exporting && len(opts.Processors) == 0 {
 		return nil
 	}
 
-	var (
-		exp *otlptrace.Exporter
-		err error
-	)
-	switch protocol {
-	case "grpc":
-		exp, err = otlptracegrpc.New(ctx)
-	case "http/protobuf", "http/json", "http":
-		exp, err = otlptracehttp.New(ctx)
-	default:
-		return fmt.Errorf("tracing: unsupported OTLP protocol %q (use grpc or http/protobuf)", protocol)
-	}
-	if err != nil {
-		return fmt.Errorf("tracing: create OTLP exporter: %w", err)
+	var exp *otlptrace.Exporter
+	if exporting {
+		var err error
+		switch protocol {
+		case "grpc":
+			exp, err = otlptracegrpc.New(ctx)
+		case "http/protobuf", "http/json", "http":
+			exp, err = otlptracehttp.New(ctx)
+		default:
+			return fmt.Errorf("tracing: unsupported OTLP protocol %q (use grpc or http/protobuf)", protocol)
+		}
+		if err != nil {
+			return fmt.Errorf("tracing: create OTLP exporter: %w", err)
+		}
 	}
 
 	name := opts.ServiceName
@@ -111,14 +131,22 @@ func Init(ctx context.Context, opts Options) error {
 		slog.Debug("tracing: resource detection", "error", err)
 	}
 
-	provider = sdktrace.NewTracerProvider(
+	popts := []sdktrace.TracerProviderOption{
 		sdktrace.WithIDGenerator(idGenerator{}),
-		sdktrace.WithSampler(newSampler()),
-		sdktrace.WithBatcher(exp),
+		sdktrace.WithSampler(newSampler(exporting)),
 		sdktrace.WithResource(res),
-	)
+	}
+	if exp != nil {
+		popts = append(popts, sdktrace.WithBatcher(exp))
+	}
+	for _, p := range opts.Processors {
+		popts = append(popts, sdktrace.WithSpanProcessor(p))
+	}
+	provider = sdktrace.NewTracerProvider(popts...)
 	otel.SetTracerProvider(provider)
-	slog.Info("otlp trace export enabled", "endpoint", endpoint, "protocol", protocol, "service", name)
+	if exporting {
+		slog.Info("otlp trace export enabled", "endpoint", endpoint, "protocol", protocol, "service", name)
+	}
 	return nil
 }
 

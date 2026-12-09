@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image/jpeg"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/projectqai/hydris/builtin"
@@ -40,6 +41,7 @@ func (cam *camera) run(ctx context.Context) error {
 	client := pb.NewWorldServiceClient(conn)
 
 	frameInterval := time.Second / time.Duration(cam.cfg.MaxFPS)
+	emitter := cam.newStreamEmitter(ctx, pb.NewStreamServiceClient(conn))
 	r := newRenderer(streamWidth, streamHeight, globalTiles, globalSprites)
 	var buf bytes.Buffer
 	jpegOpts := &jpeg.Options{Quality: jpegQuality}
@@ -66,7 +68,7 @@ func (cam *camera) run(ctx context.Context) error {
 			return nil
 		case <-cam.dirty:
 			needFrame, poseDirty, detDirty = true, true, cam.cfg.EnableDetections
-		case <-cam.frames.joined:
+		case <-cam.joined:
 			needFrame = true
 		case <-globalTiles.loaded.wait():
 			needFrame = true
@@ -83,11 +85,11 @@ func (cam *camera) run(ctx context.Context) error {
 			needFrame, poseDirty, detDirty = true, true, cam.cfg.EnableDetections
 		}
 
-		viewers := cam.frames.hasViewers()
+		watched := cam.watched()
 		if cam.cfg.EnableDetections && now.Sub(lastDet) >= detectionTTL/2 {
 			detDirty = true // renew lifetimes
 		}
-		wantFrame := viewers && (needFrame || now.Sub(lastFrame) >= idleFrameInterval)
+		wantFrame := watched && (needFrame || now.Sub(lastFrame) >= idleFrameInterval)
 		wantDet := detDirty && now.Sub(lastDet) >= detectionInterval
 		var in *frameInput
 		if wantFrame && now.Sub(lastFrame) >= frameInterval || wantDet {
@@ -102,20 +104,29 @@ func (cam *camera) run(ctx context.Context) error {
 			buf.Reset()
 			encoded := jpeg.Encode(&buf, img, jpegOpts) == nil
 			cam.stats.record(rendered.Sub(start), time.Since(rendered))
-			if encoded {
-				cam.frames.put(bytes.Clone(buf.Bytes()))
-			}
-			// Detections come from the same snapshot as the frame. They are
-			// published after it: they reach the viewer faster than the
-			// encoded video does, so publishing first put the boxes a frame
-			// ahead of the picture.
-			if cam.cfg.EnableDetections {
-				det.publish(ctx, computeDetections(cam.id, r.lastView, in, r.mesh))
+			// Detections come from the same snapshot as the frame, at most
+			// every detectionInterval. They are published once the frame is
+			// written, naming it, so that a replay shows each frame with its
+			// own detections.
+			var dets []*pb.Entity
+			if cam.cfg.EnableDetections && (detDirty || now.Sub(lastDet) >= detectionInterval) {
+				dets = computeDetections(cam.id, r.lastView, in, r.mesh)
 				lastDet, detDirty, wantDet = now, false, false
+			}
+			switch {
+			case encoded && dets != nil:
+				emitter.emit(bytes.Clone(buf.Bytes()), now, func(frame *pb.Reference) {
+					det.publishFrame(ctx, dets, frame)
+				})
+			case encoded:
+				emitter.emit(bytes.Clone(buf.Bytes()), now, nil)
+			case dets != nil:
+				det.publish(ctx, dets)
 			}
 			lastFrame, needFrame = now, false
 		}
-		if wantDet {
+		// while watched, detections go with the frames
+		if wantDet && !watched {
 			v := in.view(streamWidth, streamHeight)
 			det.publish(ctx, computeDetections(cam.id, v, in, r.meshFor(in, v)))
 			lastDet, detDirty = now, false
@@ -134,7 +145,7 @@ func (cam *camera) run(ctx context.Context) error {
 		if moving {
 			due(now.Add(frameInterval))
 		}
-		if viewers {
+		if watched {
 			if needFrame {
 				due(lastFrame.Add(frameInterval))
 			} else {
@@ -213,9 +224,16 @@ func (cam *camera) publishPose(ctx context.Context, client pb.WorldServiceClient
 // Every detection carries a short lifetime that is renewed while it stays
 // in view, so one whose expire call was lost, or whose camera died, goes
 // away on its own instead of sticking on screen.
+//
+// Detections of a rendered frame name it (DetectionComponent.frame) and are
+// all pushed, changed or not: the camera is its own detector.
 type detectionPublisher struct {
 	cam    *camera
 	client pb.WorldServiceClient
+
+	// the render loop publishes, and the stream emitter once a frame is
+	// written
+	mu     sync.Mutex
 	active map[string]detectionState // pushed successfully, still in view
 	stale  map[string]struct{}       // left view, expire not yet confirmed
 }
@@ -231,6 +249,21 @@ type detectionState struct {
 }
 
 func (d *detectionPublisher) publish(ctx context.Context, dets []*pb.Entity) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.publishLocked(ctx, dets, nil)
+}
+
+// publishFrame publishes the detections made from a frame of the stream.
+func (d *detectionPublisher) publishFrame(ctx context.Context, dets []*pb.Entity, frame *pb.Reference) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.publishLocked(ctx, dets, frame)
+}
+
+// publishLocked pushes what changed, every detection when they name a
+// frame, and expires what left view.
+func (d *detectionPublisher) publishLocked(ctx context.Context, dets []*pb.Entity, frame *pb.Reference) {
 	now := time.Now()
 	seen := make(map[string]detectionKey, len(dets))
 	var changed []*pb.Entity
@@ -239,7 +272,10 @@ func (d *detectionPublisher) publish(ctx context.Context, dets []*pb.Entity) {
 		k := detectionKey{b.X, b.Y, b.Width, b.Height, e.GetLabel()}
 		seen[e.Id] = k
 		prev, ok := d.active[e.Id]
-		if !ok || prev.key != k || now.Sub(prev.pushedAt) >= detectionTTL/2 {
+		if frame != nil {
+			e.Detection.Frame = frame
+		}
+		if frame != nil || !ok || prev.key != k || now.Sub(prev.pushedAt) >= detectionTTL/2 {
 			e.Lifetime = &pb.Lifetime{Until: timestamppb.New(now.Add(detectionTTL))}
 			changed = append(changed, e)
 		}
@@ -286,6 +322,8 @@ func (d *detectionPublisher) expireStale(ctx context.Context) {
 }
 
 func (d *detectionPublisher) expireAll() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	for id := range d.active {

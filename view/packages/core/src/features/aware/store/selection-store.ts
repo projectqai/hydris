@@ -1,3 +1,4 @@
+import type { Entity } from "@projectqai/proto/world";
 import { create } from "zustand";
 
 type SelectionState = {
@@ -27,3 +28,7 @@ export const useSelectionStore = create<SelectionState>()((set) => ({
       isFollowing: false,
     }),
 }));
+
+export function canFollow(entity: Entity): boolean {
+  return !!entity.geo;
+}

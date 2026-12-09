@@ -142,6 +142,19 @@ export const StopsFollowing: Story = {
   },
 };
 
+export const TrackWithoutPosition: Story = {
+  beforeEach: [
+    () =>
+      seedEntities([
+        track("trk-2", ClassificationIdentity.ClassificationIdentityHostile, { geo: undefined }),
+      ]),
+    () => selected("trk-2"),
+  ],
+  play: async ({ canvas }) => {
+    await expect(canvas.queryByLabelText("Follow entity")).toBeNull();
+  },
+};
+
 export const Device: Story = {
   beforeEach: [() => seedEntities([camera]), () => selected("cam-1")],
   play: async ({ args, canvas }) => {
@@ -422,7 +435,7 @@ export const CancelBeforeRunArrives: Story = {
 
 export const CancelWhileRunRequested: Story = {
   beforeEach: [twoTaskables, () => selected("cam-1"), acceptCancels],
-  play: async () => {
+  play: async ({ step }) => {
     const user = userEvent.setup();
     const { answer, fail } = answerRunLater("run-7");
 
@@ -433,6 +446,15 @@ export const CancelWhileRunRequested: Story = {
     fail();
     await waitFor(() => expect(button("Restart stream")).toHaveTextContent(RESTART_EFFECT));
     await expect(worldClient.cancelTask).not.toHaveBeenCalled();
+
+    await step("the next run shows Running, not the held cancel", async () => {
+      runningRestart();
+      await waitFor(() => expect(button("Restart stream")).toHaveTextContent("Running"));
+      await expect(button("Restart stream")).not.toHaveTextContent(RUN_TEXT.cancelling);
+
+      twoTaskables();
+      await waitFor(() => expect(button("Restart stream")).toHaveTextContent(RESTART_EFFECT));
+    });
 
     mocked(worldClient.runTask).mockClear();
     await holdToRun(user, button("Restart stream"));
@@ -446,6 +468,22 @@ export const CancelWhileRunRequested: Story = {
       expect(worldClient.cancelTask).toHaveBeenCalledWith({ executionId: "run-7" }),
     );
     await waitFor(() => expect(button("Restart stream")).toHaveTextContent(RESTART_EFFECT));
+  },
+};
+
+export const SentCancelEndsWithItsRun: Story = {
+  beforeEach: [() => runningRestart(), () => selected("cam-1"), acceptCancels],
+  play: async () => {
+    await userEvent.click(button("Restart stream"));
+    await expect(worldClient.cancelTask).toHaveBeenCalledWith({ executionId: "task-2" });
+    await waitFor(() => expect(button("Restart stream")).toHaveTextContent(RUN_TEXT.cancelling));
+
+    twoTaskables();
+    await waitFor(() => expect(button("Restart stream")).toHaveTextContent(RESTART_EFFECT));
+
+    runningRestart();
+    await waitFor(() => expect(button("Restart stream")).toHaveTextContent("Running"));
+    await expect(button("Restart stream")).not.toHaveTextContent(RUN_TEXT.cancelling);
   },
 };
 
@@ -583,19 +621,16 @@ export const FailureShowsAndDismisses: Story = {
   },
 };
 
+function restartUnavailable(disabled: string | undefined) {
+  seedEntities([
+    camera,
+    cameraAction("task-2", "Restart stream", { effect: RESTART_EFFECT, disabled }),
+  ]);
+}
+
 export const UnavailableRefuses: Story = {
-  beforeEach: [
-    () =>
-      seedEntities([
-        camera,
-        cameraAction("task-2", "Restart stream", {
-          effect: RESTART_EFFECT,
-          disabled: "Camera is rebooting",
-        }),
-      ]),
-    () => selected("cam-1"),
-  ],
-  play: async () => {
+  beforeEach: [() => restartUnavailable("Camera is rebooting"), () => selected("cam-1")],
+  play: async ({ step }) => {
     const restart = button("Restart stream");
 
     await expect(restart).toHaveAttribute("aria-disabled", "true");
@@ -610,6 +645,23 @@ export const UnavailableRefuses: Story = {
 
     await userEvent.click(button("Restart stream"));
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+
+    await step("a refusal clears when the action becomes available", async () => {
+      await tap(center(button("Restart stream")));
+      await expect(await screen.findByRole("alert")).toHaveTextContent("Camera is rebooting");
+
+      restartUnavailable(undefined);
+      await waitFor(() => expect(button("Restart stream")).toHaveTextContent(RESTART_EFFECT));
+      await expect(screen.queryByRole("alert")).toBeNull();
+
+      restartUnavailable("Camera is updating");
+      await waitFor(() => expect(button("Restart stream")).toHaveTextContent("Camera is updating"));
+      await expect(screen.queryByRole("alert")).toBeNull();
+      await expect(button("Restart stream")).toHaveAttribute("aria-disabled", "true");
+
+      await tap(center(button("Restart stream")));
+      await expect(await screen.findByRole("alert")).toHaveTextContent("Camera is updating");
+    });
   },
 };
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -12,9 +13,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect"
@@ -22,14 +25,16 @@ import (
 	"github.com/projectqai/hydris/builtin"
 	"github.com/projectqai/hydris/builtin/artifacts"
 	builtinmaps "github.com/projectqai/hydris/builtin/maps"
-	"github.com/projectqai/hydris/builtin/mediaserver"
 	"github.com/projectqai/hydris/builtin/tileserver"
+	"github.com/projectqai/hydris/engine/behavior"
+	"github.com/projectqai/hydris/engine/history"
 	"github.com/projectqai/hydris/engine/meta"
 	"github.com/projectqai/hydris/engine/transform"
-	"github.com/projectqai/hydris/pkg/media"
+	"github.com/projectqai/hydris/pkg/mediaserver"
 	"github.com/projectqai/hydris/pkg/metrics"
 	"github.com/projectqai/hydris/pkg/missionpkg"
 	"github.com/projectqai/hydris/pkg/muxlistener"
+	"github.com/projectqai/hydris/pkg/otelrecord"
 	"github.com/projectqai/hydris/pkg/plugin"
 	"github.com/projectqai/hydris/pkg/timesync"
 	"github.com/projectqai/hydris/pkg/tracing"
@@ -39,6 +44,7 @@ import (
 	"github.com/projectqai/proto/go/_goconnect"
 	"github.com/rs/cors"
 	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -202,8 +208,36 @@ type WorldServer struct {
 	// the lifetime of the current world, not the process.
 	startTime time.Time
 
-	policyEval  *PolicyEvaluator
+	policyEval *PolicyEvaluator
+
+	// history is the cold storage recorder; nil when disabled.
+	history *history.Recorder
+	// spans hands the ended spans to the recorder (otel/traces)
+	spans *otelrecord.SpanProcessor
+	// frames decodes streams once for everyone: detectors (GrabFrame) and
+	// synced media sessions, which draw detections into the pictures
+	frames      *mediaserver.FrameServer
 	connTracker *connTracker
+
+	// the streams of entities: frames outside of the world's state. Use sb()
+	// to reach it.
+	streams    *streamHub
+	streamOnce sync.Once
+	// the hub once sb() started it, for those that need none otherwise
+	streamsUp atomic.Pointer[streamHub]
+	// the recorder the stream hub hands every frame to, once there is one
+	frameRecorder atomic.Pointer[history.Recorder]
+
+	// historyDir is where the history recorder keeps its recordings
+	historyDir string
+}
+
+func (s *WorldServer) sb() *streamHub {
+	s.streamOnce.Do(func() {
+		s.streams = newStreamHub(s)
+		s.streamsUp.Store(s.streams)
+	})
+	return s.streams
 }
 
 func NewWorldServer() *WorldServer {
@@ -287,6 +321,17 @@ func (s *WorldServer) GetHead(id string) *pb.Entity {
 		return es.entity
 	}
 	return nil
+}
+
+// HeadLabel is the label of the entity id in the world now, empty when it
+// has none or is not there.
+func (s *WorldServer) HeadLabel(id string) string {
+	s.l.RLock()
+	defer s.l.RUnlock()
+	if es := s.head[id]; es != nil {
+		return es.entity.GetLabel()
+	}
+	return ""
 }
 
 func (s *WorldServer) ListEntities(ctx context.Context, req *connect.Request[pb.ListEntitiesRequest]) (*connect.Response[pb.ListEntitiesResponse], error) {
@@ -453,18 +498,206 @@ func (s *WorldServer) TimeSync(ctx context.Context, req *connect.Request[pb.Time
 }
 
 func (s *WorldServer) Push(ctx context.Context, req *connect.Request[pb.EntityChangeRequest]) (*connect.Response[pb.EntityChangeResponse], error) {
-	// Before the lock: control frames must not wait behind store writes.
-	if err := s.stampManualFrames(ctx, req.Msg); err != nil {
+	if _, err := s.write(ctx, req.Peer().Addr, req.Msg.Changes, req.Msg.Replacements); err != nil {
 		return nil, err
 	}
-	if len(req.Msg.Changes) == 0 && len(req.Msg.Replacements) == 0 {
-		return connect.NewResponse(&pb.EntityChangeResponse{Accepted: true}), nil
+	return connect.NewResponse(&pb.EntityChangeResponse{Accepted: true}), nil
+}
+
+// write is the one write path, of Push and of stream sessions: managed
+// components are dropped, samples split off and accepted by the stream hub
+// without the world lock, and everything else reconciled under it, first,
+// so that a reader sees a change before the samples written with it. A
+// sample the hub merges into head as a preview is reconciled after. It
+// returns the fresh of each change, in order: its samples', else what the
+// reconciler stamped.
+func (s *WorldServer) write(ctx context.Context, peerAddr string, changes, replacements []*pb.Entity) ([]*timestamppb.Timestamp, error) {
+	now := time.Now()
+	for _, list := range [][]*pb.Entity{changes, replacements} {
+		for _, e := range list {
+			dropManaged(e)
+			keepEvidence(e)
+		}
+	}
+	for _, list := range [][]*pb.Entity{changes, replacements} {
+		for _, ref := range s.citedSamples(list) {
+			s.sb().cite(ref, now)
+		}
+	}
+	samples, err := s.splitSamples(ctx, changes)
+	if err != nil {
+		return nil, err
+	}
+	rsamples, err := s.splitSamples(ctx, replacements)
+	if err != nil {
+		return nil, err
 	}
 
+	fresh := make([]*timestamppb.Timestamp, len(changes))
+	var rc, rr []*pb.Entity
+	var idx []int
+	// a write of samples alone takes no world lock: what is left of it
+	// besides them (its id, lifetime, Controller) is no change of head
+	for i, e := range changes {
+		if samples[i] == nil || len(reconciledFields(e)) > 0 {
+			rc = append(rc, e)
+			idx = append(idx, i)
+		}
+	}
+	for i, e := range replacements {
+		if rsamples[i] == nil || len(reconciledFields(e)) > 0 {
+			rr = append(rr, e)
+		}
+	}
+	if len(rc) > 0 || len(rr) > 0 {
+		f, err := s.reconcile(ctx, peerAddr, rc, rr)
+		if err != nil {
+			return nil, err
+		}
+		for j, i := range idx {
+			fresh[i] = f[j]
+		}
+	}
+
+	var previews []*pb.Entity
+	accept := func(list []sbSample, i int) {
+		for _, sm := range list {
+			f, ok, preview := s.sample(sm.e, sm.n)
+			if i >= 0 {
+				fresh[i] = sbStamp(f)
+			}
+			if ok && preview {
+				previews = append(previews, proto.Clone(sm.e).(*pb.Entity))
+			}
+		}
+	}
+	for i, list := range samples {
+		accept(list, i)
+	}
+	for _, list := range rsamples {
+		accept(list, -1)
+	}
+	if len(previews) > 0 {
+		if _, err := s.reconcile(ctx, peerAddr, previews, nil); err != nil {
+			return nil, err
+		}
+	}
+	return fresh, nil
+}
+
+// dropManaged drops the components only the engine produces.
+func dropManaged(e *pb.Entity) {
+	m := e.ProtoReflect()
+	for _, fd := range componentFields(e) {
+		if behavior.IsManaged(int32(fd.Number())) {
+			m.Clear(fd)
+		}
+	}
+}
+
+// citeDepth bounds how many hops citedSamples follows from a change through
+// the entities it cites: a track cites detections, which cite a frame.
+const citeDepth = 3
+
+// citedSamples is what the changes cite, for measuring stream latency: a
+// detection's frame, and transitively the frames cited by the current
+// version in head of an entity a detection or track references (its
+// evidence or references), so that a tracker's tracks, built from
+// detections, count against the frames those were made from, with their
+// fresh. A reference with a from and no until is a sample it cites itself.
+func (s *WorldServer) citedSamples(list []*pb.Entity) []*pb.Reference {
+	type sample struct {
+		entity string
+		from   int64
+	}
+	var out []*pb.Reference
+	seen := map[sample]bool{}
+	add := func(ref *pb.Reference) {
+		if ref.GetEntityId() == "" || !ref.GetFrom().IsValid() || ref.Until != nil {
+			return
+		}
+		k := sample{ref.GetEntityId(), ref.GetFrom().AsTime().UnixNano()}
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, ref)
+		}
+	}
+	var ids []string
+	cites := func(e *pb.Entity) {
+		d, t := e.GetDetection(), e.GetTrack()
+		add(d.GetFrame())
+		for _, refs := range [][]*pb.Reference{d.GetReferences(), t.GetReferences()} {
+			for _, r := range refs {
+				add(r)
+				if r.GetFrom() == nil {
+					ids = append(ids, r.GetEntityId())
+				}
+			}
+		}
+		ids = append(ids, d.GetEvidence()...)
+		ids = append(ids, t.GetEvidence()...)
+	}
+	for _, e := range list {
+		cites(e)
+	}
+	if len(ids) == 0 {
+		return out
+	}
+	visited := map[string]bool{}
+	for _, e := range list {
+		visited[e.GetId()] = true
+	}
+	s.l.RLock()
+	defer s.l.RUnlock()
+	for hop := 1; hop < citeDepth && len(ids) > 0; hop++ {
+		next := ids
+		ids = nil
+		for _, id := range next {
+			if id == "" || visited[id] {
+				continue
+			}
+			visited[id] = true
+			if es := s.head[id]; es != nil && (es.entity.Detection != nil || es.entity.Track != nil) {
+				cites(es.entity)
+			}
+		}
+	}
+	return out
+}
+
+// keepEvidence keeps the evidence of a detection or track as the ids written
+// there plus those of its references.
+func keepEvidence(e *pb.Entity) {
+	union := func(ids []string, refs []*pb.Reference) []string {
+		out := make([]string, 0, len(ids)+len(refs))
+		for _, id := range ids {
+			if id != "" && !slices.Contains(out, id) {
+				out = append(out, id)
+			}
+		}
+		for _, r := range refs {
+			if id := r.GetEntityId(); id != "" && !slices.Contains(out, id) {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+	if d := e.Detection; d != nil && (len(d.Evidence) > 0 || len(d.References) > 0) {
+		d.Evidence = union(d.Evidence, d.References)
+	}
+	if t := e.Track; t != nil && (len(t.Evidence) > 0 || len(t.References) > 0) {
+		t.Evidence = union(t.Evidence, t.References)
+	}
+}
+
+// reconcile merges changes and replacements into head, as a push. It
+// returns the fresh stamped on each change, nil where one was not accepted.
+func (s *WorldServer) reconcile(ctx context.Context, peerAddr string, changes, replacements []*pb.Entity) ([]*timestamppb.Timestamp, error) {
+	fresh := make([]*timestamppb.Timestamp, len(changes))
 	s.l.Lock()
 	defer s.l.Unlock()
 
-	peer := parsePeer(req.Peer().Addr)
+	peer := parsePeer(peerAddr)
 	pc, _ := ctx.Value(peerEntityKey).(*peerConn)
 	actor := actorFromContext(ctx)
 	if pc != nil {
@@ -479,7 +712,7 @@ func (s *WorldServer) Push(ctx context.Context, req *connect.Request[pb.EntityCh
 	federationActor := isFederation && actor != anonymousEntity
 
 	// Validate incoming entities before any merge.
-	for _, e := range req.Msg.Changes {
+	for _, e := range changes {
 		if !isURLSafeID(e.Id) {
 			return nil, connect.NewError(connect.CodeInvalidArgument,
 				fmt.Errorf("entity id %q must be url safe and at most 250 bytes", e.Id))
@@ -501,6 +734,16 @@ func (s *WorldServer) Push(ctx context.Context, req *connect.Request[pb.EntityCh
 				if err := tr.Validate(s.headView, e); err != nil {
 					return nil, err
 				}
+			}
+		}
+	}
+	// An upload is authorized on its entity, and writes the blob that the
+	// artifact id names: an entity names no other entity's blob.
+	for _, list := range [][]*pb.Entity{changes, replacements} {
+		for _, e := range list {
+			if id := e.GetArtifact().GetId(); id != "" && id != e.Id { //nolint:staticcheck // SA1019: Artifact.Id migration pending
+				return nil, connect.NewError(connect.CodeInvalidArgument,
+					fmt.Errorf("entity %s: artifact id %q is not the entity id", e.Id, id))
 			}
 		}
 	}
@@ -538,14 +781,14 @@ func (s *WorldServer) Push(ctx context.Context, req *connect.Request[pb.EntityCh
 	// One trace per entity change, derived from the version it produces
 	// (startChange), covering merge, transformers and notification; watchers
 	// and expiry continue it later by deriving the same ids.
-	writes := make(map[string]entityWrite, len(req.Msg.Changes)+len(req.Msg.Replacements))
+	writes := make(map[string]entityWrite, len(changes)+len(replacements))
 	defer func() {
 		for _, w := range writes {
 			w.span.End()
 		}
 	}()
 
-	for _, e := range req.Msg.Changes {
+	for ci, e := range changes {
 		anchorTouched = anchorTouched || isTrustAnchorLocked(s.head[e.Id])
 		// What the write names, before the engine touches it: a sender that
 		// set fresh owns the root of the change's trace.
@@ -573,7 +816,7 @@ func (s *WorldServer) Push(ctx context.Context, req *connect.Request[pb.EntityCh
 
 		var writeFresh *timestamppb.Timestamp
 		if es, ok := s.head[e.Id]; ok {
-			merged, accepted, stamped := s.mergeEntityComponents(e.Id, es, e, prov)
+			merged, accepted, stamped := mergeEntityComponents(e.Id, es, e, prov)
 			if !accepted {
 				continue
 			}
@@ -586,13 +829,18 @@ func (s *WorldServer) Push(ctx context.Context, req *connect.Request[pb.EntityCh
 				e.Lifetime = &pb.Lifetime{}
 			}
 			if !e.Lifetime.From.IsValid() {
-				e.Lifetime.From = timestamppb.Now()
+				e.Lifetime.From = timestamppb.New(time.Now())
 			}
 			if e.Lifetime.Fresh == nil || !e.Lifetime.Fresh.IsValid() {
 				e.Lifetime.Fresh = e.Lifetime.From
 			}
 			writeFresh = e.Lifetime.Fresh
 			s.initEntityFrom(e, prov, hadNoLifetime)
+		}
+
+		fresh[ci] = writeFresh
+		if h := s.streamsUp.Load(); h != nil {
+			h.reconciled(e, s.head[e.Id].entity)
 		}
 
 		// Stamp controller node after merge so we never clobber an
@@ -631,7 +879,7 @@ func (s *WorldServer) Push(ctx context.Context, req *connect.Request[pb.EntityCh
 	}
 
 	// Process replacements (full entity swap, no merge)
-	for _, e := range req.Msg.Replacements {
+	for _, e := range replacements {
 		anchorTouched = anchorTouched || isTrustAnchorLocked(s.head[e.Id])
 		if !isFederation && e.Controller != nil && e.Controller.Node != nil && s.nodeID != "" && *e.Controller.Node != s.nodeID {
 			return nil, connect.NewError(connect.CodePermissionDenied,
@@ -647,7 +895,7 @@ func (s *WorldServer) Push(ctx context.Context, req *connect.Request[pb.EntityCh
 			e.Lifetime = &pb.Lifetime{}
 		}
 		if !e.Lifetime.From.IsValid() {
-			e.Lifetime.From = timestamppb.Now()
+			e.Lifetime.From = timestamppb.New(time.Now())
 		}
 		if e.Lifetime.Fresh == nil || !e.Lifetime.Fresh.IsValid() {
 			e.Lifetime.Fresh = e.Lifetime.From
@@ -673,7 +921,14 @@ func (s *WorldServer) Push(ctx context.Context, req *connect.Request[pb.EntityCh
 			e.Controller.Origin = proto.String(peerOrigin)
 		}
 
+		if es := s.head[e.Id]; es != nil {
+			e.Stream = es.entity.Stream // survives the swap
+		}
 		s.initEntityFrom(e, prov)
+		s.markStreamLocked(s.head[e.Id])
+		if h := s.streamsUp.Load(); h != nil {
+			h.reconciled(e, s.head[e.Id].entity)
+		}
 		if w, ok := s.startChange(ctx, e, s.head[e.Id].entity, e.Lifetime.Fresh, before, external, started, prov); ok {
 			if prev, dup := writes[e.Id]; dup {
 				prev.span.End()
@@ -732,29 +987,64 @@ func (s *WorldServer) Push(ctx context.Context, req *connect.Request[pb.EntityCh
 		}
 	}
 
-	response := &pb.EntityChangeResponse{
-		Accepted: true,
-	}
-
-	return connect.NewResponse(response), nil
+	return fresh, nil
 }
 
 func (s *WorldServer) ExpireEntity(ctx context.Context, req *connect.Request[pb.ExpireEntityRequest]) (*connect.Response[pb.ExpireEntityResponse], error) {
+	if err := validateExpireRequest(req.Msg); err != nil {
+		return nil, err
+	}
+
 	s.l.Lock()
 	defer s.l.Unlock()
+
+	if req.Msg.Filter != nil {
+		matched := s.expireMatchesLocked(req.Msg.Filter)
+		for _, es := range matched {
+			s.expireLocked(ctx, es)
+		}
+		return connect.NewResponse(&pb.ExpireEntityResponse{Expired: uint32(len(matched))}), nil
+	}
 
 	es, exists := s.head[req.Msg.Id]
 	if !exists {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("entity with id %s not found", req.Msg.Id))
 	}
 	s.expireLocked(ctx, es)
-	return connect.NewResponse(&pb.ExpireEntityResponse{}), nil
+	return connect.NewResponse(&pb.ExpireEntityResponse{Expired: 1}), nil
+}
+
+// validateExpireRequest requires exactly one of id or a non-empty filter.
+// An empty filter matches everything, which is what HardReset is for.
+func validateExpireRequest(m *pb.ExpireEntityRequest) error {
+	switch {
+	case m.Id != "" && m.Filter != nil:
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("set either id or filter, not both"))
+	case m.Filter != nil && proto.Size(m.Filter) == 0:
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("empty filter would expire every entity"))
+	case m.Id == "" && m.Filter == nil:
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("id or filter is required"))
+	}
+	return nil
+}
+
+// expireMatchesLocked returns the entities an ExpireEntity filter selects,
+// skipping those already hard-expired. Caller holds s.l (read or write).
+func (s *WorldServer) expireMatchesLocked(filter *pb.EntityFilter) []*entityState {
+	var out []*entityState
+	for _, es := range s.head {
+		if es.hardExpire || !s.matchesEntityFilter(es.entity, filter) {
+			continue
+		}
+		out = append(out, es)
+	}
+	return out
 }
 
 // expireLocked marks es for unconditional removal. Caller holds s.l.
 func (s *WorldServer) expireLocked(ctx context.Context, es *entityState) {
 	id := es.entity.Id
-	now := timestamppb.Now()
+	now := timestamppb.New(time.Now())
 	wasAnchor := s.isAuthnSubtreeLocked(id)
 
 	// Marks the entity; the removal is the GC's "entity.expire" span in the
@@ -798,6 +1088,10 @@ func (s *WorldServer) HardReset(ctx context.Context, req *connect.Request[pb.Har
 		if err := os.WriteFile(s.worldFile, nil, 0o644); err != nil {
 			slog.Warn("hard reset: truncate world file", "error", err)
 		}
+	}
+	// what streams retain goes with the world (LoadMission resets here too)
+	if h := s.streamsUp.Load(); h != nil {
+		h.reset()
 	}
 	s.l.Unlock()
 
@@ -857,14 +1151,27 @@ func (s *WorldServer) LoadMission(ctx context.Context, req *connect.Request[pb.L
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("parse world.yaml: %w", err))
 	}
+	dump := missionpkg.IsMCAP(f)
 
 	if _, err := s.HardReset(ctx, connect.NewRequest(&pb.HardResetRequest{})); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("reset: %w", err))
 	}
 
+	// only the files of the dump's live artifacts are stored: an artifact
+	// is not kept beyond its lifetime (an older dump may carry the files
+	// of artifacts that had expired; nothing would delete them)
+	live := map[string]bool{}
+	for _, e := range entities {
+		if id := e.GetArtifact().GetId(); id != "" { //nolint:staticcheck // SA1019: Artifact.Id migration pending
+			live[id] = true
+		}
+	}
 	var artifactCount uint32 = 0
 	var artifactTotalSize uint64 = 0
 	for _, a := range unpacked.Artifacts {
+		if dump && !live[a.ID] {
+			continue
+		}
 		if err := store.Put(ctx, a.ID, bytes.NewReader(a.Data)); err != nil {
 			slog.Warn("load mission: store artifact", "id", a.ID, "error", err)
 		} else {
@@ -874,6 +1181,20 @@ func (s *WorldServer) LoadMission(ctx context.Context, req *connect.Request[pb.L
 	}
 
 	entities = adoptEntities(entities, s.nodeID)
+
+	// A diagnostic dump carries the recorded history of the node it came
+	// from: it replaces this node's history, so the loaded world can be
+	// scrubbed back through what led to it. Before the push, so the loaded
+	// world is recorded after it.
+	if s.history != nil && dump {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			slog.Warn("load mission: rewind for history", "error", err)
+		} else if hist, err := s.history.Import(ctx, []io.Reader{f}, history.ImportOptions{Replace: true}); err != nil {
+			slog.Warn("load mission: import history", "error", err)
+		} else {
+			slog.Info("load mission: imported history", "messages", hist.Messages, "frames", hist.Frames, "from", hist.From, "to", hist.To)
+		}
+	}
 
 	var loadErr string
 	if _, err := s.Push(ctx, connect.NewRequest(&pb.EntityChangeRequest{Changes: entities})); err != nil {
@@ -885,7 +1206,7 @@ func (s *WorldServer) LoadMission(ctx context.Context, req *connect.Request[pb.L
 	pack := &pb.MissionPack{
 		EntityCount:       proto.Uint32(uint32(appliedCount)),
 		PackVersion:       proto.String(version.Version),
-		ImportedAt:        timestamppb.Now(),
+		ImportedAt:        timestamppb.New(time.Now()),
 		ArtifactCount:     &artifactCount,
 		ArtifactTotalSize: &artifactTotalSize,
 	}
@@ -914,11 +1235,11 @@ func (s *WorldServer) LoadMission(ctx context.Context, req *connect.Request[pb.L
 	return connect.NewResponse(resp), nil
 }
 
-// NewAPIMux creates an http.ServeMux with the gRPC-Connect APIs,
-// WHEP/media endpoints, healthz, and metrics registered.
+// NewAPIMux creates an http.ServeMux with the gRPC-Connect APIs, the media
+// session endpoint (when sessions is set), healthz, and metrics registered.
 // It does NOT serve the frontend — callers can add a "/" handler for that.
 // Used by both StartEngine and the Wails desktop app.
-func NewAPIMux(engine *WorldServer, promHandler http.Handler, bridges *media.BridgeManager, ring *LogRing) *http.ServeMux {
+func NewAPIMux(engine *WorldServer, promHandler http.Handler, sessions http.Handler, ring *LogRing) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// Tracing wraps policy so authorization is inside the RPC span.
@@ -926,6 +1247,39 @@ func NewAPIMux(engine *WorldServer, promHandler http.Handler, bridges *media.Bri
 		connect.WithInterceptors(tracing.ConnectInterceptor(), engine.policyEval.Interceptor()),
 	)
 	mux.Handle(worldPath, worldHandler)
+
+	historyPath, historyHandler := _goconnect.NewHistoryServiceHandler(&HistoryServer{w: engine},
+		connect.WithInterceptors(tracing.ConnectInterceptor(), engine.policyEval.Interceptor()),
+	)
+	mux.Handle(historyPath, historyHandler)
+
+	streamPath, streamHandler := _goconnect.NewStreamServiceHandler(engine,
+		connect.WithInterceptors(tracing.ConnectInterceptor(), engine.policyEval.Interceptor()),
+		connect.WithReadMaxBytes(sbMaxMessageBytes),
+		connect.WithSendMaxBytes(sbMaxMessageBytes),
+	)
+	mux.Handle(streamPath, streamHandler)
+
+	// Decoded frames of streams, at the caller's pace (MediaService.GrabFrame).
+	// The frame server reads as the media server; each call is checked as a
+	// read of the topic by its caller.
+	if frameConn, err := builtin.BuiltinClientConn("mediaserver"); err == nil {
+		frames := mediaserver.NewFrameServer(mediaserver.GRPCConn(pb.NewWorldServiceClient(frameConn), pb.NewStreamServiceClient(frameConn)))
+		engine.frames = frames
+		frames.Authorize = func(ctx context.Context, peerAddr, entityID string, component pb.EntityComponent) error {
+			return engine.policyEval.CheckStreamRead(ctx, _goconnect.MediaServiceGrabFrameProcedure, peerAddr, entityID, component)
+		}
+		mediaPath, mediaHandler := _goconnect.NewMediaServiceHandler(frames,
+			connect.WithInterceptors(tracing.ConnectInterceptor(), engine.policyEval.Interceptor()),
+			// frames are JPEG or raw planes: gzip barely shrinks either and
+			// cost as much CPU as decoding them (a detector in this process
+			// asks for raw planes over the builtin connection)
+			connect.WithCompression("gzip", nil, nil),
+		)
+		mux.Handle(mediaPath, mediaHandler)
+	} else {
+		slog.Error("media service unavailable", "error", err)
+	}
 
 	if artifacts.Server != nil {
 		artPath, artHandler := _goconnect.NewArtifactServiceHandler(artifacts.Server,
@@ -963,11 +1317,11 @@ func NewAPIMux(engine *WorldServer, promHandler http.Handler, bridges *media.Bri
 	// Plugin dev loading — localhost only.
 	mux.Handle("POST /plugin/dev", localhostOnly(http.HandlerFunc(handlePluginDev)))
 
-	whepHandler := mediaserver.NewWHEPHandler(bridges)
-	mux.Handle("POST /media/whep/{entityId...}", whepHandler)
-
-	imageHandler := mediaserver.NewImageProxyHandler()
-	mux.Handle("GET /media/image/{entityId...}", imageHandler)
+	// Video reaches clients only as WebRTC sessions (pkg/mediaserver): one peer
+	// connection per client, streams subscribed over its control channel.
+	if sessions != nil {
+		mux.Handle("POST /media/session", sessions)
+	}
 
 	// Plugin map layers - proxies tile/image requests.
 	var tileStore builtinmaps.TileStore
@@ -977,9 +1331,6 @@ func NewAPIMux(engine *WorldServer, promHandler http.Handler, bridges *media.Bri
 	mapLayerHandler := builtinmaps.NewMapLayerHandler(tileStore)
 	mux.Handle("GET /map/", mapLayerHandler)
 
-	// Mount builtin-registered HTTP handlers (e.g., webcam streams).
-	mux.Handle("/media/webcam/", builtin.HTTPHandler())
-
 	// Generic /plugin/<name>/... namespace for builtins to expose HTTP services.
 	mux.Handle("/plugin/", builtin.HTTPHandler())
 
@@ -987,6 +1338,8 @@ func NewAPIMux(engine *WorldServer, promHandler http.Handler, bridges *media.Bri
 		mux.Handle("/logs", ring)
 	}
 	mux.Handle("POST /mission/export", handleMissionExport(engine, ring, exportOpts{}))
+	mux.Handle("POST "+historyImportPath, handleHistoryImport(engine))
+	mux.Handle("GET "+historyExportPath, handleHistoryExport(engine))
 	mux.Handle("POST /diagnostic/export", handleMissionExport(engine, ring, exportOpts{IncludeDiagnostic: true, AllEntities: true}))
 
 	return mux
@@ -1011,9 +1364,39 @@ type EngineConfig struct {
 	NoDefaults      bool
 	DisableSecurity bool
 	LogRing         *LogRing
+	// LogRecords is the log handler whose records the history recorder
+	// keeps (otel/logs); nil records no logs.
+	LogRecords *otelrecord.LogHandler
+	// HistoryDir holds the recorded history: the store of the embedded
+	// NATS server's JetStream. Default: a "history" directory next to the
+	// world file.
+	HistoryDir string
+	// HistoryLimit is the storage budget of the history: a size ("1GB") or a
+	// share of the disk ("80%"). Default 1GB; "0" or "off" disables it.
+	HistoryLimit string
 	// AdvertiseURL is the externally-reachable base URL for this node (e.g.
 	// https://node.example.com). When set it is shown in the startup banner.
 	AdvertiseURL string
+	// WorldFlushInterval is how often the world file is rewritten; 0 is the
+	// default, 10 s. Changes since the last write are lost when the process
+	// ends, except a config set by a Push, which its own debounced flush
+	// writes regardless of this parameter.
+	WorldFlushInterval time.Duration
+}
+
+// defaultWorldFlushInterval is how often the world file is rewritten when
+// EngineConfig.WorldFlushInterval is 0.
+const defaultWorldFlushInterval = 10 * time.Second
+
+// worldFlushInterval is cfg.WorldFlushInterval, or its default for 0.
+func (cfg EngineConfig) worldFlushInterval() (time.Duration, error) {
+	switch {
+	case cfg.WorldFlushInterval < 0:
+		return 0, fmt.Errorf("world flush interval %s: want more than 0", cfg.WorldFlushInterval)
+	case cfg.WorldFlushInterval == 0:
+		return defaultWorldFlushInterval, nil
+	}
+	return cfg.WorldFlushInterval, nil
 }
 
 // StartEngine starts the Hydris engine and returns the server address.
@@ -1027,7 +1410,13 @@ func StartEngine(ctx context.Context, cfg EngineConfig) (string, error) {
 // StartEngineServer is StartEngine but also returns the world server, for
 // hosts (android) that need to drive it after startup.
 func StartEngineServer(ctx context.Context, cfg EngineConfig) (*WorldServer, string, error) {
+	flushEvery, ferr := cfg.worldFlushInterval()
+	if ferr != nil {
+		return nil, "", ferr
+	}
 	engine := NewWorldServer()
+	// Replaced before anything in this engine can dial it.
+	builtinListener := builtin.ResetBuiltinListener()
 
 	// Default to a platform-appropriate config directory when no world file is specified.
 	worldFile := cfg.WorldFile
@@ -1046,6 +1435,12 @@ func StartEngineServer(ctx context.Context, cfg EngineConfig) (*WorldServer, str
 		panic("engine: no world file and no usable config directory; refusing to start without persistence")
 	}
 
+	// The recorded history: history/ next to the world file unless given.
+	engine.historyDir = cfg.HistoryDir
+	if engine.historyDir == "" {
+		engine.historyDir = filepath.Join(filepath.Dir(worldFile), "history")
+	}
+
 	// Set up world file persistence
 	{
 		engine.worldFile = worldFile
@@ -1055,8 +1450,8 @@ func StartEngineServer(ctx context.Context, cfg EngineConfig) (*WorldServer, str
 			return nil, "", fmt.Errorf("failed to load world file: %w", err)
 		}
 
-		// Start periodic flushing (every 10 seconds)
-		engine.StartPeriodicFlush(10 * time.Second)
+		// Rewrite the file every flushEvery, and soon after config changes
+		engine.StartPeriodicFlush(flushEvery)
 	}
 
 	// Load builtin defaults with a very old lifetime.from so they never
@@ -1071,11 +1466,15 @@ func StartEngineServer(ctx context.Context, cfg EngineConfig) (*WorldServer, str
 	engine.InitNodeIdentity()
 
 	// Distributed tracing: propagation is always on; export only when an OTLP
-	// endpoint is configured through the OTEL_* environment.
+	// endpoint is configured through the OTEL_* environment. The recorder
+	// keeps the spans too (otel/traces), every one when recorder.service
+	// asks for it.
+	engine.spans = otelrecord.NewSpanProcessor()
 	if err := tracing.Init(ctx, tracing.Options{
 		ServiceName: "hydris",
 		Version:     version.Version,
 		NodeID:      engine.nodeID,
+		Processors:  []sdktrace.SpanProcessor{engine.spans},
 	}); err != nil {
 		slog.Warn("tracing disabled", "error", err)
 	}
@@ -1118,7 +1517,7 @@ func StartEngineServer(ctx context.Context, cfg EngineConfig) (*WorldServer, str
 	}
 
 	// PORT must be odd. The RTSP server binds RTP on the nearest even port >=
-	// PORT and RTCP on the next one (see pkg/media/rtsp.go); when PORT is even
+	// PORT and RTCP on the next one (see pkg/mediaserver/rtsp.go); when PORT is even
 	// the RTP listener lands on PORT itself and collides with the shared
 	// API/WebRTC UDP listener, aborting startup with an opaque "address already
 	// in use" only after most subsystems have come up. Fail fast with context.
@@ -1132,29 +1531,16 @@ func StartEngineServer(ctx context.Context, cfg EngineConfig) (*WorldServer, str
 		os.Setenv("HYDRIS_SERVER", "http://localhost:"+port)
 	}
 
-	// Shared bridge manager for WHEP + RTSP.
-	bridges := media.NewBridgeManager()
-	bridges.OnEpoch = func(key string, epoch time.Time) {
-		parts := strings.SplitN(key, "/", 2)
-		if len(parts) != 2 {
-			return
-		}
-		idx, err := strconv.Atoi(parts[1])
-		if err != nil {
-			return
-		}
-		engine.SetStreamEpoch(parts[0], idx, epoch)
-	}
-
 	// Set up WebRTC UDP mux so all ICE traffic goes through a single port.
 	// Non-fatal: the UDP port may be taken by another app (video conferencing
 	// tools grab ports in this range), and Wine fails all UDP binds because it
 	// doesn't implement the SIO_UDP_CONNRESET ioctl Go issues on UDP sockets.
 	// WebRTC still works via ICE over TCP on the shared mux listener.
-	udpListener, err := net.ListenPacket("udp", ":"+port)
-	if err != nil {
+	var udpListener net.PacketConn
+	if conn, err := net.ListenPacket("udp", ":"+port); err != nil {
 		slog.Warn("failed to listen UDP; WebRTC will fall back to TCP", "port", port, "error", err)
-		udpListener = nil
+	} else {
+		udpListener = conn
 	}
 
 	// Plugins are unpacked next to the world state, not in the system temp
@@ -1177,6 +1563,8 @@ func StartEngineServer(ctx context.Context, cfg EngineConfig) (*WorldServer, str
 	}
 	worldClient := pb.NewWorldServiceClient(grpcConn)
 	artifacts.Server = artifacts.NewArtifactServer(artLocal, worldClient)
+
+	engine.startHistory(cfg.HistoryLimit, cfg.LogRecords)
 
 	// Generate or load the node's TLS identity, then build a server TLS config.
 	// The mux listener uses it to terminate TLS on the shared port; clients are
@@ -1201,8 +1589,76 @@ func StartEngineServer(ctx context.Context, cfg EngineConfig) (*WorldServer, str
 		}
 	}
 
+	// The media server plays entities' streams to clients, as WebRTC
+	// sessions and over RTSP. It is a read-only client of this API; a
+	// session reads as the client that opened it, under stream policy.
+	mediaConn, err := builtin.BuiltinClientConn("mediaserver")
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to create media server client: %w", err)
+	}
+	mediaAPI := mediaserver.GRPCConn(pb.NewWorldServiceClient(mediaConn), pb.NewStreamServiceClient(mediaConn))
+	mediaAPI.History = mediaserver.GRPCHistory(pb.NewHistoryServiceClient(mediaConn))
+	// synced playback draws detections into the pictures the frame server
+	// decodes for the detectors anyway (NewAPIMux sets it up, before any
+	// session opens)
+	type authorizer = func(ctx context.Context, entity string, component pb.EntityComponent) error
+	pictures := func(authorize authorizer) func(ctx context.Context, entity string, component pb.EntityComponent) (func() (*mediaserver.Picture, error), error) {
+		return func(ctx context.Context, entity string, component pb.EntityComponent) (func() (*mediaserver.Picture, error), error) {
+			if engine.frames == nil {
+				return nil, fmt.Errorf("media service unavailable")
+			}
+			if authorize != nil {
+				if err := authorize(ctx, entity, component); err != nil {
+					return nil, err
+				}
+			}
+			return engine.frames.Pictures(ctx, entity, component)
+		}
+	}
+	analyzing := func(entity string, component pb.EntityComponent) bool {
+		return engine.frames != nil && engine.frames.Grabbing(entity, component)
+	}
+	sessions := &mediaserver.SessionServer{
+		Open: func(r *http.Request) (*mediaserver.Conn, error) {
+			authorize, err := engine.policyEval.StreamReadAuthorizer(r)
+			if err != nil {
+				return nil, err
+			}
+			if authorize == nil {
+				conn := *mediaAPI
+				conn.Pictures = pictures(nil)
+				conn.Analyzing = analyzing
+				return &conn, nil
+			}
+			// replaying a recorded topic needs the right to read it, as live
+			history := &mediaserver.HistoryConn{
+				Read: func(ctx context.Context, entity string, component pb.EntityComponent, from time.Time, keyframe bool, timeline pb.HistoryTimeline) (func() ([]*pb.RecordedSample, error), error) {
+					if err := authorize(ctx, entity, component); err != nil {
+						return nil, err
+					}
+					return mediaAPI.History.Read(ctx, entity, component, from, keyframe, timeline)
+				},
+			}
+			return &mediaserver.Conn{
+				GetEntity: mediaAPI.GetEntity,
+				Watch:     mediaAPI.Watch,
+				History:   history,
+				Pictures:  pictures(authorize),
+				Analyzing: analyzing,
+				Read: func(ctx context.Context, req *pb.OpenStream) (func() (*pb.StreamReadResponse, error), error) {
+					for _, sc := range req.GetRead() {
+						if err := authorize(ctx, sc.GetEntityId(), sc.GetComponent()); err != nil {
+							return nil, err
+						}
+					}
+					return mediaAPI.Read(ctx, req)
+				},
+			}, nil
+		},
+	}
+
 	// Create HTTP handler: API endpoints + frontend on "/"
-	mux := NewAPIMux(engine, promHandler, bridges, cfg.LogRing)
+	mux := NewAPIMux(engine, promHandler, sessions, cfg.LogRing)
 
 	webServer, err := view.NewWebServer()
 	if err != nil {
@@ -1211,10 +1667,10 @@ func StartEngineServer(ctx context.Context, cfg EngineConfig) (*WorldServer, str
 	mux.Handle("/", webServer)
 
 	corsHandler := cors.New(cors.Options{
-		AllowedOrigins: []string{"*"},
-		AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-		AllowedHeaders: []string{"*"},
-		ExposedHeaders: []string{"Content-Disposition"},
+		AllowOriginRequestFunc: corsOrigin(corsOriginsFromEnv()),
+		AllowedMethods:         []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		AllowedHeaders:         []string{"*"},
+		ExposedHeaders:         []string{"Content-Disposition"},
 	})
 
 	var protos http.Protocols
@@ -1235,20 +1691,14 @@ func StartEngineServer(ctx context.Context, cfg EngineConfig) (*WorldServer, str
 
 	// Protocol-multiplex: TLS, RTSP, HTTP, and ICE TCP share the same port.
 	muxLn := muxlistener.New(listener, tlsConfig)
-	bridges.SetupWebRTCMux(udpListener, muxLn.ICE())
+	webrtcAPI, err := mediaserver.NewWebRTCAPI(udpListener, muxLn.ICE())
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to set up WebRTC: %w", err)
+	}
+	sessions.API = webrtcAPI
 
-	// Start RTSP relay server on the RTSP sub-listener.
-	rtspServer := media.NewRTSPServer(
-		func(entityID string) []*pb.MediaStream {
-			e := engine.GetHead(entityID)
-			if e == nil || e.Camera == nil {
-				return nil
-			}
-			return e.Camera.Streams
-		},
-		bridges,
-		engine.policyEval.AllowMedia,
-	)
+	// Start the RTSP server on the RTSP sub-listener.
+	rtspServer := mediaserver.NewRTSPServer(mediaAPI, engine.policyEval.AllowMedia)
 	if err := rtspServer.Start(muxLn.RTSP()); err != nil {
 		return nil, "", fmt.Errorf("failed to start RTSP server: %v", err)
 	}
@@ -1281,7 +1731,10 @@ func StartEngineServer(ctx context.Context, cfg EngineConfig) (*WorldServer, str
 
 	// Serve HTTP on the HTTP sub-listener.
 	go func() {
-		if err := httpServer.Serve(&trackingListener{muxLn.HTTP()}); err != nil && err != http.ErrServerClosed {
+		err := httpServer.Serve(&trackingListener{muxLn.HTTP()})
+		// Shutdown closes the mux, and with it this listener, before the
+		// server is told to shut down.
+		if err != nil && err != http.ErrServerClosed && ctx.Err() == nil {
 			slog.Error("server error", "error", err)
 			os.Exit(1)
 		}
@@ -1297,13 +1750,11 @@ func StartEngineServer(ctx context.Context, cfg EngineConfig) (*WorldServer, str
 	// Start in-process server for builtin services
 	builtinServer := NewBuiltinServer(mux)
 	go func() {
-		if err := builtinServer.Serve(builtin.GetBuiltinListener()); err != nil && err != http.ErrServerClosed {
+		if err := builtinServer.Serve(builtinListener); err != nil && err != http.ErrServerClosed {
 			slog.Error("builtin server error", "error", err)
 			os.Exit(1)
 		}
 	}()
-
-	go mediaserver.WatchCameraStreams(ctx, bridges)
 
 	go func() {
 		<-ctx.Done()
@@ -1319,8 +1770,17 @@ func StartEngineServer(ctx context.Context, cfg EngineConfig) (*WorldServer, str
 
 // setEntity stores an entity in head and updates the headView.
 func (s *WorldServer) setEntity(id string, e *pb.Entity, lifetimes map[int32]meta.Component) {
+	_, existed := s.head[id]
 	s.head[id] = &entityState{entity: e, lifetimes: lifetimes}
 	s.headView[id] = e
+	// created while its streams are read (a reader came first, it expired,
+	// the world was reset): its producer is to see the readers. Not under
+	// the world lock, which publishing takes.
+	if !existed {
+		if h := s.streamsUp.Load(); h != nil && h.wants(id) {
+			go s.publishStreamAs(id, true)
+		}
+	}
 }
 
 // setEntityMetrics overwrites an entity's Metric component (clone + swap) and
@@ -1348,6 +1808,37 @@ func (s *WorldServer) setEntityMetricsLocked(id string, metrics []*pb.Metric) {
 	s.bus.Dirty(context.Background(), id, updated, pb.EntityChange_EntityChangeUpdated)
 }
 
+// setStream sets an entity's StreamComponent. It is the engine's own: not
+// persisted, never federated, and a pushed one is dropped.
+// It reports whether the entity is in head to take it.
+func (s *WorldServer) setStream(id string, sc *pb.StreamComponent) bool {
+	s.l.Lock()
+	defer s.l.Unlock()
+	es, ok := s.head[id]
+	if !ok {
+		return false
+	}
+	updated := proto.Clone(es.entity).(*pb.Entity)
+	updated.Stream = sc
+	es.entity = updated
+	s.headView[id] = updated
+	s.markStreamLocked(es)
+	// volatile: watchers (producers) see it, the history does not
+	s.bus.DirtyUnrecorded(context.Background(), id, updated, pb.EntityChange_EntityChangeUpdated)
+	return true
+}
+
+func (s *WorldServer) markStreamLocked(es *entityState) {
+	if es.entity.Stream == nil {
+		delete(es.lifetimes, streamNum)
+		return
+	}
+	if es.lifetimes == nil {
+		es.lifetimes = make(map[int32]meta.Component)
+	}
+	es.lifetimes[streamNum] = meta.Component{Generated: true, NoLifetime: true, WrittenAt: time.Now()}
+}
+
 // deleteEntity removes an entity from head and headView.
 func (s *WorldServer) deleteEntity(id string) {
 	delete(s.head, id)
@@ -1357,6 +1848,10 @@ func (s *WorldServer) deleteEntity(id string) {
 func (s *WorldServer) expireEntity(ctx context.Context, id string, es *entityState) {
 	deleteArtifactBlob(es.entity)
 	s.deleteEntity(id)
+	// what its streams retain goes with it
+	if h := s.streamsUp.Load(); h != nil {
+		h.forgetEntity(id)
+	}
 	s.bus.Dirty(ctx, id, es.entity, pb.EntityChange_EntityChangeExpired)
 }
 
@@ -1434,6 +1929,15 @@ func lifetimeTime(l *pb.Lifetime) time.Time {
 	return time.Time{}
 }
 
+// lifetimeStale extracts the stale time from a Lifetime. Zero: none stated,
+// current until until.
+func lifetimeStale(l *pb.Lifetime) time.Time {
+	if l != nil && l.Stale != nil && l.Stale.IsValid() {
+		return l.Stale.AsTime()
+	}
+	return time.Time{}
+}
+
 // lifetimeUntil extracts the until time from a Lifetime. Zero means no expiry.
 func lifetimeUntil(l *pb.Lifetime) time.Time {
 	if l != nil && l.Until != nil && l.Until.IsValid() {
@@ -1454,9 +1958,14 @@ func (s *WorldServer) initEntity(e *pb.Entity, noLifetime ...bool) {
 // provenance. prov carries the attribution fields (Builtin/Actor/OriginNode/
 // Reloaded); the lifetime and timing fields are filled in here.
 func (s *WorldServer) initEntityFrom(e *pb.Entity, prov meta.Component, noLifetime ...bool) {
+	s.setEntity(e.Id, e, componentMeta(e, prov, len(noLifetime) > 0 && noLifetime[0]))
+}
+
+// componentMeta is the lifetime metadata of each component of a new entity,
+// nil when it has none.
+func componentMeta(e *pb.Entity, prov meta.Component, nl bool) map[int32]meta.Component {
 	fresh := lifetimeTime(e.Lifetime)
 	until := lifetimeUntil(e.Lifetime)
-	nl := len(noLifetime) > 0 && noLifetime[0]
 	now := time.Now()
 
 	v := reflect.ValueOf(e).Elem()
@@ -1468,14 +1977,14 @@ func (s *WorldServer) initEntityFrom(e *pb.Entity, prov meta.Component, noLifeti
 		f := v.Field(fieldIdx)
 		if f.Kind() == reflect.Pointer && !f.IsNil() {
 			cm := prov
-			cm.Fresh, cm.Until, cm.NoLifetime, cm.WrittenAt = fresh, until, nl, now
+			cm.Fresh, cm.Until, cm.Stale, cm.NoLifetime, cm.WrittenAt = fresh, until, lifetimeStale(e.Lifetime), nl, now
 			cms[protoNum] = cm
 		}
 	}
 	if len(cms) == 0 {
-		cms = nil
+		return nil
 	}
-	s.setEntity(e.Id, e, cms)
+	return cms
 }
 
 // componentAccepted checks whether an incoming component should replace an existing one.
@@ -1517,7 +2026,7 @@ func componentAccepted(incomingFresh, incomingUntil time.Time, existing meta.Com
 // The returned time is the fresh stamped on every component the write
 // touched (the incoming fresh, or now when the write carried none): the
 // version this write produced, which its trace is derived from.
-func (s *WorldServer) mergeEntityComponents(entityID string, existing *entityState, incoming *pb.Entity, prov meta.Component) (*pb.Entity, bool, time.Time) {
+func mergeEntityComponents(entityID string, existing *entityState, incoming *pb.Entity, prov meta.Component) (*pb.Entity, bool, time.Time) {
 	merged := proto.Clone(existing.entity).(*pb.Entity)
 
 	now := time.Now()
@@ -1526,6 +2035,7 @@ func (s *WorldServer) mergeEntityComponents(entityID string, existing *entitySta
 		inFresh = now
 	}
 	inUntil := lifetimeUntil(incoming.Lifetime)
+	inStale := lifetimeStale(incoming.Lifetime)
 
 	srcV := reflect.ValueOf(incoming).Elem()
 	mergedV := reflect.ValueOf(merged).Elem()
@@ -1555,7 +2065,7 @@ func (s *WorldServer) mergeEntityComponents(entityID string, existing *entitySta
 			existing.lifetimes = make(map[int32]meta.Component)
 		}
 		cm := prov
-		cm.Fresh, cm.Until, cm.NoLifetime, cm.WrittenAt = inFresh, inUntil, lifetimeEmpty(incoming.Lifetime), now
+		cm.Fresh, cm.Until, cm.Stale, cm.NoLifetime, cm.WrittenAt = inFresh, inUntil, inStale, lifetimeEmpty(incoming.Lifetime), now
 		existing.lifetimes[protoNum] = cm
 		anyAccepted = true
 	}
@@ -1563,8 +2073,11 @@ func (s *WorldServer) mergeEntityComponents(entityID string, existing *entitySta
 	// Update entity-level Lifetime to reflect the largest span across all components.
 	// If no tracked (has-lifetime) components exist, preserve the existing Lifetime.
 	if anyAccepted {
-		var earliestFresh, latestFresh, latestUntil time.Time
+		var earliestFresh, latestFresh, latestUntil, latestStale time.Time
 		permanent := false
+		// the entity is stale once its last component is; a component without
+		// a stale time stays current until its until (forever if permanent)
+		neverStale := false
 		tracked := 0
 		for _, cm := range existing.lifetimes {
 			if cm.NoLifetime || cm.Generated {
@@ -1582,6 +2095,15 @@ func (s *WorldServer) mergeEntityComponents(entityID string, existing *entitySta
 			} else if cm.Until.After(latestUntil) {
 				latestUntil = cm.Until
 			}
+			stale := cm.Stale
+			if stale.IsZero() {
+				stale = cm.Until
+			}
+			if stale.IsZero() {
+				neverStale = true
+			} else if stale.After(latestStale) {
+				latestStale = stale
+			}
 		}
 		if tracked > 0 {
 			merged.Lifetime = &pb.Lifetime{
@@ -1591,6 +2113,19 @@ func (s *WorldServer) mergeEntityComponents(entityID string, existing *entitySta
 			if !permanent && !latestUntil.IsZero() {
 				merged.Lifetime.Until = timestamppb.New(latestUntil)
 			}
+			// only worth stating when it says more than until does
+			if !neverStale && !latestStale.IsZero() && (permanent || latestStale.Before(latestUntil)) {
+				merged.Lifetime.Stale = timestamppb.New(latestStale)
+			}
+		}
+		// Every accepted write is a new version of the entity: its fresh is
+		// at least the write's, also when the write's components have no
+		// lifetime of their own.
+		if merged.Lifetime == nil {
+			merged.Lifetime = &pb.Lifetime{}
+		}
+		if f := merged.Lifetime.GetFresh(); !f.IsValid() || f.AsTime().Before(inFresh) {
+			merged.Lifetime.Fresh = timestamppb.New(inFresh)
 		}
 	}
 

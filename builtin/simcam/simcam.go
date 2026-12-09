@@ -10,9 +10,9 @@
 // watching, as soon as something changes (capped at max_fps), in parallel
 // horizontal bands, and without allocating in steady state.
 //
-// Streams are served over MJPEG via the shared engine HTTP server under
-// /plugin/simcam/cam/<id>. The MediaTransformer rewrites the published URL
-// to the standard /media/image/... proxy path for consumers.
+// Every rendered frame is written to the camera entity as an image sample
+// (see stream.go): that is how viewers find it. Someone reading the image
+// component counts as watching.
 package simcam
 
 import (

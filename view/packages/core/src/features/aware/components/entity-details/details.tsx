@@ -1,4 +1,5 @@
 import { Badge } from "@hydris/ui/badge";
+import { toast } from "@hydris/ui/lib/sonner";
 import { useThemeColors } from "@hydris/ui/lib/theme";
 import { MiddleTruncateText } from "@hydris/ui/middle-truncate-text";
 import { Tab, Tabs } from "@hydris/ui/tabs";
@@ -15,9 +16,9 @@ import {
   getTrackStatus,
   type TrackStatus,
 } from "../../../../lib/api/use-track-utils";
-import { toast } from "../../../../lib/sonner";
 import { useUrlParams } from "../../../../lib/use-url-params";
 import { useTabStore } from "../../store/tab-store";
+import { detailTabNames } from "../../utils/detail-tabs";
 import { ComponentsTab } from "./components-tab";
 import { InfoTab } from "./info-tab";
 import { LocationTab } from "./location-tab";
@@ -33,7 +34,9 @@ const EntityDetailsContext = createContext<EntityDetailsContextValue | null>(nul
 
 function useEntityDetails() {
   const context = useContext(EntityDetailsContext);
+
   if (!context) throw new Error("EntityDetails components must be used within EntityDetails.Root");
+
   return context;
 }
 
@@ -105,12 +108,15 @@ function DetailTabs() {
   const storedTab = useTabStore((s) => s.initialTab);
   const clearInitialTab = useTabStore((s) => s.clearInitialTab);
 
-  const hasLocationTab = !!(entity.bearing || entity.geo?.covariance);
-  const hasInfoTab = !!(entity.symbol || entity.lifetime);
+  const tabNames = detailTabNames(entity);
+  const hasLocationTab = tabNames.includes("location");
+  const hasInfoTab = tabNames.includes("info");
 
   const initialTab = params.tab ?? storedTab ?? "overview";
+
   const [activeTab, setActiveTab] = useState(() => {
     useTabStore.setState({ activeDetailTab: initialTab });
+
     return initialTab;
   });
 
@@ -125,6 +131,7 @@ function DetailTabs() {
       ...(hasInfoTab ? ["info"] : []),
       "components",
     ];
+
     if (params.tab && !availableTabs.includes(params.tab)) {
       toast.error(`Tab "${params.tab}" not available for this entity`);
     }

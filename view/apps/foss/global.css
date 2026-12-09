@@ -112,6 +112,20 @@ body,
   flex: 1;
 }
 
+/* pin the icon to the title line, centred on its 19.5px line box, so it stays put when the text wraps */
+[data-sonner-toast][data-styled="true"] [data-icon] {
+  align-self: flex-start;
+  margin-top: 1.75px;
+}
+
+[data-sonner-toast][data-styled="true"] [data-content]:has(~ [data-button]) {
+  margin-bottom: 6px;
+}
+
+[data-sonner-toast][data-styled="true"] [data-title] {
+  font-weight: 600 !important;
+}
+
 [data-sonner-toast][data-styled="true"] [data-button] {
   width: 100% !important;
   height: 36px !important;

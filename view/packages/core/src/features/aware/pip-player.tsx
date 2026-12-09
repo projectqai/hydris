@@ -1,29 +1,34 @@
 import { FloatingWindow } from "@hydris/ui/floating-window";
 import { useThemeColors } from "@hydris/ui/lib/theme";
 import { PANEL_TOP_OFFSET } from "@hydris/ui/panels";
-import { Activity, GripHorizontal, X } from "lucide-react-native";
+import { GripHorizontal, X } from "lucide-react-native";
 import { useEffect, useRef } from "react";
 import { Pressable, Text, useWindowDimensions, View } from "react-native";
 
 import { CameraPanOverlay } from "./components/video-stream/camera-pan-overlay";
-import type { VideoProtocol } from "./components/video-stream/types";
 import { VideoStream } from "./components/video-stream/video-stream";
 import { getInitialPosition, updateLastWindowPosition, usePIPContext } from "./pip-context";
 import { useEntityStore } from "./store/entity-store";
 
 function PIPContent({
   entityId,
-  url,
-  protocol,
+  streamEntityId,
+  component,
 }: {
   entityId: string;
-  url: string;
-  protocol: VideoProtocol;
+  streamEntityId: string;
+  component: string;
 }) {
   const entity = useEntityStore((s) => s.entities.get(entityId));
+
   return (
     <CameraPanOverlay camera={entity}>
-      <VideoStream url={url} protocol={protocol} objectFit="contain" cameraEntityId={entityId} />
+      <VideoStream
+        entityId={streamEntityId}
+        component={component}
+        objectFit="contain"
+        cameraEntityId={entityId}
+      />
     </CameraPanOverlay>
   );
 }
@@ -40,6 +45,7 @@ export function PIPPlayer({ minTop = PANEL_TOP_OFFSET - 12 }: PIPPlayerProps) {
 
   const getWindowPosition = (windowId: string): { x: number; y: number } => {
     const cache = positionsCacheRef.current;
+
     if (!cache.has(windowId)) {
       const pos = getInitialPosition(screenWidth, screenHeight, minTop);
       cache.set(windowId, pos);
@@ -50,11 +56,14 @@ export function PIPPlayer({ minTop = PANEL_TOP_OFFSET - 12 }: PIPPlayerProps) {
 
   useEffect(() => {
     const cache = positionsCacheRef.current;
+
     if (windows.length === 0) {
       cache.clear();
+
       return;
     }
     const windowIds = new Set(windows.map((w) => w.id));
+
     for (const id of cache.keys()) {
       if (!windowIds.has(id)) {
         cache.delete(id);
@@ -82,14 +91,14 @@ export function PIPPlayer({ minTop = PANEL_TOP_OFFSET - 12 }: PIPPlayerProps) {
                 <Text className="font-sans-medium text-foreground/90 text-xs" numberOfLines={1}>
                   {window.entityName}
                 </Text>
-                {window.cameraLabel && window.cameraLabel !== window.entityName && (
+                {window.cameraLabel && window.cameraLabel !== window.entityName ? (
                   <>
                     <Text className="text-foreground/75 text-11 font-mono">·</Text>
                     <Text className="text-foreground/75 text-11 font-mono" numberOfLines={1}>
                       {window.cameraLabel}
                     </Text>
                   </>
-                )}
+                ) : null}
               </View>
               <Pressable
                 onPress={() => closePIP(window.id)}
@@ -105,18 +114,12 @@ export function PIPPlayer({ minTop = PANEL_TOP_OFFSET - 12 }: PIPPlayerProps) {
           content={
             <PIPContent
               entityId={window.entityId}
-              url={window.cameraUrl}
-              protocol={window.cameraProtocol}
+              streamEntityId={window.streamEntityId}
+              component={window.component}
             />
           }
           footer={
-            <View className="border-surface-overlay/10 bg-surface-overlay/5 flex-row items-center justify-between border-t px-4 py-2">
-              <View className="flex-row items-center gap-1.5">
-                <Activity size={10} color={t.activeGreen} strokeWidth={2} />
-                <Text className="text-9 font-mono" style={{ color: t.activeGreen }}>
-                  LIVE
-                </Text>
-              </View>
+            <View className="border-surface-overlay/10 bg-surface-overlay/5 flex-row items-center justify-end border-t px-4 py-2">
               <Text className="text-foreground/75 text-9 font-mono" numberOfLines={1}>
                 {window.entityId}
               </Text>

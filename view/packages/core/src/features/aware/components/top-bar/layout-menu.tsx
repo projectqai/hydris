@@ -1,15 +1,14 @@
-"use no memo";
-
 import { ControlButton } from "@hydris/ui/controls";
 import { useThemeColors } from "@hydris/ui/lib/theme";
 import { cn } from "@hydris/ui/lib/utils";
 import { Tag } from "@hydris/ui/tag";
 import { ChevronDown, Columns3Cog, PanelsTopLeft } from "lucide-react-native";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import Animated, { FadeIn, FadeOut } from "react-native-reanimated";
 
 import { Z } from "../../constants";
+import { useMapMenuEscape } from "../../hooks/map-menu-escape";
 import { PRESET_KEYBINDS, PRESETS } from "../../presets";
 
 export function LayoutMenu({
@@ -24,6 +23,9 @@ export function LayoutMenu({
   const t = useThemeColors();
   const [open, setOpen] = useState(false);
   const activePreset = PRESETS.find((p) => p.id === activePresetId);
+  const close = useCallback(() => setOpen(false), []);
+
+  useMapMenuEscape(open, close);
 
   const handleSelect = (id: string) => {
     onSelect(id);
@@ -37,17 +39,10 @@ export function LayoutMenu({
 
   useEffect(() => {
     if (!open || Platform.OS !== "web") return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    const onClick = () => setOpen(false);
-    document.addEventListener("keydown", onKey);
-    document.addEventListener("pointerdown", onClick);
-    return () => {
-      document.removeEventListener("keydown", onKey);
-      document.removeEventListener("pointerdown", onClick);
-    };
-  }, [open]);
+    document.addEventListener("pointerdown", close);
+
+    return () => document.removeEventListener("pointerdown", close);
+  }, [open, close]);
 
   return (
     <View className="relative" style={{ zIndex: Z.TOPBAR }}>

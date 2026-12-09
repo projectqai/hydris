@@ -15,6 +15,7 @@
   "devDependencies": {
     "@hydris/eslint-config": "workspace:*",
     "@hydris/typescript-config": "workspace:*",
+    "@types/react": "catalog:",
     "eslint": "catalog:",
     "expo-module-scripts": "catalog:",
     "typescript": "catalog:"

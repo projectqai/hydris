@@ -34,7 +34,7 @@ const meta = {
   tags: ["!autodocs"],
   argTypes: { dispatch: { control: false } },
   args: { dispatch: fn() },
-  beforeEach: () => seedEntities(devicesWithoutService, { isConnected: true }),
+  beforeEach: () => seedEntities(devicesWithoutService, { stream: { kind: "connected" } }),
   decorators: [paletteView()],
 } satisfies Meta<typeof DevicesWithoutServiceView>;
 
@@ -96,7 +96,7 @@ export const EveryDeviceHasAService: Story = {
   play: async ({ canvas }) => {
     await expect(canvas.getByText("Zulu mast")).toBeVisible();
 
-    seedEntities([], { isConnected: true });
+    seedEntities([], { stream: { kind: "connected" } });
     await expect(await canvas.findByText("No devices without a service")).toBeVisible();
     await expect(canvas.getByText("Devices whose service is missing appear here")).toBeVisible();
   },

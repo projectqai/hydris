@@ -1,37 +1,42 @@
-"use no memo";
-
 import type { JsonObject } from "@bufbuild/protobuf";
 import { ControlButton } from "@hydris/ui/controls";
+import { Empty, EmptyTitle } from "@hydris/ui/empty-state";
+import { toast } from "@hydris/ui/lib/sonner";
 import { useThemeColors } from "@hydris/ui/lib/theme";
-import { formatMinutesSeconds } from "@hydris/ui/lib/utils";
+import { fmtClock } from "@hydris/ui/lib/time-format";
+import { cn, formatMinutesSeconds } from "@hydris/ui/lib/utils";
 import { RadioGroup, RadioGroupItem } from "@hydris/ui/radio-group";
+import { ScrollArea } from "@hydris/ui/scroll-area";
 import { ScrollShadow } from "@hydris/ui/scroll-shadow";
 import { SegmentedControl } from "@hydris/ui/segmented-control";
 import type { DeviceClassOption, Entity } from "@projectqai/proto/world";
 import { MapPin, Plus, Server, Timer, Trash2, X } from "lucide-react-native";
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import { ScrollView, Text, View } from "react-native";
+import { Text, View } from "react-native";
 
+import { errorMessage } from "../../../../lib/api/error-message";
 import { useEntityMutation } from "../../../../lib/api/use-entity-mutation";
 import {
   getConfigurableLabel,
   getDeviceName,
   getEntityName,
   isRepositionable,
+  type Timestamp,
 } from "../../../../lib/api/use-track-utils";
-import { toast } from "../../../../lib/sonner";
-import { useNowUntil } from "../../../../lib/use-now-until";
+import { useNowSince } from "../../../../lib/use-now-since";
+import { secondsLeft, useNowUntil } from "../../../../lib/use-now-until";
 import { useOwnState } from "../../../mission/use-mission-state";
 import { useConfigHandshake } from "../../hooks/use-config-handshake";
 import { useEntityDelete } from "../../hooks/use-entity-delete";
 import { useOwnTaskables } from "../../hooks/use-entity-taskables";
 import { usePlacement } from "../../placement-context";
-import { useEntityStore } from "../../store/entity-store";
+import { getLiveEntity, useEntityStore, useLiveEntity } from "../../store/entity-store";
+import { useHistoryStore } from "../../store/history-store";
 import { formatRelativeTime, getSharedTimestamp } from "../../utils/format-metrics";
 import { ActionsSection } from "../entity-details/actions-section";
 import { EntityHeader } from "../entity-header";
 import { ErrorNotice } from "../error-notice";
-import { hasSchemaFields, SchemaForm } from "../schema-form";
+import { hasSchemaFields, SchemaForm, SchemaFormActions, SchemaFormFields } from "../schema-form";
 import { WaitingForApply } from "../waiting-for-apply";
 import type { DataTab } from "./data-tabs";
 import { DataTabContent, getDataTabs } from "./data-tabs";
@@ -48,59 +53,134 @@ export function FormScroll({
 }) {
   return (
     <ScrollShadow size="sm" className="flex-1">
-      <ScrollView
+      <ScrollArea
         className="flex-1"
         contentContainerClassName={contentContainerClassName}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
       >
         {children}
-      </ScrollView>
+      </ScrollArea>
     </ScrollShadow>
   );
 }
 
 function useCooldownRemaining(until: number | undefined): string | null {
   const now = useNowUntil(until);
-  const remaining = until ? Math.max(0, Math.ceil((until - now) / 1000)) : 0;
+  const remaining = until ? secondsLeft(until, now) : 0;
 
   if (!until || remaining <= 0) return null;
 
   return formatMinutesSeconds(remaining);
 }
 
-export function ConfigurableSection({ entity }: { entity: Entity }) {
+export function ConfigurableSection({
+  entity,
+  header,
+  pinActions = false,
+}: {
+  entity: Entity;
+  header?: ReactNode;
+  pinActions?: boolean;
+}) {
   const taskables = useOwnTaskables(entity.id);
+  const historyAt = useEntityStore((s) => s.historyAt);
+
+  const top = (
+    <>
+      {header}
+      <ActionsSection entityId={entity.id} taskables={taskables} className="px-4 pt-2" />
+    </>
+  );
+
+  if (historyAt !== null) {
+    return (
+      <FormScroll>
+        {top}
+        <RecordedConfig entity={entity} at={historyAt} />
+      </FormScroll>
+    );
+  }
+
+  return <LiveConfigForm entity={entity} top={top} pinActions={pinActions} />;
+}
+
+// The past is read only. Editing happens on the live device.
+function RecordedConfig({ entity, at }: { entity: Entity; at: number }) {
+  const isLive = useLiveEntity(entity.id) !== undefined;
+  // a reconnect empties the live world until its snapshot refills it
+  const liveWorldKnown = useEntityStore((s) => s.stream.kind !== "connecting");
+  const configurable = entity.configurable;
 
   return (
-    <>
-      <ActionsSection entityId={entity.id} taskables={taskables} className="px-4 pt-2" />
-      <ConfigurableForm entity={entity} />
-    </>
+    <View className="py-2">
+      <View className="gap-1 px-4 pt-2">
+        <Text className="text-muted-foreground font-mono text-xs">{`Recorded at ${fmtClock(at)}`}</Text>
+        {isLive && (
+          <ControlButton
+            onPress={() => useHistoryStore.getState().goLive()}
+            label="Go live to edit"
+            size="lg"
+            fullWidth
+            labelClassName="font-mono text-xs font-semibold uppercase"
+            accessibilityLabel="Go live to edit"
+          />
+        )}
+        {!isLive && liveWorldKnown && (
+          <Text className="text-muted-foreground font-sans text-sm">Not in the live world</Text>
+        )}
+      </View>
+      {configurable?.schema && hasSchemaFields(configurable.schema) ? (
+        <SchemaForm
+          schema={configurable.schema}
+          value={entity.config?.value ?? configurable.value}
+          disabled
+        >
+          <SchemaFormFields />
+        </SchemaForm>
+      ) : (
+        <Empty variant="small">
+          <EmptyTitle>{NO_SCHEMA}</EmptyTitle>
+        </Empty>
+      )}
+    </View>
   );
 }
 
-function ConfigurableForm({ entity }: { entity: Entity }) {
-  const { pushDeviceConfig, removeDeviceConfig, isPending } = useEntityMutation();
-  const liveEntity = useEntityStore((s) => s.entities.get(entity.id));
+function LiveConfigForm({
+  entity,
+  top,
+  pinActions,
+}: {
+  entity: Entity;
+  top: ReactNode;
+  pinActions: boolean;
+}) {
+  const { pushDeviceConfig, removeDeviceConfig, isPending: mutationPending } = useEntityMutation();
+  const liveEntity = useLiveEntity(entity.id);
   const configurable = liveEntity?.configurable;
   const handshake = useConfigHandshake(configurable);
+
   const cooldownUntil =
     typeof configurable?.value?.cooldownUntil === "number"
       ? configurable.value.cooldownUntil
       : undefined;
+
   const cooldownLabel = useCooldownRemaining(cooldownUntil);
 
   if (!configurable?.schema || !hasSchemaFields(configurable.schema)) {
     return (
-      <View className="items-center justify-center gap-2 px-4 py-6">
-        <Text className="text-muted-foreground font-sans text-sm">{NO_SCHEMA}</Text>
-      </View>
+      <FormScroll>
+        {top}
+        <Empty variant="small">
+          <EmptyTitle>{NO_SCHEMA}</EmptyTitle>
+        </Empty>
+      </FormScroll>
     );
   }
 
   const configValue = liveEntity?.config?.value ?? configurable.value;
-  const awaitingHandshake = handshake.awaiting;
+  const busy = handshake.busy || mutationPending;
   const isCooldownActive = configurable.value?.cooldown === true;
   const isOrphaned = !liveEntity?.device;
 
@@ -112,50 +192,73 @@ function ConfigurableForm({ entity }: { entity: Entity }) {
 
   const handleRemove = async () => {
     if (!liveEntity) return;
+
     try {
       await removeDeviceConfig(liveEntity);
       toast.success("Configuration removed");
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Remove failed");
+      toast.error(errorMessage(err) || "Remove failed");
     }
   };
 
+  const waiting = (
+    <WaitingForApply
+      overdue={handshake.overdue}
+      configurable={configurable}
+      className={cn("justify-center", !pinActions && "mt-3")}
+    />
+  );
+
+  const actions = (
+    <SchemaFormActions
+      onSubmit={handleSubmit}
+      onRemove={handleRemove}
+      isPending={busy}
+      isConfigured={!!liveEntity?.config}
+      layout={pinActions ? "row" : "stack"}
+    />
+  );
+
   return (
-    <View className="py-2">
-      <SchemaForm
-        schema={configurable.schema}
-        value={configValue}
-        onSubmit={handleSubmit}
-        onRemove={handleRemove}
-        isPending={isPending || awaitingHandshake}
-        isConfigured={!!liveEntity?.config}
-        disabled={isOrphaned}
-        extraActions={
-          isCooldownActive ? (
+    <SchemaForm
+      schema={configurable.schema}
+      value={configValue}
+      disabled={isOrphaned}
+      className="flex-1 p-0"
+    >
+      <FormScroll>
+        {top}
+        <View className="px-4 py-4">
+          <SchemaFormFields />
+          {isCooldownActive && (
             <ControlButton
-              onPress={() => handleSubmit({ ...((configValue ?? {}) as object), cooldown: false })}
+              onPress={() => handleSubmit({ ...configValue, cooldown: false })}
               icon={Timer}
               label={cooldownLabel ? `Abort cooldown (${cooldownLabel})` : "Abort cooldown"}
               hoverVariant="destructive"
-              disabled={isPending || awaitingHandshake || isOrphaned}
-              loading={isPending || awaitingHandshake}
+              disabled={busy || isOrphaned}
+              loading={busy}
               size="lg"
               fullWidth
               labelClassName="font-mono text-xs font-semibold uppercase"
               className="mt-3"
               accessibilityLabel="Abort cooldown"
             />
-          ) : undefined
-        }
-        submitStatus={
-          <WaitingForApply
-            overdue={handshake.overdue}
-            configurable={configurable}
-            className="mt-3 justify-center"
-          />
-        }
-      />
-    </View>
+          )}
+          {!pinActions && waiting}
+          {!pinActions && actions}
+        </View>
+      </FormScroll>
+      {pinActions && (
+        <>
+          <View className="bg-surface-overlay/6 h-px" />
+          <View className="gap-3 px-4 py-3">
+            {waiting}
+            {actions}
+          </View>
+        </>
+      )}
+    </SchemaForm>
   );
 }
 
@@ -174,12 +277,13 @@ function ConfigEntityHeader({
   onAddPress?: () => void;
   onDeletePress?: () => void;
   onPositionPress?: () => void;
-  metricsTimestamp?: string;
+  metricsTimestamp: Timestamp | null;
 }) {
   const name = classLabel ? getDeviceName(entity) : getEntityName(entity);
   const subtitle = classLabel && classLabel !== name ? classLabel : entity.id;
   const AddIcon = isAddMode ? X : Plus;
   const own = useOwnState(entity);
+  const now = useNowSince(metricsTimestamp);
 
   return (
     <>
@@ -187,7 +291,7 @@ function ConfigEntityHeader({
         entity={entity}
         title={name}
         subtitle={subtitle}
-        timestamp={metricsTimestamp}
+        timestamp={metricsTimestamp ? formatRelativeTime(metricsTimestamp, now) : undefined}
         className="px-5 py-4"
       >
         {onPositionPress && (
@@ -242,12 +346,13 @@ export function AddDeviceView({
 
   const handleCreate = async () => {
     const opt = options.find((o) => o.class === selected) ?? options[0]!;
+
     try {
       const newId = await createDevice(parentId, opt.class);
       toast.success(`Created ${opt.label || opt.class}`);
       onCreated(newId);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to create device");
+      toast.error(errorMessage(err) || "Failed to create device");
     }
   };
 
@@ -293,21 +398,28 @@ export function ConfigPanel({
   selection,
   onCreated,
   defaultAddMode = false,
+  pinActions = false,
 }: {
   selection: ConfigSelection;
   onCreated?: (entityId: string) => void;
   defaultAddMode?: boolean;
+  pinActions?: boolean;
 }) {
   const t = useThemeColors();
   const entityId = selection?.entityId ?? null;
   const entity = useEntityStore((s) => (entityId ? s.entities.get(entityId) : undefined));
+
+  const liveButNotRecorded = useEntityStore(
+    (s) => s.historyAt !== null && !!entityId && getLiveEntity(entityId) !== undefined,
+  );
+
   const { enterPlacement, canPlace } = usePlacement();
   const [isAddMode, setIsAddMode] = useState(defaultAddMode);
   const [panelTab, setPanelTab] = useState<"config" | DataTab>("config");
   const { request: requestDelete, dialog: deleteDialog } = useEntityDelete();
 
-  // exit add mode when selection changes
   const prevEntityId = useRef(entityId);
+
   useEffect(() => {
     if (entityId !== prevEntityId.current) {
       setIsAddMode(false);
@@ -316,6 +428,7 @@ export function ConfigPanel({
   }, [entityId]);
 
   const isChildDevice = !!entity?.device?.parent;
+
   const handleDeletePress =
     isChildDevice && entity ? () => requestDelete(entity, "Delete device") : undefined;
 
@@ -333,7 +446,9 @@ export function ConfigPanel({
   if (!entity) {
     return (
       <View className="flex-1 items-center justify-center gap-3 px-6">
-        <Text className="text-muted-foreground font-sans text-sm">Entity no longer available</Text>
+        <Text className="text-muted-foreground font-sans text-sm">
+          {liveButNotRecorded ? "Not in this recorded instant" : "Entity no longer available"}
+        </Text>
       </View>
     );
   }
@@ -341,11 +456,12 @@ export function ConfigPanel({
   const deviceClasses = entity.configurable?.supportedDeviceClasses ?? [];
   const entityName = getEntityName(entity);
   const cfgLabel = getConfigurableLabel(entity);
+
   const hasSchema =
     entity.configurable?.schema && Object.keys(entity.configurable.schema).length > 0;
+
   const metrics = entity.metric?.metrics ?? [];
   const sharedTs = getSharedTimestamp(metrics);
-  const metricsTimestamp = sharedTs ? formatRelativeTime(sharedTs) : undefined;
 
   const handleAddPress = () => setIsAddMode((v) => !v);
 
@@ -363,13 +479,6 @@ export function ConfigPanel({
 
   const activeTab = tabs.some((t) => t.id === panelTab) ? panelTab : (tabs[0]?.id ?? "config");
 
-  const renderTabContent = () =>
-    activeTab === "config" ? (
-      <ConfigurableSection key={entity.id} entity={entity} />
-    ) : (
-      <DataTabContent tab={activeTab} entity={entity} sharedTimestamp={sharedTs} />
-    );
-
   const header = (
     <View key="header">
       <ConfigEntityHeader
@@ -381,47 +490,60 @@ export function ConfigPanel({
         onPositionPress={
           isRepositionable(entity) && canPlace ? () => enterPlacement(entity) : undefined
         }
-        metricsTimestamp={metricsTimestamp}
+        metricsTimestamp={sharedTs}
       />
       <View className="bg-surface-overlay/6 h-px" />
     </View>
   );
 
-  let scrollChildren: ReactNode[];
+  const top = [
+    header,
+    tabs.length > 1 && (
+      <SegmentedControl key="tabs" tabs={tabs} activeTab={activeTab} onTabChange={setPanelTab} />
+    ),
+  ];
+
+  let body: ReactNode;
 
   if (showAddMode) {
-    scrollChildren = [
-      header,
-      <AddDeviceView
-        key="body"
-        parentName={entityName}
-        parentId={entity.id}
-        options={deviceClasses}
-        onCreated={handleCreated}
-      />,
-    ];
+    body = (
+      <FormScroll>
+        {header}
+        <AddDeviceView
+          parentName={entityName}
+          parentId={entity.id}
+          options={deviceClasses}
+          onCreated={handleCreated}
+        />
+      </FormScroll>
+    );
   } else if (tabs.length === 0) {
-    scrollChildren = [
-      header,
-      <View key="body" className="items-center justify-center gap-2 px-4 py-8">
-        <Text className="text-muted-foreground font-sans text-sm">
-          Select a configurable from the sidebar
-        </Text>
-      </View>,
-    ];
-  } else if (tabs.length === 1) {
-    scrollChildren = [header, <View key="body">{renderTabContent()}</View>];
+    body = (
+      <FormScroll>
+        {header}
+        <View className="items-center justify-center gap-2 px-4 py-8">
+          <Text className="text-muted-foreground font-sans text-sm">
+            Select a configurable from the sidebar
+          </Text>
+        </View>
+      </FormScroll>
+    );
+  } else if (activeTab === "config") {
+    body = (
+      <ConfigurableSection key={entity.id} entity={entity} header={top} pinActions={pinActions} />
+    );
   } else {
-    scrollChildren = [
-      header,
-      <SegmentedControl key="tabs" tabs={tabs} activeTab={activeTab} onTabChange={setPanelTab} />,
-      <View key="body">{renderTabContent()}</View>,
-    ];
+    body = (
+      <FormScroll>
+        {top}
+        <DataTabContent tab={activeTab} entity={entity} sharedTimestamp={sharedTs} />
+      </FormScroll>
+    );
   }
 
   return (
     <View className="flex-1">
-      <FormScroll>{scrollChildren}</FormScroll>
+      {body}
       {deleteDialog}
     </View>
   );

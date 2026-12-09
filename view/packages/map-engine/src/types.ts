@@ -18,6 +18,8 @@ export interface CircleSector<T = string> {
   end: number;
 }
 
+export type MapInset = { x: number; y: number; width: number; height: number };
+
 export type GeoPosition = {
   lat: number;
   lng: number;
@@ -101,6 +103,12 @@ export type EntityData = {
   pathKind?: EditKind;
   pathRings?: number;
   pathRadiusM?: number;
+};
+
+export type EntityLookup = {
+  get: (id: string) => EntityData | undefined;
+  has: (id: string) => boolean;
+  values: () => Iterable<EntityData>;
 };
 
 export type BaseLayer = "dark" | "satellite" | "street";

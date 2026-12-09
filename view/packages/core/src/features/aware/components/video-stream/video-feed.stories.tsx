@@ -1,27 +1,28 @@
-import { create } from "@bufbuild/protobuf";
-import { MediaStreamSchema } from "@projectqai/proto/world";
 import type { Meta, StoryObj } from "@storybook/react-native-web-vite";
 import { View } from "react-native";
 import { expect, fn, waitFor } from "storybook/test";
 
-import { webrtc } from "../../../../storybook/entities";
 import { cameraInPane, coreProviders } from "../../../../storybook/providers";
 import { VideoFeed } from "./video-feed";
-
-const mainStream = create(MediaStreamSchema, webrtc("Main", "/whep/simcam-3"));
 
 const meta = {
   title: "Core/Aware/Video stream/VideoFeed",
   component: VideoFeed,
   tags: ["!autodocs"],
-  args: { entityId: "simcam-3", stream: mainStream, index: 0, objectFit: "contain", enabled: true },
+  args: {
+    entityId: "simcam-3",
+    component: "video_frame",
+    objectFit: "contain",
+    enabled: true,
+    // the caller gives the feed its size
+    className: "aspect-video",
+  },
   argTypes: {
-    stream: { control: false },
     objectFit: { control: "inline-radio", options: ["contain", "cover"] },
   },
   decorators: [
     (Story) => (
-      <View className="aspect-video w-80">
+      <View className="w-80">
         <Story />
       </View>
     ),
@@ -36,6 +37,14 @@ type Story = StoryObj<typeof meta>;
 export const Default: Story = {
   play: async ({ canvas }) => {
     await expect(await canvas.findByText("Connecting…")).toBeVisible();
+  },
+};
+
+export const NoStream: Story = {
+  args: { component: undefined },
+  play: async ({ canvas }) => {
+    await expect(canvas.getByText("No stream")).toBeVisible();
+    await expect(canvas.queryByRole("button", { name: "Retry connection" })).toBeNull();
   },
 };
 

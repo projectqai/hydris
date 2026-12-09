@@ -3,38 +3,19 @@ import { useShallow } from "zustand/react/shallow";
 
 import { useEntityStore } from "../aware/store/entity-store";
 import { getDevicesBelow, getRootId } from "./device-tree";
-import type {
-  DeviceGroups,
-  MissingServiceDevices,
-  Service,
-  ServiceGroup,
-  SourceKind,
-} from "./sources";
+import type { MissingServiceDevices, Service, ServiceGroup, SourceKind } from "./sources";
 import {
+  createDeviceGroupsSelector,
   declares,
   getOtherServices,
   getReportedSourceKinds,
   getSourceServices,
-  groupDevices,
   PLUGIN_DEVICE_CLASS,
 } from "./sources";
 
 const NO_DEVICES: Entity[] = [];
 
-const groupsByUpdate = new WeakMap<object, DeviceGroups>();
-
-// the entities map is mutated in place, so the store state object is what changes with each update
-export function selectDeviceGroups(state: { entities: Map<string, Entity> }): DeviceGroups {
-  const cached = groupsByUpdate.get(state);
-
-  if (cached) return cached;
-
-  const groups = groupDevices(state.entities);
-
-  groupsByUpdate.set(state, groups);
-
-  return groups;
-}
+export const selectDeviceGroups = createDeviceGroupsSelector();
 
 export function useSourceServices(
   kind: SourceKind,

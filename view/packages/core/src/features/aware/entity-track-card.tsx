@@ -1,6 +1,6 @@
 import { geodesicDistance } from "@hydris/map-engine/utils/geodesy";
 import { Badge } from "@hydris/ui/badge";
-import { useThemeColors } from "@hydris/ui/lib/theme";
+import { useActiveColorScheme, useThemeColors } from "@hydris/ui/lib/theme";
 import { cn } from "@hydris/ui/lib/utils";
 import { MiddleTruncateText } from "@hydris/ui/middle-truncate-text";
 import type { Entity } from "@projectqai/proto/world";
@@ -19,7 +19,6 @@ import {
   Wifi,
   Zap,
 } from "lucide-react-native";
-import { useColorScheme } from "nativewind";
 import type { ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 
@@ -56,8 +55,7 @@ type CardRootProps = {
 
 function CardRoot({ isSelected, onPress, children }: CardRootProps) {
   const t = useThemeColors();
-  const { colorScheme } = useColorScheme();
-  const isLight = colorScheme === "light";
+  const isLight = useActiveColorScheme() === "light";
 
   return (
     <Pressable
@@ -116,6 +114,7 @@ type DataItemProps = {
 
 function DataItem({ icon: Icon, value }: DataItemProps) {
   const t = useThemeColors();
+
   return (
     <View className="flex-row items-center gap-1">
       <Icon size={11} color={t.iconSubtle} strokeWidth={1.5} />
@@ -126,6 +125,7 @@ function DataItem({ icon: Icon, value }: DataItemProps) {
 
 function SourceItem({ icon: Icon, value }: { icon: typeof Radio; value: string }) {
   const t = useThemeColors();
+
   return (
     <View className="min-w-0 shrink flex-row items-center gap-1">
       <View className="shrink-0">
@@ -154,6 +154,7 @@ function StatusItem({ entity }: { entity: Entity }) {
   const { icon: Icon, colorKey } = STATE_VISUAL[state.variant];
   const color = t[colorKey];
   const isCalm = colorKey === "iconMuted";
+
   return (
     <View className="flex-row items-center gap-1">
       <Icon size={11} color={color} strokeWidth={1.5} />
@@ -171,6 +172,7 @@ function ReadinessBlockerItem({ entity, gate }: { entity: Entity; gate: Readines
   const t = useThemeColors();
   const Icon = gate.key === "link" ? Wifi : MapPin;
   const color = t[READINESS_VISUAL[gate.status].colorKey];
+
   return (
     <View className="flex-row items-center gap-1">
       <Icon size={11} color={color} strokeWidth={1.5} />
@@ -231,7 +233,7 @@ export function EntityCard({ entity, isSelected, onPress }: EntityCardProps) {
         {speed !== undefined && <DataItem icon={Zap} value={`${speed.toFixed(0)} m/s`} />}
       </CardRow>
       <CardRow>
-        {source && <SourceItem icon={Radio} value={source} />}
+        {source ? <SourceItem icon={Radio} value={source} /> : null}
         {time && <DataItem icon={Clock} value={time} />}
       </CardRow>
     </CardRoot>

@@ -7,7 +7,10 @@ android/hydris-go.aar
 android/aar/build/
 hal/android/build/
 /hydris
+/desktop/desktop
 *.tsbuildinfo
 
 .envrc
 .direnv/
+/build/moxgo-runtime/
+dist/

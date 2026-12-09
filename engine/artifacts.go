@@ -17,16 +17,35 @@ import (
 func handleArtifactGet(engine *WorldServer) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
-		resp, err := engine.GetEntity(r.Context(), connect.NewRequest(&pb.GetEntityRequest{Id: id}))
-		if err != nil || resp.Msg.Entity == nil || resp.Msg.Entity.Artifact == nil {
+		// an artifact is served while it lives: now, or at ?at= (scrubbing)
+		var e *pb.Entity
+		if at := r.URL.Query().Get("at"); at != "" {
+			t, err := parseTimeParam(at)
+			if err != nil {
+				http.Error(w, "at: RFC 3339 or unix ns", http.StatusBadRequest)
+				return
+			}
+			e = engine.artifactAt(r, id, t)
+		} else if resp, err := engine.GetEntity(r.Context(), connect.NewRequest(&pb.GetEntityRequest{Id: id})); err == nil {
+			e = resp.Msg.Entity
+		}
+		if e.GetArtifact() == nil {
 			http.NotFound(w, r)
 			return
 		}
-		art := resp.Msg.Entity.Artifact
+		art := e.Artifact
+		if loc, ok, err := streamLocationOf(art); ok {
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+				return
+			}
+			engine.serveStreamArtifact(w, r, e, loc)
+			return
+		}
 
 		rc, err := artifacts.Server.OpenBlob(r.Context(), art.Id) //nolint:staticcheck // SA1019: Artifact.Id migration pending
 		if err != nil {
-			http.NotFound(w, r)
+			http.NotFound(w, r) // an artifact is served while it lives
 			return
 		}
 		defer rc.Close()
@@ -64,6 +83,8 @@ func handleArtifactPost(ts *tileserver.Server) http.Handler {
 			var ce *connect.Error
 			if errors.As(err, &ce) {
 				switch ce.Code() {
+				case connect.CodeInvalidArgument:
+					status = http.StatusBadRequest
 				case connect.CodeNotFound:
 					status = http.StatusNotFound
 				case connect.CodeResourceExhausted:

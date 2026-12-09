@@ -1,18 +1,19 @@
-import type { Entity, MediaStream } from "@projectqai/proto/world";
+import type { Entity } from "@projectqai/proto/world";
 import type { ReactNode } from "react";
 import { createContext, useContext, useState } from "react";
 
 import { getDeviceName } from "../../lib/api/use-track-utils";
-import { resolveStreamUrl } from "./components/video-stream/resolve-stream-url";
-import type { VideoProtocol } from "./components/video-stream/types";
+import type { CameraFeed } from "./components/video-stream/camera-feeds";
 
 type PIPWindow = {
   id: string;
+  // the camera
   entityId: string;
   entityName: string;
-  cameraUrl: string;
+  // the entity carrying the stream (the camera or one of its stream entities), and its component played
+  streamEntityId: string;
+  component: string;
   cameraLabel: string | null;
-  cameraProtocol: VideoProtocol;
 };
 
 type PIPState = {
@@ -20,10 +21,10 @@ type PIPState = {
 };
 
 type PIPContextValue = PIPState & {
-  openPIP: (entity: Entity, stream: MediaStream, streamIndex: number) => void;
+  openPIP: (entity: Entity, feed: CameraFeed) => void;
   closePIP: (id: string) => void;
   closeAllPIP: () => void;
-  isInPIP: (entityId: string, cameraUrl: string) => boolean;
+  isInPIP: (streamEntityId: string, component: string) => boolean;
 };
 
 const PIPContext = createContext<PIPContextValue | null>(null);
@@ -69,11 +70,15 @@ const INITIAL_STATE: PIPState = {
 export function PIPProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<PIPState>(INITIAL_STATE);
 
-  const openPIP = (entity: Entity, stream: MediaStream, streamIndex: number) => {
+  const openPIP = (entity: Entity, feed: CameraFeed) => {
     setState((prev) => {
-      const resolved = resolveStreamUrl(stream, entity.id, streamIndex);
+      const streamEntityId = feed.entityId;
+
+      if (!streamEntityId) return prev;
+
+      const { component } = feed;
       const exists = prev.windows.some(
-        (w) => w.entityId === entity.id && w.cameraUrl === resolved.url,
+        (w) => w.streamEntityId === streamEntityId && w.component === component,
       );
       if (exists) return prev;
 
@@ -81,9 +86,9 @@ export function PIPProvider({ children }: { children: ReactNode }) {
         id: generateWindowId(),
         entityId: entity.id,
         entityName: getDeviceName(entity),
-        cameraUrl: resolved.url,
-        cameraLabel: stream.label,
-        cameraProtocol: resolved.protocol,
+        streamEntityId,
+        component,
+        cameraLabel: feed.stream.label,
       };
 
       return {
@@ -107,8 +112,10 @@ export function PIPProvider({ children }: { children: ReactNode }) {
     setState({ windows: [] });
   };
 
-  const isInPIP = (entityId: string, cameraUrl: string) => {
-    return state.windows.some((w) => w.entityId === entityId && w.cameraUrl === cameraUrl);
+  const isInPIP = (streamEntityId: string, component: string) => {
+    return state.windows.some(
+      (w) => w.streamEntityId === streamEntityId && w.component === component,
+    );
   };
 
   return (

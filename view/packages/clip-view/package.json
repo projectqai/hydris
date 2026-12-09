@@ -1,0 +1,25 @@
+{
+  "name": "@hydris/clip-view",
+  "version": "1.0.0",
+  "description": "A view whose changes repaint only its own area on Android",
+  "main": "src/index.ts",
+  "scripts": {
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "type-check": "tsc --noEmit"
+  },
+  "private": true,
+  "devDependencies": {
+    "@hydris/eslint-config": "workspace:*",
+    "@hydris/typescript-config": "workspace:*",
+    "@types/react": "catalog:",
+    "eslint": "catalog:",
+    "typescript": "catalog:"
+  },
+  "peerDependencies": {
+    "expo": "*",
+    "expo-modules-core": "*",
+    "react": "*",
+    "react-native": "*"
+  }
+}

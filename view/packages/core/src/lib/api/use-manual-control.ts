@@ -1,5 +1,6 @@
 import { create } from "@bufbuild/protobuf";
 import { timestampFromMs, timestampNow } from "@bufbuild/protobuf/wkt";
+import { toast } from "@hydris/ui/lib/sonner";
 import { ManualControlAxesSchema, ManualControlInputSchema } from "@projectqai/proto/manualcontrol";
 import type { Entity } from "@projectqai/proto/world";
 import {
@@ -9,6 +10,7 @@ import {
 } from "@projectqai/proto/world";
 import { useCallback, useEffect, useRef } from "react";
 
+import { assertShowingLive, NotShowingLiveError } from "../../features/aware/store/entity-store";
 import { worldClient } from "./world-client";
 
 const TICK_MS = 66;
@@ -38,6 +40,7 @@ export function useManualControl(entity: Entity | undefined) {
     const axes = axesRef.current;
     const now = Date.now();
     try {
+      assertShowingLive();
       await worldClient.push({
         changes: [
           create(EntitySchema, {
@@ -65,8 +68,11 @@ export function useManualControl(entity: Entity | undefined) {
           }),
         ],
       });
-    } catch {
-      // best-effort; next tick will retry
+    } catch (err) {
+      // the id keeps one toast up while the ticks keep being refused
+      if (err instanceof NotShowingLiveError) toast.error(err.message, { id: "manual-control" });
+
+      // other failures are best-effort; next tick will retry
     }
   }, [entityId]);
 

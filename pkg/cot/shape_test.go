@@ -66,7 +66,7 @@ func TestEntityWithShapeStillEmitsSymbol(t *testing.T) {
 	out := string(marker) + string(shape)
 
 	want := []string{
-		`type="a-u-A"`,
+		`type="a-u-A-M-F-Q"`,
 		`<__milsym id="SUAPMFQ---*****">`,
 		`uid="node.alpha.det.acoustic.drone"`,
 		`uid="node.alpha.det.acoustic.drone.shape.0"`,
@@ -92,9 +92,10 @@ func TestEntityWithShapeStillEmitsSymbol(t *testing.T) {
 	if n := strings.Count(out, `<strokeWeight value="1">`); n != 3 {
 		t.Errorf("got %d weighted lines, want 3", n)
 	}
-	// The detector association must be on every shape event, exactly once each.
-	if n := strings.Count(out, `<link uid="node.alpha" relation="p-p">`); n != 3 {
-		t.Errorf("got %d association links, want 3", n)
+	// The detector association must be on the marker and every shape event,
+	// exactly once each.
+	if n := strings.Count(out, `<link uid="node.alpha" relation="p-p">`); n != 4 {
+		t.Errorf("got %d association links, want 4", n)
 	}
 }
 

@@ -31,7 +31,7 @@ const meta = {
   title: "Core/Aware/Panes/ChatPane",
   component: ChatPane,
   tags: ["!autodocs"],
-  beforeEach: () => seedEntities([], { isConnected: true }),
+  beforeEach: () => seedEntities([], { stream: { kind: "connected" } }),
   decorators: [
     (Story) => (
       <View className="native:flex-1 h-[480px] w-96">

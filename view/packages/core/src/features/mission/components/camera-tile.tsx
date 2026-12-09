@@ -6,6 +6,7 @@ import { useState } from "react";
 import { getDeviceName } from "../../../lib/api/use-track-utils";
 import type { StreamStatus } from "../../aware/components/video-stream/connection-overlay";
 import { connectionLabel } from "../../aware/components/video-stream/connection-overlay";
+import { useCameraFeeds } from "../../aware/components/video-stream/use-camera-feeds";
 import { VideoFeed } from "../../aware/components/video-stream/video-feed";
 import { getEntityIcon } from "../../aware/utils/entity-helpers";
 import { awaitsSetup } from "../sources";
@@ -26,7 +27,7 @@ export function CameraTile({
   const state = useOwnState(camera);
   const { variant } = state;
   const label = getDeviceName(camera);
-  const stream = camera.camera?.streams[0];
+  const feed = useCameraFeeds(camera)[0];
   const discovered = awaitsSetup(camera);
   const [streamStatus, setStreamStatus] = useState<StreamStatus | null>(null);
 
@@ -37,33 +38,39 @@ export function CameraTile({
   // the feed reports its own status, so it stays mounted under the message to connect or recover
   const feedClassName = cn("flex-1 self-stretch", streamMessage && "absolute inset-0 opacity-0");
 
-  const body = stream ? (
-    <>
-      <VideoFeed
-        entityId={camera.id}
-        stream={stream}
-        index={0}
-        objectFit="cover"
-        enabled
-        onPreviewStatus={setStreamStatus}
-        className={feedClassName}
-      />
-      {streamMessage &&
-        (streamFailed ? (
-          <MissionTileAlert label={streamMessage} />
-        ) : (
-          <MissionTileMessage icon={getEntityIcon(camera)} label={streamMessage} />
-        ))}
-    </>
-  ) : variant === "alert" ? (
-    <MissionTileAlert label={state.label} />
-  ) : (
-    <MissionTileMessage icon={getEntityIcon(camera)} label={label} />
-  );
+  const body =
+    feed?.entityId || feed?.embedUrl ? (
+      <>
+        <VideoFeed
+          entityId={feed.entityId ?? camera.id}
+          component={feed.entityId ? feed.component : undefined}
+          embedUrl={feed.embedUrl}
+          objectFit="cover"
+          enabled
+          onPreviewStatus={setStreamStatus}
+          className={feedClassName}
+        />
+        {streamMessage &&
+          (streamFailed ? (
+            <MissionTileAlert label={streamMessage} />
+          ) : (
+            <MissionTileMessage icon={getEntityIcon(camera)} label={streamMessage} />
+          ))}
+      </>
+    ) : variant === "alert" ? (
+      <MissionTileAlert label={state.label} />
+    ) : feed ? (
+      // nothing publishes the camera's stream, so there is nothing to play
+      <MissionTileMessage icon={getEntityIcon(camera)} label="No stream" />
+    ) : (
+      <MissionTileMessage icon={getEntityIcon(camera)} label={label} />
+    );
 
   return (
     <Card variant={streamFailed ? "alert" : variant} onPress={onPress} highlighted={highlighted}>
-      {((!stream && camera.config) || streamMessage) && <NoisePlaceholder />}
+      {((!feed?.entityId && !feed?.embedUrl && camera.config) || streamMessage) && (
+        <NoisePlaceholder />
+      )}
       <MissionTileHeader title={label} state={state} />
       <CardContent className="gap-2.5">
         {body}

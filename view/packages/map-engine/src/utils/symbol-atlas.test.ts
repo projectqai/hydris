@@ -47,9 +47,8 @@ describe("symbol atlas anchoring", () => {
     expect(sidcs.length).toBeGreaterThan(100);
 
     const keys = sidcs.map((sidc) => [sidc, atlas.getOrCreate(sidc, ICON_SIZE)] as const);
-    const mapping = atlas.getMapping();
     for (const [sidc, key] of keys) {
-      const entry = mapping[key];
+      const entry = atlas.getEntry(key);
       expect(entry, sidc).toBeDefined();
       if (!entry) continue;
       const truth = new ms.Symbol(sidc, { size: ICON_SIZE }).getAnchor();
@@ -62,12 +61,58 @@ describe("symbol atlas anchoring", () => {
     const atlas = getSymbolAtlas(ICON_SIZE);
     for (const sidc of ["SFAP-----------", "SFUP-----------", "SFGPUCI---A----"]) {
       const key = atlas.getOrCreate(sidc, ICON_SIZE);
-      const e = atlas.getMapping()[key];
+      const e = atlas.getEntry(key);
       expect(e, sidc).toBeDefined();
       if (!e) continue;
       const offCenter =
         Math.abs(e.anchorX - e.width / 2) > 0.5 || Math.abs(e.anchorY - e.height / 2) > 0.5;
       expect(offCenter).toBe(true);
     }
+  });
+});
+
+describe("symbol atlas overflow", () => {
+  beforeEach(() => {
+    installDomStub();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("keeps each symbol either in the atlas or as its own image, with its own size", async () => {
+    vi.resetModules();
+    const { getSymbolAtlas: freshAtlas } = await import("./symbol-atlas");
+    const atlas = freshAtlas(ICON_SIZE);
+
+    const sidcs = frameMatrix().flatMap((sidc) =>
+      ["A", "B", "C", "D", "E", "F"].map(
+        (echelon) => `${sidc.slice(0, 11)}${echelon}${sidc.slice(12)}`,
+      ),
+    );
+
+    expect(new Set(sidcs).size).toBe(sidcs.length);
+    const keys = sidcs.map((sidc) => [sidc, atlas.getOrCreate(sidc, ICON_SIZE)] as const);
+    let placed = 0;
+    let overflowed = 0;
+
+    for (const [sidc, key] of keys) {
+      const entry = atlas.getEntry(key);
+      const overflow = atlas.getOverflowData(sidc, ICON_SIZE);
+      const truth = new ms.Symbol(sidc, { size: ICON_SIZE }).getSize();
+      const dims = entry ?? overflow;
+
+      expect(!!entry !== !!overflow, sidc).toBe(true);
+      expect(dims?.width, sidc).toBeCloseTo(truth.width, 5);
+      expect(dims?.height, sidc).toBeCloseTo(truth.height, 5);
+
+      if (entry) placed++;
+      else overflowed++;
+    }
+
+    expect(placed).toBeGreaterThan(100);
+    expect(overflowed).toBeGreaterThan(100);
+    expect(atlas.getEntry(keys[0]![1])).toBeDefined();
   });
 });

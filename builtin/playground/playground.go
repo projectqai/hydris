@@ -708,7 +708,7 @@ func runServiceConfig(ctx context.Context, logger *slog.Logger, entity *pb.Entit
 				Id:         "playground.layers.osm-tiles",
 				Label:      proto.String("OSM tiles"),
 				Controller: &pb.Controller{Id: proto.String(controllerName)},
-				Lifetime:   &pb.Lifetime{From: timestamppb.Now(), Fresh: timestamppb.Now()},
+				Lifetime:   &pb.Lifetime{From: timestamppb.New(time.Now()), Fresh: timestamppb.New(time.Now())},
 				MapLayer: &pb.MapLayerComponent{
 					ZIndex: 0,
 					Source: &pb.MapLayerComponent_Tiles{
@@ -722,7 +722,7 @@ func runServiceConfig(ctx context.Context, logger *slog.Logger, entity *pb.Entit
 				Id:         "playground.layers.night-lights",
 				Label:      proto.String("Night Lights"),
 				Controller: &pb.Controller{Id: proto.String(controllerName)},
-				Lifetime:   &pb.Lifetime{From: timestamppb.Now(), Fresh: timestamppb.Now()},
+				Lifetime:   &pb.Lifetime{From: timestamppb.New(time.Now()), Fresh: timestamppb.New(time.Now())},
 				MapLayer: &pb.MapLayerComponent{
 					ZIndex: 1,
 					Source: &pb.MapLayerComponent_Tiles{
@@ -892,7 +892,7 @@ func demoCameras() []*pb.Entity {
 			}},
 			fov: proto.Float64(45), rangeMin: proto.Float64(20), rangeMax: proto.Float64(300),
 			orientation: &pb.OrientationComponent{
-				Orientation: &pb.Quaternion{X: 0, Y: 0, Z: 0.0218, W: 0.9998}, // 2.5° yaw = ~north
+				Orientation: &pb.Quaternion{X: 0, Y: 0, Z: 0.0218, W: 0.9998}, // heading 357.5, about north
 			},
 		},
 		{

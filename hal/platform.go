@@ -19,13 +19,19 @@ type Platform struct {
 	// BLE discovery. Callback receives periodic snapshots of visible devices.
 	BLEWatch func(serviceUUIDs []string, cb func(devices []BLEDevice)) (stop func())
 
+	// BLEWatchAdvertisements delivers every received advertisement
+	// (not a periodic snapshot) as a single-device update. Optional.
+	BLEWatchAdvertisements func(cb func(BLEDevice)) (stop func())
+
 	// BLE connection. Handle-based.
-	BLEConnect     func(address string) (handle int64, err error)
-	BLEDisconnect  func(handle int64) error
-	BLERead        func(handle int64, charUUID string) ([]byte, error)
-	BLEWrite       func(handle int64, charUUID string, data []byte) error
-	BLESubscribe   func(handle int64, charUUID string, cb func(data []byte)) error
-	BLEUnsubscribe func(handle int64, charUUID string) error
+	BLEConnect    func(address string) (handle int64, err error)
+	BLEDisconnect func(handle int64) error
+	BLERead       func(handle int64, charUUID string) ([]byte, error)
+	BLEWrite      func(handle int64, charUUID string, data []byte) error
+	// BLEWriteWithResponse is optional; when nil, BLEWrite is used.
+	BLEWriteWithResponse func(handle int64, charUUID string, data []byte) error
+	BLESubscribe         func(handle int64, charUUID string, cb func(data []byte)) error
+	BLEUnsubscribe       func(handle int64, charUUID string) error
 
 	// BLE service discovery (called after Connect, returns discovered services).
 	BLEServices func(handle int64) ([]GATTService, error)
@@ -36,6 +42,13 @@ type Platform struct {
 
 	// ReadSensors returns a snapshot of all available no-permission sensors.
 	ReadSensors func() []SensorReading
+
+	// LocationWatch delivers position fixes of the device until stopped. It
+	// may deliver nothing, for instance while the OS denies access.
+	// onLost says the OS turned location off; fixes come again once it is on.
+	LocationWatch func(accuracy LocationAccuracy, onFix func(Location), onLost func()) (stop func())
+	// LocationAuto is the accuracy that suits this platform best.
+	LocationAuto LocationAccuracy
 
 	// MDNSAdvertise announces a DNS-SD service instance (e.g. "_hydris._tcp");
 	// txt entries are published as key=value TXT records.
@@ -54,6 +67,33 @@ type Platform struct {
 	JoystickOpen  func(id string) (handle int64, err error)
 	JoystickRead  func(handle int64) (JoystickState, error)
 	JoystickClose func(handle int64) error
+
+	// MulticastLock keeps multicast flowing to this app until release is
+	// called, on platforms that otherwise filter it (Android). Optional.
+	MulticastLock func() (release func())
+
+	// TAKApp returns the package name of an installed TAK app (ATAK), or ""
+	// if there is none.
+	TAKApp func() string
+
+	// TAKImport hands a file to the TAK app's importer, as if the user shared
+	// it there. It brings that app to the front, so call it only on a user's
+	// request, while hydris is visible.
+	TAKImport func(filename string, data []byte) error
+	// Camera discovery. The callback receives full snapshots when the set of
+	// connected cameras changes.
+	CameraWatch func(cb func(devices []CameraDevice)) (stop func())
+
+	// Camera access. Handle-based. Read blocks until the next frame, and
+	// fails once the camera is gone. Close may be called while a Read is
+	// in progress, and makes it return.
+	CameraOpen  func(id string, opts CameraOptions) (handle int64, err error)
+	CameraRead  func(handle int64) (CameraFrame, error)
+	CameraClose func(handle int64) error
+	// Camera controls, by camera ID, whether it is open or not: what it
+	// offers and their values now, and setting them by Key.
+	CameraControls    func(id string) ([]CameraControl, error)
+	CameraSetControls func(id string, values map[string]int64) error
 
 	// MainThread takes over the main thread and never returns. Set on platforms
 	// where a framework needs it, see RunMain.

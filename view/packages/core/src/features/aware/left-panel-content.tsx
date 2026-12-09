@@ -12,7 +12,6 @@ import * as DropdownMenu from "zeego/dropdown-menu";
 
 import { ENTITY_NAV_PARAMS, useUrlParams } from "../../lib/use-url-params";
 import { EntityCard } from "./entity-track-card";
-import { usePlacement } from "./placement-context";
 import { hasSortValue, selectAssets, selectTracks, useEntityStore } from "./store/entity-store";
 import {
   DEFAULT_SORT,
@@ -22,6 +21,7 @@ import {
   useLeftPanelStore,
 } from "./store/left-panel-store";
 import { useMapEngine } from "./store/map-engine-store";
+import { selectIsPlacing, useMapModeStore } from "./store/map-mode-store";
 import { useSelectionStore } from "./store/selection-store";
 import { useStoreHydrated } from "./store/use-store-hydrated";
 
@@ -63,7 +63,6 @@ export function LeftPanelContent() {
   const select = useSelectionStore((s) => s.select);
   const selectedEntityId = useSelectionStore((s) => s.selectedEntityId);
   const mapEngine = useMapEngine();
-  const { isPlacing } = usePlacement();
   const { clearParams } = useUrlParams();
   const t = useThemeColors();
 
@@ -98,7 +97,8 @@ export function LeftPanelContent() {
       select(null);
     } else {
       select(entity.id);
-      if (entity.geo && !isPlacing) {
+
+      if (entity.geo && !selectIsPlacing(useMapModeStore.getState())) {
         const currentZoom = mapEngine.getView()?.zoom ?? 10;
         const targetZoom = Math.max(currentZoom, 14);
         mapEngine.flyTo(
@@ -212,6 +212,7 @@ export function LeftPanelContent() {
       ) : (
         <FlashList
           ref={listRef}
+          keyboardShouldPersistTaps="handled"
           data={displayedEntities}
           extraData={selectedEntityId}
           renderItem={({ item }) => (

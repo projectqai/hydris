@@ -12,6 +12,7 @@ export function KeyboardLayer({ children }: { children: ReactNode }) {
     () => ({
       register: (shortcut: ShortcutRegistration) => parent.register({ ...shortcut, layer: id }),
       addLayer: parent.addLayer,
+      block: parent.block,
       layer: id,
     }),
     [parent, id],

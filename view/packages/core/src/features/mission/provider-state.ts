@@ -301,20 +301,33 @@ export function getWithoutServiceState(
   return getCategoryState(groups.withoutService, isConnected);
 }
 
+const sourcesStates = new WeakMap<DeviceGroups, Map<boolean, CategoryState | undefined>>();
+
 // in the order of the Sources tiles, so a tie names what the first of them shows. a service listed
-// under several kinds counts once
+// under several kinds counts once. groups never change after grouping, so the result is cached per
+// groups object
 export function getSourcesState(
   groups: DeviceGroups,
   isConnected: boolean,
 ): CategoryState | undefined {
-  return getCategoryState(
-    [
+  let byConnection = sourcesStates.get(groups);
+
+  if (!byConnection) {
+    byConnection = new Map();
+    sourcesStates.set(groups, byConnection);
+  }
+
+  if (!byConnection.has(isConnected)) {
+    const services = [
       ...new Set(getReportedSourceKinds(groups).flatMap((kind) => getSourceServices(kind, groups))),
       ...getOtherServices(groups),
       ...groups.withoutService,
-    ],
-    isConnected,
-  );
+    ];
+
+    byConnection.set(isConnected, getCategoryState(services, isConnected));
+  }
+
+  return byConnection.get(isConnected);
 }
 
 export function getMissionState(

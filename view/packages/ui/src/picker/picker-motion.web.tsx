@@ -14,7 +14,12 @@ import { View } from "react-native";
 import { PulseLayer, ShakeFrame } from "../hold-motion";
 import { cn } from "../lib/utils";
 import { usePressOutside } from "../press-outside";
-import type { HighlightLook, MotionItemProps, MotionRootProps } from "./picker-motion";
+import type {
+  HighlightLook,
+  MotionItemProps,
+  MotionPlaceholderProps,
+  MotionRootProps,
+} from "./picker-motion";
 
 export const OPENS_IN_MODAL = false;
 
@@ -314,20 +319,25 @@ function rowHeight(phase: FoldPhase, shown: boolean, measured: number | undefine
   return phase === "rest" ? undefined : measured;
 }
 
-export function MotionItem({ value, index, current, shakes, children }: MotionItemProps) {
-  const { rows, expanded, phase, currentIndex, furthest, register, unregister, measure } =
-    useRows();
-
-  useLayoutEffect(() => register(value, index), [register, value, index]);
-
-  useLayoutEffect(() => () => unregister(value), [unregister, value]);
-
-  const shown = expanded || current;
-  const wasShown = !expanded || current;
-  const distance = Math.abs(index - (currentIndex ?? 0));
-  const step = expanded ? distance : furthest - distance;
-  const delay = STAGGER_DELAYS[Math.min(step, STAGGER_DELAYS.length - 1)];
-  const height = rowHeight(phase, phase === "pin" ? wasShown : shown, rows[value]?.height);
+function FoldFrame({
+  shown,
+  wasShown,
+  measured,
+  delay,
+  shakes,
+  onMeasure,
+  children,
+}: {
+  shown: boolean;
+  wasShown: boolean;
+  measured: number | undefined;
+  delay: string | undefined;
+  shakes: number;
+  onMeasure: (height: number) => void;
+  children: ReactNode;
+}) {
+  const { expanded, phase } = useRows();
+  const height = rowHeight(phase, phase === "pin" ? wasShown : shown, measured);
 
   // Clip, because a hidden frame scrolls to a row focused mid-unfold and that cancels the press.
   // overflow-hidden is the fallback for WebKit without clip.
@@ -344,11 +354,53 @@ export function MotionItem({ value, index, current, shakes, children }: MotionIt
         <View
           className={shown ? cn(SHOW_FADE, delay) : HIDE_FADE}
           style={{ opacity: shown ? 1 : 0 }}
-          onLayout={(event) => measure(value, event.nativeEvent.layout.height)}
+          onLayout={(event) => onMeasure(event.nativeEvent.layout.height)}
         >
-          <View className={cn(expanded && index > 0 && "pt-0.5")}>{children}</View>
+          {children}
         </View>
       </View>
     </ShakeFrame>
+  );
+}
+
+export function MotionItem({ value, index, current, shakes, children }: MotionItemProps) {
+  const { rows, expanded, currentIndex, furthest, register, unregister, measure } = useRows();
+
+  useLayoutEffect(() => register(value, index), [register, value, index]);
+
+  useLayoutEffect(() => () => unregister(value), [unregister, value]);
+
+  const distance = Math.abs(index - (currentIndex ?? 0));
+  const step = expanded ? distance : furthest - distance;
+
+  return (
+    <FoldFrame
+      shown={expanded || current}
+      wasShown={!expanded || current}
+      measured={rows[value]?.height}
+      delay={STAGGER_DELAYS[Math.min(step, STAGGER_DELAYS.length - 1)]}
+      shakes={shakes}
+      onMeasure={(height) => measure(value, height)}
+    >
+      <View className={cn(expanded && index > 0 && "pt-0.5")}>{children}</View>
+    </FoldFrame>
+  );
+}
+
+export function MotionPlaceholder({ shakes, children }: MotionPlaceholderProps) {
+  const { expanded } = useRows();
+  const [measured, setMeasured] = useState<number>();
+
+  return (
+    <FoldFrame
+      shown={!expanded}
+      wasShown={expanded}
+      measured={measured}
+      delay={STAGGER_DELAYS[0]}
+      shakes={shakes}
+      onMeasure={setMeasured}
+    >
+      {children}
+    </FoldFrame>
   );
 }

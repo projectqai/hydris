@@ -40,7 +40,7 @@ func TestPackUnpackRoundtrip(t *testing.T) {
 	p.WriteWorld(worldYAML)
 	p.WriteIndex(idx)
 	p.WriteLogs(bytes.NewReader(logs))
-	p.WriteArtifact("tile-1", bytes.NewReader(tile))
+	p.WriteArtifact("tile-1", "", bytes.NewReader(tile))
 	if err := p.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -143,7 +143,7 @@ func TestPackDeterministic(t *testing.T) {
 		p := NewPacker(&buf, fixedTime)
 		p.WriteWorld([]byte("a"))
 		p.WriteIndex(Index{Diagnostic: &Diagnostic{Hostname: "h"}})
-		p.WriteArtifact("x", strings.NewReader("y"))
+		p.WriteArtifact("x", "", strings.NewReader("y"))
 		_ = p.Close()
 		return buf.Bytes()
 	}

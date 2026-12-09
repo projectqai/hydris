@@ -250,6 +250,7 @@ func SplitServerURL(server string) (scheme, hostPort string) {
 func parseServerURL(serverURL string, cert *tls.Certificate, serverFPs []string) (target string, opts []grpc.DialOption, err error) {
 	// Callers inside a span get it propagated to the server (W3C traceparent).
 	opts = append(opts, tracing.DialOptions()...)
+	opts = append(opts, MessageSize())
 
 	scheme, target := SplitServerURL(serverURL)
 	if scheme != "https" {
@@ -425,4 +426,14 @@ func (r *resilientWatchEntitiesStream) SendMsg(m interface{}) error {
 
 func (r *resilientWatchEntitiesStream) RecvMsg(m interface{}) error {
 	return r.stream.RecvMsg(m)
+}
+
+// MaxMessageBytes bounds a message to or from the engine: a stream's values
+// are up to 16 MiB each, a response of them up to 64 MiB (stream.proto),
+// beyond gRPC's default of 4 MiB.
+const MaxMessageBytes = 64 << 20
+
+// MessageSize lets calls take and send messages up to MaxMessageBytes.
+func MessageSize() grpc.DialOption {
+	return grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(MaxMessageBytes), grpc.MaxCallSendMsgSize(MaxMessageBytes))
 }

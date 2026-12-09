@@ -1,20 +1,32 @@
-import type { EditKind } from "@hydris/map-engine/types";
+import type { EditKind, PathPoint } from "@hydris/map-engine/types";
 import { describe, expect, it } from "vitest";
 
+import type { MapMode } from "../../store/map-mode-store";
 import { type MapStepLineState, resolveMapStepLine } from "./resolve-map-step-line";
 
-const IDLE_STATE: MapStepLineState = {
-  isPlacing: false,
-  editEntityId: null,
-  editKind: "range",
-  isTouchInput: false,
-  isBullseyePlacing: false,
-  pathKind: null,
-  pathPointCount: 0,
-};
+const IDLE_STATE: MapStepLineState = { isPlacing: false, mode: { kind: "idle" } };
 
-function pathState(kind: EditKind, pointCount: number, isTouchInput: boolean): MapStepLineState {
-  return { ...IDLE_STATE, pathKind: kind, pathPointCount: pointCount, isTouchInput };
+function placed(count: number): PathPoint[] {
+  return Array.from({ length: count }, (_, i) => ({
+    type: "coordinate",
+    position: { lat: 51.9 + i * 0.13, lng: -1.7 + i * 0.29 },
+  }));
+}
+
+function pathState(kind: EditKind, pointCount: number): MapStepLineState {
+  const path = { id: "drawing-3", kind, points: placed(pointCount) };
+
+  const mode: MapMode =
+    kind === "range" ? { kind: "range", path } : { kind: "drawing", path: { ...path, kind } };
+
+  return { isPlacing: false, mode };
+}
+
+function editState(kind: EditKind): MapStepLineState {
+  return {
+    isPlacing: false,
+    mode: { kind: "edit", shape: { id: "drawing-5", kind, points: placed(3) }, history: [] },
+  };
 }
 
 // restated by hand: importing the source strings would make this pass either way
@@ -105,69 +117,46 @@ const PATH_LINES = [
 }[];
 
 describe("resolveMapStepLine", () => {
-  it("selects touch path copy from the number of placed points", () => {
-    for (const { kind, pointCount, touch } of PATH_LINES) {
-      expect(resolveMapStepLine(pathState(kind, pointCount, true))).toBe(touch);
+  it("selects touch and pointer path copy from the number of placed points", () => {
+    for (const { kind, pointCount, touch, pointer } of PATH_LINES) {
+      expect(resolveMapStepLine(pathState(kind, pointCount), true)).toBe(touch);
+      expect(resolveMapStepLine(pathState(kind, pointCount), false)).toBe(pointer);
     }
   });
 
-  it("selects pointer path copy from the number of placed points", () => {
-    for (const { kind, pointCount, pointer } of PATH_LINES) {
-      expect(resolveMapStepLine(pathState(kind, pointCount, false))).toBe(pointer);
-    }
-  });
-
-  it("uses placement, edit, bullseye, then path precedence", () => {
-    const allActive: MapStepLineState = {
-      ...pathState("rectangle", 2, true),
-      isPlacing: true,
-      editEntityId: "drawing-4",
-      editKind: "freeform",
-      isBullseyePlacing: true,
-    };
-
-    expect(resolveMapStepLine(allActive)).toBe("Pan the map, then Confirm");
-    expect(resolveMapStepLine({ ...allActive, isPlacing: false })).toBe(
-      "Drag a handle or hold a segment to add a point",
-    );
-    expect(resolveMapStepLine({ ...allActive, isPlacing: false, editEntityId: null })).toBe(
+  it.each([
+    ["an edit", editState("freeform"), "Drag a handle or hold a segment to add a point"],
+    [
+      "bullseye placing",
+      { isPlacing: false, mode: { kind: "bullseye" } },
       "Tap to place the bullseye",
+    ],
+    ["a drawing", pathState("rectangle", 2), "Tap to set how deep"],
+  ] as const)("puts placement before %s", (_mode, state, own) => {
+    expect(resolveMapStepLine({ ...state, isPlacing: true }, true)).toBe(
+      "Pan the map, then Confirm",
     );
-    expect(
-      resolveMapStepLine({
-        ...allActive,
-        isPlacing: false,
-        editEntityId: null,
-        isBullseyePlacing: false,
-      }),
-    ).toBe("Tap to set how deep");
+    expect(resolveMapStepLine(state, true)).toBe(own);
   });
 
   it("uses pointer copy for the bullseye", () => {
-    expect(resolveMapStepLine({ ...IDLE_STATE, isBullseyePlacing: true })).toBe(
+    expect(resolveMapStepLine({ isPlacing: false, mode: { kind: "bullseye" } }, false)).toBe(
       "Click to place the bullseye",
     );
   });
 
   it("uses the general edit instruction outside touch freeform edits", () => {
-    expect(
-      resolveMapStepLine({
-        ...IDLE_STATE,
-        editEntityId: "drawing-5",
-        editKind: "freeform",
-      }),
-    ).toBe("Drag a handle");
-    expect(
-      resolveMapStepLine({
-        ...IDLE_STATE,
-        editEntityId: "drawing-6",
-        editKind: "rectangle",
-        isTouchInput: true,
-      }),
-    ).toBe("Drag a handle");
+    expect(resolveMapStepLine(editState("freeform"), false)).toBe("Drag a handle");
+    expect(resolveMapStepLine(editState("rectangle"), true)).toBe("Drag a handle");
   });
 
   it("renders nothing when no operation is active", () => {
-    expect(resolveMapStepLine(IDLE_STATE)).toBeNull();
+    expect(resolveMapStepLine(IDLE_STATE, false)).toBeNull();
+    expect(
+      resolveMapStepLine(
+        { isPlacing: false, mode: { kind: "customize", swapSourceId: null } },
+        true,
+      ),
+    ).toBeNull();
   });
 });

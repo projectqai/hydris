@@ -12,6 +12,7 @@ import (
 	"github.com/projectqai/hydris/builtin"
 	"github.com/projectqai/hydris/builtin/controller"
 	"github.com/projectqai/hydris/goclient"
+	"github.com/projectqai/hydris/pkg/attitude"
 	pb "github.com/projectqai/proto/go"
 	"google.golang.org/protobuf/proto"
 )
@@ -227,8 +228,12 @@ type camera struct {
 	state    *camState
 	world    *worldCache
 	shapes   *shapeCache
-	frames   *frameStore
 	dirty    chan struct{}
+	// joined is signalled when a reader comes, so the camera renders a
+	// fresh frame at once
+	joined chan struct{}
+	// who is reading the entity's stream, as the engine says
+	readers atomic.Pointer[pb.StreamComponent]
 
 	stats frameStats
 	// quality is the ground quality (lengthwise samples), adapted by
@@ -237,8 +242,6 @@ type camera struct {
 }
 
 func runCamera(ctx context.Context, logger *slog.Logger, entity *pb.Entity, ready func()) error {
-	ensureMounted()
-
 	release, err := claimInstance(ctx, entity.Id)
 	if err != nil {
 		logger.Info("simcam: camera superseded before start", "camera", entity.Id)
@@ -276,13 +279,11 @@ func runCamera(ctx context.Context, logger *slog.Logger, entity *pb.Entity, read
 		},
 		world:  &worldCache{entities: make(map[string]cachedEntity)},
 		shapes: &shapeCache{shapes: make(map[string][]prism)},
-		frames: newFrameStore(),
 		dirty:  make(chan struct{}, 1),
+		joined: make(chan struct{}, 1),
 	}
 	cam.quality.Store(1)
 
-	registerFrameStore(cam.id, cam.frames)
-	defer unregisterFrameStore(cam.id, cam.frames)
 	cam.logger.Info("simcam: camera started", "config_version", entity.GetConfig().GetVersion())
 	defer func() {
 		cam.logger.Info("simcam: camera stopped", "reason", context.Cause(ctx))
@@ -310,6 +311,8 @@ func runCamera(ctx context.Context, logger *slog.Logger, entity *pb.Entity, read
 	go cam.watch(ctx, "target pose", &pb.EntityFilter{Id: &cam.fpID, Component: []uint32{62}}, cam.onTargetPose)
 	go cam.watch(ctx, "camera position", &pb.EntityFilter{Id: &cam.id, Component: []uint32{11}}, cam.onPosition)
 	go cam.watch(ctx, "camera orientation", &pb.EntityFilter{Id: &cam.id, Component: []uint32{30}}, cam.onOrientation)
+	cam.setReaders(entity.GetStream())
+	go cam.watch(ctx, "stream readers", &pb.EntityFilter{Id: &cam.id}, cam.onReaders)
 	go cam.watchNear(ctx)
 	if cfg.EnableDirectDrive {
 		go cam.watchManual(ctx)
@@ -447,8 +450,7 @@ func (cam *camera) onOrientation(ev *pb.EntityChangeEvent) bool {
 // quaternionToYaw returns the compass bearing (degrees) of an orientation,
 // using the same convention as the engine's pose transform.
 func quaternionToYaw(q *pb.Quaternion) float64 {
-	yaw := math.Atan2(2*(q.W*q.Z+q.X*q.Y), 1-2*(q.Y*q.Y+q.Z*q.Z))
-	return wrap360(-yaw / deg2rad)
+	return wrap360(attitude.Heading(q) / deg2rad)
 }
 
 // watchManual feeds control frames into the gimbal. advance stops acting on them
@@ -460,7 +462,7 @@ func (cam *camera) watchManual(ctx context.Context) {
 		return
 	}
 	defer func() { _ = conn.Close() }()
-	controller.WatchManualControl(ctx, cam.logger, pb.NewWorldServiceClient(conn), cam.id, func(axes *pb.ManualControlAxes) {
+	controller.WatchManualControl(ctx, cam.logger, conn, cam.id, func(axes *pb.ManualControlAxes) {
 		cam.state.setManual(axes)
 		if axes != nil {
 			signalDirty(cam.dirty)
@@ -557,7 +559,6 @@ func (cam *camera) cameraComponent(fov float64) *pb.CameraComponent {
 	return &pb.CameraComponent{
 		Streams: []*pb.MediaStream{{
 			Label:    "Simulated Stream",
-			Url:      streamURL(cam.id),
 			Protocol: pb.MediaStreamProtocol_MediaStreamProtocolMjpeg,
 			Role:     pb.MediaStreamRole_MediaStreamRoleMain,
 			Width:    proto.Int32(streamWidth),
@@ -818,5 +819,39 @@ func signalDirty(ch chan struct{}) {
 	select {
 	case ch <- struct{}{}:
 	default:
+	}
+}
+
+var regMu sync.Mutex
+
+// instances tracks the running instance of each camera. controller.Run
+// starts a new instance on config changes without waiting for the old one
+// to return, so runCamera waits for the predecessor's teardown (which
+// expires its focal point and detections) before taking over.
+var instances = make(map[string]chan struct{})
+
+// claimInstance blocks until no other instance of camera id is running. The
+// returned release must be called once this instance has fully shut down.
+func claimInstance(ctx context.Context, id string) (release func(), err error) {
+	for {
+		regMu.Lock()
+		prev := instances[id]
+		if prev == nil {
+			done := make(chan struct{})
+			instances[id] = done
+			regMu.Unlock()
+			return func() {
+				regMu.Lock()
+				delete(instances, id)
+				regMu.Unlock()
+				close(done)
+			}, nil
+		}
+		regMu.Unlock()
+		select {
+		case <-prev:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 }

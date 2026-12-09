@@ -1,99 +1,69 @@
-import { PaletteRow } from "@hydris/ui/command-palette/palette-row";
-import { useListNav } from "@hydris/ui/command-palette/use-list-nav";
 import { Empty, EmptyDescription, EmptyMedia, EmptyTitle } from "@hydris/ui/empty-state";
 import { useThemeColors } from "@hydris/ui/lib/theme";
-import { ScrollShadow } from "@hydris/ui/scroll-shadow";
-import { FlashList } from "@shopify/flash-list";
+import { cn } from "@hydris/ui/lib/utils";
+import { Tag } from "@hydris/ui/tag";
 import { MapPin } from "lucide-react-native";
-import { useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Text, View } from "react-native";
+import { ActivityIndicator, Platform, Pressable, Text, View } from "react-native";
 
-import { type LocationResult, searchLocations } from "../../../../../lib/location-search";
-import { mapEngineActions } from "../../../store/map-engine-store";
-
-const DEBOUNCE_MS = 300;
+import type { useLocationSearch } from "./use-location-search";
 
 function formatResult(displayName: string): { primary: string; secondary: string } {
   const parts = displayName.split(",").map((s) => s.trim());
   const primary = parts[0] || displayName;
   const secondary = parts.slice(1, 3).join(", ");
+
   return { primary, secondary };
 }
 
-export function LocationSearchView({ query, onClose }: { query: string; onClose: () => void }) {
+export function LocationResultRow({
+  primary,
+  secondary,
+  tag,
+}: {
+  primary: string;
+  secondary: string;
+  tag?: string;
+}) {
   const t = useThemeColors();
-  const [results, setResults] = useState<LocationResult[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  useEffect(() => {
-    if (debounceRef.current) clearTimeout(debounceRef.current);
-
-    if (!query.trim()) {
-      setResults([]);
-      setIsLoading(false);
-      setError(null);
-      return;
-    }
-
-    setIsLoading(true);
-    debounceRef.current = setTimeout(() => {
-      if (abortRef.current) abortRef.current.abort();
-      const controller = new AbortController();
-      abortRef.current = controller;
-
-      searchLocations(query, controller.signal)
-        .then((data) => {
-          setResults(data);
-          setIsLoading(false);
-          setError(null);
-        })
-        .catch((err) => {
-          if (err instanceof Error && err.name === "AbortError") return;
-          setError("Search failed");
-          setResults([]);
-          setIsLoading(false);
-        });
-    }, DEBOUNCE_MS);
-
-    return () => {
-      if (debounceRef.current) clearTimeout(debounceRef.current);
-    };
-  }, [query]);
-
-  useEffect(() => {
-    return () => {
-      abortRef.current?.abort();
-    };
-  }, []);
-
-  const handleActivate = (item: LocationResult) => {
-    mapEngineActions.flyTo(parseFloat(item.lat), parseFloat(item.lon));
-    onClose();
-  };
-
-  const { highlightedIndex, listRef, setHighlightedEl, handleScroll } = useListNav({
-    items: results,
-    isSelectable: () => true,
-    onActivate: handleActivate,
-    resetKey: query,
-  });
-
-  if (!query.trim()) {
-    return (
-      <View className="flex-1 items-center justify-center">
-        <Empty>
-          <EmptyMedia icon={MapPin} />
-          <EmptyTitle>Search for a location</EmptyTitle>
-          <EmptyDescription>Type an address or place name</EmptyDescription>
-        </Empty>
+  return (
+    <View className="flex-row items-center gap-3 px-4 py-3">
+      <View className="bg-surface-overlay/6 size-8 items-center justify-center rounded">
+        <MapPin size={16} strokeWidth={2} color={t.iconMuted} />
       </View>
-    );
-  }
+      <View className="flex-1 gap-0.5">
+        <Text className="font-sans-medium text-foreground text-sm" numberOfLines={1}>
+          {primary}
+        </Text>
+        {secondary ? (
+          <Text className="text-muted-foreground font-sans text-xs" numberOfLines={1}>
+            {secondary}
+          </Text>
+        ) : null}
+      </View>
+      {tag ? <Tag>{tag}</Tag> : null}
+    </View>
+  );
+}
 
-  if (isLoading && results.length === 0) {
+export function LocationSearchView({ search }: { search: ReturnType<typeof useLocationSearch> }) {
+  const t = useThemeColors();
+
+  const {
+    query,
+    results,
+    status,
+    inputProps,
+    listId,
+    optionId,
+    setHighlightedIndex,
+    setHighlightedEl,
+    selectedResult,
+  } = search;
+
+  if (!query.trim()) return null;
+
+  if (status === "pending") {
     return (
       <View className="flex-1 items-center justify-center">
         <ActivityIndicator size="small" color={t.iconMuted} accessibilityLabel="Searching" />
@@ -101,7 +71,7 @@ export function LocationSearchView({ query, onClose }: { query: string; onClose:
     );
   }
 
-  if (error) {
+  if (status === "error") {
     return (
       <View className="flex-1 items-center justify-center">
         <Empty>
@@ -126,44 +96,45 @@ export function LocationSearchView({ query, onClose }: { query: string; onClose:
   }
 
   return (
-    <View className="flex-1">
+    <View>
       <View accessibilityLiveRegion="polite" className="sr-only">
         <Text>
           {results.length} {results.length === 1 ? "result" : "results"}
         </Text>
       </View>
-      <ScrollShadow size="sm" className="flex-1">
-        <FlashList
-          ref={listRef}
-          data={results}
-          onScroll={handleScroll}
-          keyExtractor={(item: LocationResult) => String(item.place_id)}
-          renderItem={({ item, index }: { item: LocationResult; index: number }) => {
-            const { primary, secondary } = formatResult(item.display_name);
-            const isHighlighted = index === highlightedIndex;
+      <View
+        nativeID={listId}
+        // @ts-expect-error listbox is a React Native Web role
+        role={Platform.OS === "web" ? "listbox" : undefined}
+        accessibilityLabel="Address results"
+      >
+        {results.map((item, index) => {
+          const { primary, secondary } = formatResult(item.display_name);
+          const isSelected = item.place_id === selectedResult?.place_id;
 
-            return (
-              <PaletteRow
-                ref={isHighlighted ? setHighlightedEl : undefined}
-                icon={MapPin}
-                highlighted={isHighlighted}
-                onPress={() => handleActivate(item)}
-              >
-                <View className="flex-1 gap-0.5">
-                  <Text className="font-sans-medium text-foreground text-sm" numberOfLines={1}>
-                    {primary}
-                  </Text>
-                  {secondary && (
-                    <Text className="text-muted-foreground font-sans text-xs" numberOfLines={1}>
-                      {secondary}
-                    </Text>
-                  )}
-                </View>
-              </PaletteRow>
-            );
-          }}
-        />
-      </ScrollShadow>
+          return (
+            <Pressable
+              key={item.place_id}
+              nativeID={optionId(item.place_id)}
+              ref={isSelected ? setHighlightedEl : undefined}
+              onPress={() => {
+                setHighlightedIndex(index);
+
+                if (Platform.OS === "web") document.getElementById(inputProps.nativeID)?.focus();
+              }}
+              role="option"
+              aria-selected={isSelected}
+              tabIndex={-1}
+              className={cn(
+                "active:bg-surface-overlay/8",
+                isSelected ? "bg-surface-overlay/8" : "hover:bg-surface-overlay/5",
+              )}
+            >
+              <LocationResultRow primary={primary} secondary={secondary} />
+            </Pressable>
+          );
+        })}
+      </View>
     </View>
   );
 }

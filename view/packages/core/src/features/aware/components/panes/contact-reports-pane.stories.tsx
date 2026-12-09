@@ -1,9 +1,12 @@
-import { pressable } from "@hydris/ui/storybook/queries";
-import { DeviceState, LinkStatus } from "@projectqai/proto/world";
+import { create } from "@bufbuild/protobuf";
+import { pressable, shownAlertDialog, toasts } from "@hydris/ui/storybook/queries";
+import { EntityComponent } from "@projectqai/proto/components";
+import { DeviceState, ExpireEntityResponseSchema, LinkStatus } from "@projectqai/proto/world";
 import type { Meta, StoryObj } from "@storybook/react-native-web-vite";
 import { View } from "react-native";
-import { expect, userEvent, waitFor } from "storybook/test";
+import { expect, mocked, screen, userEvent, waitFor } from "storybook/test";
 
+import { worldClient } from "../../../../lib/api/world-client";
 import { ago, localClock, STORY_NOW } from "../../../../storybook/clock";
 import { asset, detection, entity, readyAsset } from "../../../../storybook/entities";
 import { seed, seedEntities } from "../../../../storybook/seed";
@@ -59,7 +62,6 @@ export const Default: Story = {
     await expect(canvas.getByText("helicopter")).toBeVisible();
     await expect(canvas.getByText("212°")).toBeVisible();
     await expect(canvas.getAllByText("Radar North")).toHaveLength(2);
-    await expect(canvas.getByText("3")).toBeVisible();
   },
 };
 
@@ -67,7 +69,51 @@ export const Empty: Story = {
   beforeEach: () => seedEntities([readyAsset("radar-1")]),
   play: async ({ canvas }) => {
     await expect(canvas.getByText("No contact reports")).toBeVisible();
-    await expect(canvas.getByText("0")).toBeVisible();
+    await expect(canvas.queryByRole("button", { name: "Clear contact reports" })).toBeNull();
+  },
+};
+
+const CLEAR_DIALOG = "Clear contact reports";
+
+export const ClearsAfterConfirm: Story = {
+  beforeEach: () => seedEntities(reports),
+  play: async ({ canvas }) => {
+    mocked(worldClient.expireEntity).mockResolvedValueOnce(
+      create(ExpireEntityResponseSchema, { expired: 5 }),
+    );
+    await userEvent.click(await canvas.findByRole("button", { name: "Clear contact reports" }));
+
+    const dialog = await shownAlertDialog(CLEAR_DIALOG);
+
+    await expect(worldClient.expireEntity).not.toHaveBeenCalled();
+    await userEvent.click(dialog.getByLabelText("Clear"));
+    await expect(worldClient.expireEntity).toHaveBeenCalledWith({
+      filter: { component: [EntityComponent.EntityComponentDetection] },
+    });
+    await expect(await toasts().findByText("Cleared 5 contact reports")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("alert", { name: CLEAR_DIALOG })).toBeNull());
+  },
+};
+
+export const CancelKeepsReports: Story = {
+  beforeEach: () => seedEntities(reports),
+  play: async ({ canvas }) => {
+    await userEvent.click(await canvas.findByRole("button", { name: "Clear contact reports" }));
+    await userEvent.click((await shownAlertDialog(CLEAR_DIALOG)).getByLabelText("Cancel"));
+    await waitFor(() => expect(screen.queryByRole("alert", { name: CLEAR_DIALOG })).toBeNull());
+    await expect(worldClient.expireEntity).not.toHaveBeenCalled();
+  },
+};
+
+export const ClearDenied: Story = {
+  beforeEach: () => seedEntities(reports),
+  play: async ({ canvas }) => {
+    await userEvent.click(await canvas.findByRole("button", { name: "Clear contact reports" }));
+    await userEvent.click((await shownAlertDialog(CLEAR_DIALOG)).getByLabelText("Clear"));
+    await expect(
+      await toasts().findByText("worldClient.expireEntity called from a story"),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("alert", { name: CLEAR_DIALOG })).toBeNull());
   },
 };
 
@@ -127,5 +173,64 @@ export const ShowsLastSeen: Story = {
     await expect(canvas.queryByText(localClock(STORY_NOW - 600_000))).toBeNull();
     await expect(canvas.getByText(localClock(STORY_NOW - 95_000))).toBeVisible();
     await expect(canvas.queryByText(localClock(STORY_NOW - 900_000))).toBeNull();
+  },
+};
+
+const feed = Array.from({ length: 12 }, (_, i) =>
+  detection(`feed-${i}`, "radar-1", { label: `Feed ${i}`, lifetime: { from: ago(100 + i * 10) } }),
+);
+
+const arriving = detection("feed-new", "radar-1", {
+  label: "Arriving report",
+  lifetime: { from: ago(5) },
+});
+
+function scrollerOf(element: HTMLElement): HTMLElement {
+  let node = element.parentElement;
+
+  while (node && node.scrollHeight <= node.clientHeight) node = node.parentElement;
+
+  if (!node) throw new Error("no scroll container");
+
+  return node;
+}
+
+function settle() {
+  return new Promise((resolve) => setTimeout(resolve, 300));
+}
+
+export const FollowsNewReportsAtTop: Story = {
+  beforeEach: () => seedEntities(feed),
+  play: async ({ canvas }) => {
+    const scroller = scrollerOf(await canvas.findByText("Feed 0"));
+
+    await settle();
+    seedEntities([...feed, arriving]);
+
+    const card = await canvas.findByText("Arriving report");
+
+    await waitFor(() =>
+      expect(card.getBoundingClientRect().top).toBeGreaterThanOrEqual(
+        scroller.getBoundingClientRect().top,
+      ),
+    );
+  },
+};
+
+export const HoldsPositionWhenScrolledDown: Story = {
+  beforeEach: () => seedEntities(feed),
+  play: async ({ canvas }) => {
+    const scroller = scrollerOf(await canvas.findByText("Feed 0"));
+
+    scroller.scrollTop = 300;
+    await settle();
+
+    const anchor = canvas.getByText("Feed 5");
+    const before = anchor.getBoundingClientRect().top;
+
+    seedEntities([...feed, arriving]);
+    await canvas.findByText("Arriving report");
+    await settle();
+    await expect(anchor.getBoundingClientRect().top).toBeCloseTo(before, 0);
   },
 };

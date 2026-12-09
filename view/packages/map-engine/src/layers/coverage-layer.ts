@@ -3,6 +3,7 @@ import { GeoJsonLayer } from "@deck.gl/layers";
 import { AFFILIATION_COLORS_RGB } from "../constants";
 import type { Affiliation, BaseLayer, RGBA, ShapeFeature, ShapeProperties } from "../types";
 import { CASED_LINE_WIDTH, LINE_WIDTH, pathCasingColor } from "./path-layer";
+import { stableRows } from "./stable-rows";
 
 function withAlpha(alpha: number): Record<Affiliation, RGBA> {
   return Object.fromEntries(
@@ -29,10 +30,11 @@ export function createCoverageLayer({ data, visible, baseLayer = "dark" }: Cover
   const fill = isSatellite ? FILL_SAT : FILL_DARK;
   const stroke = isSatellite ? STROKE_SAT : STROKE_DARK;
   const layerVisible = visible && data.length > 0;
+  const rows = stableRows(data);
   return [
     new GeoJsonLayer<ShapeProperties>({
       id: "coverage-fill",
-      data,
+      data: rows,
       visible: layerVisible,
       filled: true,
       stroked: false,
@@ -41,7 +43,7 @@ export function createCoverageLayer({ data, visible, baseLayer = "dark" }: Cover
     }),
     new GeoJsonLayer<ShapeProperties>({
       id: "coverage-casing",
-      data,
+      data: rows,
       visible: layerVisible,
       filled: false,
       stroked: true,
@@ -55,7 +57,7 @@ export function createCoverageLayer({ data, visible, baseLayer = "dark" }: Cover
     }),
     new GeoJsonLayer<ShapeProperties>({
       id: "coverage",
-      data,
+      data: rows,
       visible: layerVisible,
       filled: false,
       stroked: true,

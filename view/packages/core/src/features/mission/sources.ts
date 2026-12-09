@@ -3,6 +3,7 @@ import type { ConfigurableComponent, DeviceComponent, Entity } from "@projectqai
 import { ConfigurableState, DeviceState, LinkStatus } from "@projectqai/proto/world";
 
 import { getDeviceName } from "../../lib/api/use-track-utils";
+import type { ChangeSet } from "../aware/utils/transform-entities";
 import { byLabel, getRootId } from "./device-tree";
 
 export type Service = Entity & { device: DeviceComponent };
@@ -120,6 +121,66 @@ export function groupDevices(entities: Map<string, Entity>): DeviceGroups {
   }
 
   return { services, withoutService };
+}
+
+type StoreChange = Pick<
+  ChangeSet,
+  "version" | "updatedIds" | "deletedIds" | "leftIds" | "fullClear"
+>;
+
+function touchesDevice(
+  change: StoreChange,
+  entities: Map<string, Entity>,
+  deviceIds: ReadonlySet<string>,
+): boolean {
+  for (const id of change.deletedIds) {
+    if (deviceIds.has(id)) return true;
+  }
+
+  for (const id of change.leftIds) {
+    if (deviceIds.has(id)) return true;
+  }
+
+  for (const id of change.updatedIds) {
+    if (deviceIds.has(id) || entities.get(id)?.device) return true;
+  }
+
+  return false;
+}
+
+// grouping walks every entity, so it reruns only when a change touched a device. a change this
+// selector missed (the version is not the next one) or a cleared store regroups from scratch
+export function createDeviceGroupsSelector() {
+  let grouped: {
+    entities: Map<string, Entity>;
+    version: number;
+    deviceIds: Set<string>;
+    groups: DeviceGroups;
+  } | null = null;
+
+  return ({ entities, lastChange }: { entities: Map<string, Entity>; lastChange: StoreChange }) => {
+    if (grouped?.entities === entities) {
+      if (grouped.version === lastChange.version) return grouped.groups;
+
+      const next = grouped.version + 1 === lastChange.version && !lastChange.fullClear;
+
+      if (next && !touchesDevice(lastChange, entities, grouped.deviceIds)) {
+        grouped.version = lastChange.version;
+
+        return grouped.groups;
+      }
+    }
+
+    const deviceIds = new Set<string>();
+
+    for (const e of entities.values()) {
+      if (e.device) deviceIds.add(e.id);
+    }
+
+    grouped = { entities, version: lastChange.version, deviceIds, groups: groupDevices(entities) };
+
+    return grouped.groups;
+  };
 }
 
 // a service is a protocol, so only the devices it found say what kinds of source it is. it lists

@@ -1,13 +1,13 @@
-"use no memo";
-
+import type { EditKind } from "@hydris/map-engine/types";
 import {
   initialPaletteState,
   type PaletteMode,
   type PaletteState,
   paletteStateAt,
 } from "@hydris/ui/command-palette/palette-reducer";
-import { KeyboardProvider } from "@hydris/ui/keyboard";
+import { KeyboardProvider, type KeyPress, useBlockKeys } from "@hydris/ui/keyboard";
 import {
+  CollapsedSizeContext,
   ComponentRegistryContext,
   LayoutEditingContext,
   LeafRendererContext,
@@ -21,17 +21,17 @@ import type {
   WidgetGroup,
   WidgetPickerState,
 } from "@hydris/ui/layout/types";
-import { PanelProvider } from "@hydris/ui/panels";
-import { ScreenLockContext } from "@hydris/ui/screen-lock";
+import { toast } from "@hydris/ui/lib/sonner";
+import { isBlockedWhileLocked, isPaletteShortcut, ScreenLockContext } from "@hydris/ui/screen-lock";
 import type { Entity } from "@projectqai/proto/world";
 import { type ComponentType, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { View } from "react-native";
 import Animated, { ReduceMotion, useSharedValue, withTiming } from "react-native-reanimated";
 import { scheduleOnRN } from "react-native-worklets";
 
+import { errorMessage } from "../../lib/api/error-message";
 import { useEntityMutation } from "../../lib/api/use-entity-mutation";
 import { getEntityName } from "../../lib/api/use-track-utils";
-import { toast } from "../../lib/sonner";
 import { buildShareViewUrl, copyShareableLink } from "../../lib/use-url-params";
 import { DropZone } from "../mission-pack/drop-zone";
 import { CameraPaneProvider } from "./camera-pane-context";
@@ -52,43 +52,55 @@ import { Z } from "./constants";
 import { useDeepLink } from "./hooks/use-deep-link";
 import { useEscapeHandler } from "./hooks/use-escape-handler";
 import { useLayoutManager } from "./hooks/use-layout-manager";
-import { COMPONENT_LABELS, COMPONENT_REGISTRY } from "./layouts";
+import { collapsedSizeOf, COMPONENT_LABELS, COMPONENT_REGISTRY } from "./layouts";
 import { PaletteContext, type PaletteContextValue } from "./palette-context";
 import { PIPProvider } from "./pip-context";
 import { PIPPlayer } from "./pip-player";
-import {
-  PlacementContext,
-  type PlacementContextValue,
-  type PlacementOptions,
-  placementResetRef,
-} from "./placement-context";
+import { PlacementContext, type PlacementContextValue } from "./placement-context";
 import { PRESETS } from "./presets";
-import { useBullseyeStore } from "./store/bullseye-store";
 import { useChatStore } from "./store/chat-store";
-import { selectEditPending, useEditStore } from "./store/edit-store";
 import { useEntityStore } from "./store/entity-store";
+import { followAppVisibility } from "./store/follow-app-visibility";
 import { mapEngineActions, useMapEngineStore } from "./store/map-engine-store";
-import { useMissionKitStore } from "./store/mission-kit-store";
 import {
+  attachModeFader,
+  type CoordDraft,
+  type PlacementOptions,
+  selectArmedTool,
   selectCanFinishPath,
-  selectPathKind,
+  selectEditingEntityId,
+  selectEditKind,
+  selectEditPending,
+  selectEditRings,
+  selectIsCustomizing,
   selectPathPointCount,
   selectPathPointsRemaining,
   selectPathRings,
-  usePathStore,
-} from "./store/path-store";
+  selectPlacement,
+  selectSwapSourceId,
+  useMapModeStore,
+} from "./store/map-mode-store";
+import { useMissionKitStore } from "./store/mission-kit-store";
 import { useRadialMenuStore } from "./store/radial-menu-store";
-import { saveEdit } from "./store/save-edit";
-import { savePath } from "./store/save-path";
-import { standDownModes } from "./store/stand-down";
-import { useTabStore } from "./store/tab-store";
+import { saveFinished } from "./store/save-finished";
 import { TOOL } from "./utils/map-paths";
-import { shareViewUrlDeps } from "./utils/share-view-url-deps";
+import { shareViewUrlDeps, shownDetailTabOfSelection } from "./utils/share-view-url-deps";
 
 type AwareContentProps = {
   additionalWidgets?: WidgetGroup[];
   commandButtonRight?: boolean;
 };
+
+function presetIndex(e: KeyPress) {
+  if (!e.key.startsWith("F") || e.altKey || e.metaKey || e.ctrlKey) return -1;
+
+  const idx = parseInt(e.key.slice(1), 10) - 1;
+
+  return idx >= 0 && idx < PRESETS.length ? idx : -1;
+}
+
+// preset keys pass the lock so their handler can still block the browser default
+const isBlockedExceptPresetKeys = (e: KeyPress) => isBlockedWhileLocked(e) && presetIndex(e) < 0;
 
 function useModeBarTransition(active: boolean) {
   const progress = useSharedValue(active ? 1 : 0);
@@ -121,7 +133,6 @@ function AwareContent({ additionalWidgets, commandButtonRight }: AwareContentPro
   const {
     activePresetId,
     layoutTree,
-    swapSourceId,
     totalPanes,
     mapVisible,
     isLayoutModified,
@@ -134,32 +145,38 @@ function AwareContent({ additionalWidgets, commandButtonRight }: AwareContentPro
     handleResetToPreset,
     handleChangeContent,
     handleRatioChange,
-    clearSwapSource,
+    handleOpenTimeline,
     applyExternalLayout,
     saveCustomTree,
     clearCustomTree,
   } = useLayoutManager(additionalComponentIds);
 
-  const [isCustomizing, setIsCustomizing] = useState(false);
+  const isCustomizing = useMapModeStore(selectIsCustomizing);
+  const swapSourceId = useMapModeStore(selectSwapSourceId);
   const [isScreenLocked, setIsScreenLocked] = useState(false);
   const customizeProgress = useSharedValue(0);
   const isTouchInput = useMapEngineStore((s) => s.pointerType === "touch");
-  const pathKind = usePathStore(selectPathKind);
-  const rangeActive = pathKind === "range";
-  const drawingKind = pathKind === "range" ? null : pathKind;
-  const bullseyePlacing = useBullseyeStore((s) => s.isPlacing);
-  const pathPointsLeft = usePathStore(selectPathPointsRemaining);
-  const pathCanUndo = usePathStore(selectPathPointCount) > 0;
-  const pathRings = usePathStore(selectPathRings);
-  const pathCanFinish = usePathStore(selectCanFinishPath);
-  const editingEntityId = useEditStore((s) => s.entityId);
-  const editingKind = useEditStore((s) => s.kind);
-  const editingRings = useEditStore((s) => s.rings);
-  const editCanUndo = useEditStore(selectEditPending);
+  const armedTool = useMapModeStore(selectArmedTool);
+  const rangeActive = armedTool === "range";
+  const drawingKind = armedTool === "range" || armedTool === "bullseye" ? null : armedTool;
+  const bullseyePlacing = armedTool === "bullseye";
+  const pathPointsLeft = useMapModeStore(selectPathPointsRemaining);
+  const pathCanUndo = useMapModeStore(selectPathPointCount) > 0;
+  const pathRings = useMapModeStore(selectPathRings);
+  const pathCanFinish = useMapModeStore(selectCanFinishPath);
+  const editingEntityId = useMapModeStore(selectEditingEntityId);
+  const editKind = useMapModeStore(selectEditKind);
+  const editingRings = useMapModeStore(selectEditRings);
+  const editCanUndo = useMapModeStore(selectEditPending);
+  const lastEditKindRef = useRef<EditKind>("range");
 
-  const [placementEntity, setPlacementEntity] = useState<Entity | null>(null);
+  if (editKind) lastEditKindRef.current = editKind;
+
+  const editingKind = lastEditKindRef.current;
+
+  const placement = useMapModeStore(selectPlacement);
   const placementProgress = useSharedValue(0);
-  const isPlacing = placementEntity !== null;
+  const isPlacing = placement !== null;
   const { mounted: bullseyeBarMounted, progress: bullseyeProgress } = useModeBarTransition(
     bullseyePlacing && !isPlacing && !isCustomizing,
   );
@@ -172,18 +189,26 @@ function AwareContent({ additionalWidgets, commandButtonRight }: AwareContentPro
   const { mounted: editBarMounted, progress: editProgress } = useModeBarTransition(
     editingEntityId !== null && !isPlacing && !isCustomizing,
   );
-  const placementEntityExists = useEntityStore(
-    (state) => placementEntity === null || state.entities.has(placementEntity.id),
-  );
-  const cameraBeforePlacementRef = useRef<{ lat: number; lng: number; zoom: number } | null>(null);
-  const placementConfirmRef = useRef<PlacementOptions["onConfirm"]>(undefined);
-  const [coordEntry, setCoordEntry] = useState<{
-    latitude: number;
-    longitude: number;
-    altitude?: number;
-  } | null>(null);
-  const [pendingAltitude, setPendingAltitude] = useState<number | null>(null);
   const { updateEntityLocation } = useEntityMutation();
+
+  useEffect(
+    () =>
+      attachModeFader({
+        in: (kind) => {
+          const progress = kind === "placement" ? placementProgress : customizeProgress;
+
+          progress.value = withTiming(1, { duration: 280 });
+        },
+        out: (kind, done) => {
+          const progress = kind === "placement" ? placementProgress : customizeProgress;
+
+          progress.value = withTiming(0, { duration: 220 }, (finished) => {
+            if (finished) scheduleOnRN(done);
+          });
+        },
+      }),
+    [customizeProgress, placementProgress],
+  );
 
   const [paletteState, setPaletteState] = useState<PaletteState | null>(null);
   const openPalette = useCallback((mode: PaletteMode = { kind: "root" }) => {
@@ -218,48 +243,17 @@ function AwareContent({ additionalWidgets, commandButtonRight }: AwareContentPro
     [openPalette],
   );
 
-  const finishExitCustomize = useCallback(() => {
-    setIsCustomizing(false);
-    clearSwapSource();
-  }, [clearSwapSource]);
+  const openHistoryImport = useCallback(
+    () => openPalette({ kind: "history-import" }),
+    [openPalette],
+  );
 
-  const exitCustomize = useCallback(() => {
-    customizeProgress.value = withTiming(0, { duration: 220 }, (finished) => {
-      if (finished) scheduleOnRN(finishExitCustomize);
-    });
-  }, [customizeProgress, finishExitCustomize]);
+  const enterCustomize = useCallback(
+    () => useMapModeStore.getState().enter({ kind: "customize" }),
+    [],
+  );
 
-  const finishExitPlacement = useCallback(() => {
-    placementConfirmRef.current = undefined;
-    setPlacementEntity(null);
-    setCoordEntry(null);
-    setPendingAltitude(null);
-  }, []);
-
-  const exitPlacement = useCallback(() => {
-    // eslint-disable-next-line react-compiler/react-compiler
-    placementProgress.value = withTiming(0, { duration: 220 }, (finished) => {
-      if (finished) scheduleOnRN(finishExitPlacement);
-    });
-  }, [placementProgress, finishExitPlacement]);
-
-  useEffect(() => {
-    placementResetRef.current = exitPlacement;
-    return () => {
-      placementResetRef.current = null;
-    };
-  }, [exitPlacement]);
-
-  useEffect(() => {
-    if (!placementEntityExists) exitPlacement();
-  }, [placementEntityExists, exitPlacement]);
-
-  const enterCustomize = useCallback(() => {
-    if (isPlacing) exitPlacement();
-    setIsCustomizing(true);
-
-    customizeProgress.value = withTiming(1, { duration: 280 });
-  }, [customizeProgress, isPlacing, exitPlacement]);
+  const exitCustomize = useCallback(() => useMapModeStore.getState().exit("customize"), []);
 
   const enterPlacement = useCallback(
     (entity: Entity, options?: PlacementOptions) => {
@@ -267,104 +261,92 @@ function AwareContent({ additionalWidgets, commandButtonRight }: AwareContentPro
         toast.error("Add a map to a pane first to position entities");
         return;
       }
-      if (isCustomizing) exitCustomize();
-      standDownModes();
-      cameraBeforePlacementRef.current = mapEngineActions.getView();
-      const recenterAt =
-        options?.recenterAt ??
-        (options?.recenter && entity.geo
-          ? { lat: entity.geo.latitude, lng: entity.geo.longitude }
-          : undefined);
-      if (recenterAt) mapEngineActions.flyTo(recenterAt.lat, recenterAt.lng);
-      placementConfirmRef.current = options?.onConfirm;
-      setPlacementEntity(entity);
+
+      useMapModeStore.getState().enter({ kind: "placement", entity, options });
       setPaletteState(null);
-      placementProgress.value = withTiming(1, { duration: 280 });
     },
-    [placementProgress, isCustomizing, exitCustomize, mapVisible],
+    [mapVisible],
   );
 
-  const confirmPlacement = useCallback(async () => {
-    if (!placementEntity) return;
-    if (!useEntityStore.getState().entities.has(placementEntity.id)) {
-      toast.error("Entity no longer available");
-      exitPlacement();
-      return;
-    }
-    const view = mapEngineActions.getView();
-    if (!view) return;
-    try {
-      const confirm = placementConfirmRef.current;
-      if (confirm) {
-        await confirm({ lat: view.lat, lng: view.lng, alt: pendingAltitude ?? undefined });
-      } else {
-        await updateEntityLocation(placementEntity, {
-          latitude: view.lat,
-          longitude: view.lng,
-          altitude: pendingAltitude ?? undefined,
-        });
-      }
-      toast.success(`Position set for ${getEntityName(placementEntity)}`);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to set position");
-    }
-    exitPlacement();
-  }, [placementEntity, updateEntityLocation, exitPlacement, pendingAltitude]);
+  const confirmPlacement = useCallback(
+    () =>
+      useMapModeStore.getState().confirmPlacement(async (shown, view) => {
+        if (!useEntityStore.getState().entities.has(shown.entity.id)) {
+          toast.error("Entity no longer available");
 
-  const applyTypedCoords = useCallback(
-    (coords: { latitude: number; longitude: number; altitude?: number }) => {
-      mapEngineActions.flyTo(coords.latitude, coords.longitude, undefined, 0);
-      setPendingAltitude(coords.altitude ?? null);
-      setCoordEntry(null);
-    },
+          return;
+        }
+
+        const altitude = shown.pendingAltitude ?? undefined;
+
+        try {
+          if (shown.onConfirm) {
+            await shown.onConfirm({ lat: view.lat, lng: view.lng, alt: altitude });
+          } else {
+            await updateEntityLocation(shown.entity, {
+              latitude: view.lat,
+              longitude: view.lng,
+              altitude,
+            });
+          }
+
+          toast.success(`Position set for ${getEntityName(shown.entity)}`);
+        } catch (err) {
+          toast.error(errorMessage(err) || "Failed to set position");
+        }
+      }),
+    [updateEntityLocation],
+  );
+
+  const applyTypedCoords = useCallback((coords: CoordDraft) => {
+    mapEngineActions.flyTo(coords.latitude, coords.longitude, undefined, 0);
+    useMapModeStore
+      .getState()
+      .updatePlacement({ pendingAltitude: coords.altitude ?? null, coordEntry: null });
+  }, []);
+
+  const openCoordEntry = useCallback(() => {
+    const shown = selectPlacement(useMapModeStore.getState());
+    const view = mapEngineActions.getView();
+    useMapModeStore.getState().updatePlacement({
+      coordEntry: {
+        latitude: view.lat,
+        longitude: view.lng,
+        altitude: shown?.pendingAltitude ?? shown?.entity.geo?.altitude,
+      },
+    });
+  }, []);
+
+  const closeCoordEntry = useCallback(
+    () => useMapModeStore.getState().updatePlacement({ coordEntry: null }),
     [],
   );
 
-  const openCoordEntry = useCallback(() => {
-    const view = mapEngineActions.getView();
-    setCoordEntry({
-      latitude: view.lat,
-      longitude: view.lng,
-      altitude: pendingAltitude ?? placementEntity?.geo?.altitude,
-    });
-  }, [placementEntity, pendingAltitude]);
-
-  const cancelPlacement = useCallback(() => {
-    const cam = cameraBeforePlacementRef.current;
-    if (cam) mapEngineActions.flyTo(cam.lat, cam.lng, undefined, undefined, cam.zoom);
-    exitPlacement();
-  }, [exitPlacement]);
-
   const placementCtx = useMemo<PlacementContextValue>(
-    () => ({ enterPlacement, exitPlacement, isPlacing, canPlace: mapVisible }),
-    [enterPlacement, exitPlacement, isPlacing, mapVisible],
+    () => ({ enterPlacement, canPlace: mapVisible }),
+    [enterPlacement, mapVisible],
   );
 
   useEffect(() => {
-    if (isPlacing && !mapVisible) exitPlacement();
-  }, [isPlacing, mapVisible, exitPlacement]);
+    if (isPlacing && !mapVisible) useMapModeStore.getState().exit("placement");
+  }, [isPlacing, mapVisible]);
 
   const handleShareView = useCallback(() => {
     const fullUrl = buildShareViewUrl(
       shareViewUrlDeps({
         getMapView: () => mapEngineActions.getView(),
-        getTab: () => useTabStore.getState().activeDetailTab,
+        getTab: shownDetailTabOfSelection,
       }),
     );
-    if (fullUrl) copyShareableLink(fullUrl);
+
+    if (fullUrl) void copyShareableLink(fullUrl);
   }, []);
 
   useEscapeHandler({
-    swapSourceId,
-    clearSwapSource,
-    isCustomizing,
-    exitCustomize,
-    isPlacing,
-    exitPlacement,
-    pickerOpen: pickerState !== null,
-    closePicker,
     entityPickerOpen: entityPickerState !== null,
     closeEntityPicker,
+    widgetPickerOpen: pickerState !== null,
+    closeWidgetPicker: closePicker,
   });
 
   const extendedRegistry = useMemo(() => {
@@ -380,10 +362,12 @@ function AwareContent({ additionalWidgets, commandButtonRight }: AwareContentPro
     return { components, labels };
   }, [additionalWidgets]);
 
+  const keysBlocked = isScreenLocked && !paletteState;
+
   useEffect(() => {
     if (process.env.EXPO_OS !== "web") return;
     const handler = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === "k") {
+      if (isPaletteShortcut(e)) {
         e.preventDefault();
         setPaletteState((v) => {
           if (v) return null;
@@ -393,17 +377,20 @@ function AwareContent({ additionalWidgets, commandButtonRight }: AwareContentPro
         });
         return;
       }
-      if (e.key.startsWith("F") && !e.altKey && !e.metaKey && !e.ctrlKey) {
-        const idx = parseInt(e.key.slice(1), 10) - 1;
-        if (idx >= 0 && idx < PRESETS.length) {
-          e.preventDefault();
-          handlePresetSelect(PRESETS[idx]!.id);
-        }
+
+      const idx = presetIndex(e);
+
+      if (idx >= 0) {
+        e.preventDefault();
+
+        if (!isScreenLocked) handlePresetSelect(PRESETS[idx]!.id);
       }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [handlePresetSelect]);
+  }, [handlePresetSelect, isScreenLocked]);
+
+  useBlockKeys(keysBlocked ? isBlockedExceptPresetKeys : null);
 
   const editingCtx = useMemo<LayoutEditingContextValue>(
     () => ({
@@ -446,7 +433,7 @@ function AwareContent({ additionalWidgets, commandButtonRight }: AwareContentPro
         content: (
           <PlacementBarContent
             onConfirm={confirmPlacement}
-            onAbort={cancelPlacement}
+            onAbort={() => useMapModeStore.getState().abortPlacement()}
             onTypeCoordinates={openCoordEntry}
           />
         ),
@@ -455,7 +442,9 @@ function AwareContent({ additionalWidgets, commandButtonRight }: AwareContentPro
       ? {
           progress: bullseyeProgress,
           isActive: bullseyePlacing && !isCustomizing,
-          content: <BullseyeBarContent onCancel={standDownModes} />,
+          content: (
+            <BullseyeBarContent onCancel={() => useMapModeStore.getState().exit("bullseye")} />
+          ),
         }
       : drawBarMounted
         ? {
@@ -468,14 +457,14 @@ function AwareContent({ additionalWidgets, commandButtonRight }: AwareContentPro
                 label={drawingKind ? TOOL[drawingKind].label : ""}
                 canUndo={pathCanUndo}
                 rings={pathRings}
-                onRingsChange={(rings) => usePathStore.getState().setRings(rings)}
+                onRingsChange={(rings) => useMapModeStore.getState().setRings(rings)}
                 onFinish={
                   pathPointsLeft === null && pathCanFinish
-                    ? () => void savePath(usePathStore.getState().finish())
+                    ? () => void saveFinished(useMapModeStore.getState().finish())
                     : undefined
                 }
-                onUndo={() => usePathStore.getState().undo()}
-                onCancel={() => usePathStore.getState().cancel()}
+                onUndo={() => useMapModeStore.getState().undo()}
+                onCancel={() => useMapModeStore.getState().exit("drawing")}
               />
             ),
           }
@@ -489,9 +478,9 @@ function AwareContent({ additionalWidgets, commandButtonRight }: AwareContentPro
                   kind={editingKind}
                   canUndo={editCanUndo}
                   rings={TOOL[editingKind].rings ? editingRings : undefined}
-                  onRingsChange={(rings) => useEditStore.getState().setRings(rings)}
-                  onUndo={() => useEditStore.getState().undo()}
-                  onEnd={() => void saveEdit(useEditStore.getState().end())}
+                  onRingsChange={(rings) => useMapModeStore.getState().setRings(rings)}
+                  onUndo={() => useMapModeStore.getState().undo()}
+                  onEnd={() => void saveFinished(useMapModeStore.getState().finish())}
                 />
               ),
             }
@@ -505,9 +494,9 @@ function AwareContent({ additionalWidgets, commandButtonRight }: AwareContentPro
                     label={TOOL.range.label}
                     canUndo={pathCanUndo}
                     onFinish={() => {
-                      void savePath(usePathStore.getState().finish());
+                      void saveFinished(useMapModeStore.getState().finish());
                     }}
-                    onUndo={() => usePathStore.getState().undo()}
+                    onUndo={() => useMapModeStore.getState().undo()}
                   />
                 ),
               }
@@ -521,6 +510,7 @@ function AwareContent({ additionalWidgets, commandButtonRight }: AwareContentPro
             <TopBar
               activePresetId={activePresetId}
               onPresetSelect={handlePresetSelect}
+              onOpenTimeline={handleOpenTimeline}
               customizeProgress={customizeProgress}
               isCustomizing={isCustomizing}
               onCustomize={enterCustomize}
@@ -533,13 +523,20 @@ function AwareContent({ additionalWidgets, commandButtonRight }: AwareContentPro
             />
 
             <View style={{ flex: 1 }}>
-              <View className="flex flex-1">
+              <View
+                // the overlay below stops touches only; inert also keeps focus and typing out
+                // @ts-expect-error inert is a React Native Web prop
+                inert={isScreenLocked}
+                className="flex flex-1"
+              >
                 <ComponentRegistryContext.Provider value={extendedRegistry}>
                   <LayoutEditingContext.Provider value={editingCtx}>
                     <LeafRendererContext.Provider value={PaneShell}>
-                      <Animated.View style={[{ flex: 1 }, layoutOpacity]}>
-                        <LayoutRenderer node={layoutTree} />
-                      </Animated.View>
+                      <CollapsedSizeContext value={collapsedSizeOf}>
+                        <Animated.View style={[{ flex: 1 }, layoutOpacity]}>
+                          <LayoutRenderer node={layoutTree} />
+                        </Animated.View>
+                      </CollapsedSizeContext>
                     </LeafRendererContext.Provider>
                   </LayoutEditingContext.Provider>
                 </ComponentRegistryContext.Provider>
@@ -614,16 +611,16 @@ function AwareContent({ additionalWidgets, commandButtonRight }: AwareContentPro
                 }}
               />
             )}
-            {isPlacing && coordEntry && (
+            {placement?.coordEntry && (
               <CoordinateEntryModal
-                initial={coordEntry}
+                initial={placement.coordEntry}
                 onApply={applyTypedCoords}
-                onClose={() => setCoordEntry(null)}
+                onClose={closeCoordEntry}
               />
             )}
             <FloatingChatInput />
             <PIPPlayer minTop={70} />
-            <DropZone onImported={openMissionHealth} />
+            <DropZone onImported={openMissionHealth} onImportIntoHistory={openHistoryImport} />
           </View>
         </PaletteContext.Provider>
       </PlacementContext.Provider>
@@ -648,8 +645,10 @@ export default function AwareScreen({
   useEffect(() => {
     startStream();
     startChatStream();
-    useMissionKitStore.getState().fetch();
+    const releaseStreams = followAppVisibility();
+    void useMissionKitStore.getState().fetch();
     return () => {
+      releaseStreams();
       stopStream();
       stopChatStream();
     };
@@ -659,7 +658,7 @@ export default function AwareScreen({
 
   return (
     <KeyboardProvider>
-      <PanelProvider>
+      <View className="flex-1">
         <PIPProvider>
           <CameraPaneProvider isInPane={() => false}>
             <AwareContent
@@ -668,7 +667,7 @@ export default function AwareScreen({
             />
           </CameraPaneProvider>
         </PIPProvider>
-      </PanelProvider>
+      </View>
     </KeyboardProvider>
   );
 }

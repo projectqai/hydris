@@ -18,14 +18,16 @@ func init() {
 		SerialWrite: serialWrite,
 		SerialClose: serialClose,
 
-		BLEWatch:        bleWatch,
-		BLEConnect:      bleConnect,
-		BLEDisconnect:   bleDisconnect,
-		BLERead:         bleRead,
-		BLEWrite:        bleWrite,
-		BLESubscribe:    bleSubscribe,
-		BLEUnsubscribe:  bleUnsubscribe,
-		BLEOnDisconnect: bleOnDisconnect,
+		BLEWatch:               bleWatch,
+		BLEConnect:             bleConnect,
+		BLEDisconnect:          bleDisconnect,
+		BLERead:                bleRead,
+		BLEWrite:               bleWrite,
+		BLEWriteWithResponse:   bleWriteWithResponse,
+		BLEWatchAdvertisements: bleWatchAdvertisements,
+		BLESubscribe:           bleSubscribe,
+		BLEUnsubscribe:         bleUnsubscribe,
+		BLEOnDisconnect:        bleOnDisconnect,
 
 		MDNSAdvertise: mdnsAdvertise,
 		MDNSBrowse:    mdnsBrowse,
@@ -34,5 +36,13 @@ func init() {
 		JoystickOpen:  joystickOpen,
 		JoystickRead:  joystickRead,
 		JoystickClose: joystickClose,
+
+		CameraWatch: cameraWatch,
+		CameraOpen:  cameraOpen,
+		CameraRead:  cameraRead,
+		CameraClose: cameraClose,
+
+		CameraControls:    cameraControls,
+		CameraSetControls: cameraSetControls,
 	}
 }

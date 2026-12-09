@@ -18,6 +18,7 @@ function rowText(color?: string) {
 
 export const ROW_TEXT_STYLES = {
   plain: rowText(),
-  onGreen: rowText("text-foreground dark:text-control-input"),
+  onGreen: rowText("text-on-green"),
   locked: rowText("text-muted-foreground/85"),
+  onGrey: rowText("text-muted-foreground"),
 };

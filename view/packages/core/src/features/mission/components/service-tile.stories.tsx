@@ -47,7 +47,7 @@ const meta = {
   args: { serviceId: cameraDebugger.id, onPress: fn(), highlighted: false },
   argTypes: { serviceId: { control: false } },
   parameters: { layout: "centered" },
-  beforeEach: () => seedEntities([cameraDebugger, gateCamera], { isConnected: true }),
+  beforeEach: () => seedEntities([cameraDebugger, gateCamera], { stream: { kind: "connected" } }),
   decorators: [
     (Story) => (
       <View className="h-[198px] w-[270px]">
@@ -69,7 +69,7 @@ export const Default: Story = {
 };
 
 export const ListsDirectChildrenMostSevereFirst: Story = {
-  beforeEach: () => seedEntities(fourDevices, { isConnected: true }),
+  beforeEach: () => seedEntities(fourDevices, { stream: { kind: "connected" } }),
   play: async ({ canvas, step }) => {
     const tile = () => canvas.getByRole("button", { name: /^Camera Debugger/ });
 
@@ -96,7 +96,7 @@ export const ListsDirectChildrenMostSevereFirst: Story = {
             ConfigurableState.ConfigurableStateConflict,
           ),
         ],
-        { isConnected: true },
+        { stream: { kind: "connected" } },
       );
       await waitFor(() =>
         expect(tile()).toHaveTextContent(
@@ -121,7 +121,7 @@ export const FailingCamera: Story = {
         ),
         dockCamera(ConfigurableState.ConfigurableStateFailed, DOCK_ERROR),
       ],
-      { isConnected: true },
+      { stream: { kind: "connected" } },
     ),
   play: async ({ canvas }) => {
     await expect(canvas.getByRole("button", { name: /^Camera Debugger/ })).toHaveTextContent(
@@ -134,7 +134,7 @@ const wildlifeCameras = service(notSetUpCameraService("wildlife.service", "Wildl
 
 export const NeverSetUp: Story = {
   args: { serviceId: wildlifeCameras.id },
-  beforeEach: () => seedEntities([wildlifeCameras], { isConnected: true }),
+  beforeEach: () => seedEntities([wildlifeCameras], { stream: { kind: "connected" } }),
   play: async ({ canvas }) => {
     await expect(canvas.getByRole("button", { name: /^Wildlife cameras/ })).toHaveTextContent(
       /^Wildlife camerasWildlife cameras$/,

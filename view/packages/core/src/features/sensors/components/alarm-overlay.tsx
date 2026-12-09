@@ -1,11 +1,10 @@
-"use no memo";
-
+import { toast } from "@hydris/ui/lib/sonner";
 import { useEffect } from "react";
 import { Platform, Vibration } from "react-native";
 
 import { useEntityMutation } from "../../../lib/api/use-entity-mutation";
-import { useEntityStore } from "../../aware/store/entity-store";
-import { useAlarmStore } from "../alarm-store";
+import { getLiveEntity } from "../../aware/store/entity-store";
+import { type AlarmState, useAlarmStore } from "../alarm-store";
 import { useAlarmAudio } from "../use-alarm-audio";
 import { useAlarmEffects } from "../use-alarm-effects";
 import { AlarmModal } from "./alarm-modal";
@@ -36,17 +35,17 @@ export function AlarmOverlay() {
     };
   }, [isActive, player]);
 
-  const handleAcknowledge = (sensorId: string) => {
-    acknowledge(sensorId);
-    const entity = useEntityStore.getState().entities.get(sensorId);
+  const handleAcknowledge = (alarm: AlarmState) => {
+    acknowledge(alarm.sensorId);
+    const entity = getLiveEntity(alarm.sensorId);
     if (!entity) return;
     const configValue = entity.config?.value ?? entity.configurable?.value;
-    pushDeviceConfig(entity, { ...((configValue ?? {}) as object), cooldown: true }).catch(
-      () => {},
+    pushDeviceConfig(entity, { ...((configValue ?? {}) as object), cooldown: true }).catch(() =>
+      toast.error(`Cooldown not set on ${alarm.sensorName}`),
     );
   };
 
   if (!topAlarm) return null;
 
-  return <AlarmModal alarm={topAlarm} onAcknowledge={() => handleAcknowledge(topAlarm.sensorId)} />;
+  return <AlarmModal alarm={topAlarm} onAcknowledge={() => handleAcknowledge(topAlarm)} />;
 }

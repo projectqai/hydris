@@ -8,16 +8,15 @@ import { useCameraPaneContext } from "../../camera-pane-context";
 import { usePIPContext } from "../../pip-context";
 import type { StreamStatus } from "./connection-overlay";
 import { StreamPreviewContext } from "./connection-overlay";
-import { resolveStreamUrl } from "./resolve-stream-url";
 import { VideoStream } from "./video-stream";
 
-type FeedProps = { entityId: string; stream: MediaStream; index: number };
+type FeedProps = { stream: MediaStream; index: number };
 
 export function getStreamLabel(stream: MediaStream, index: number): string {
   return stream.label || `CAM-${index + 1}`;
 }
 
-export function VideoFeedLabel({ stream, index }: Omit<FeedProps, "entityId">) {
+export function VideoFeedLabel({ stream, index }: FeedProps) {
   const t = useThemeColors();
 
   return (
@@ -32,14 +31,19 @@ export function VideoFeedLabel({ stream, index }: Omit<FeedProps, "entityId">) {
 
 export function VideoFeed({
   entityId,
-  stream,
-  index,
+  component,
+  embedUrl,
   objectFit,
   enabled,
   cameraEntityId,
   onPreviewStatus,
   className,
-}: FeedProps & {
+}: {
+  entityId: string;
+  // the component of entityId played (CameraFeed.component), undefined when it isn't playable
+  component: string | undefined;
+  // a web page to embed instead, see CameraFeed.embedUrl
+  embedUrl?: string;
   objectFit: "contain" | "cover";
   enabled: boolean;
   cameraEntityId?: string;
@@ -50,9 +54,8 @@ export function VideoFeed({
   const t = useThemeColors();
   const { isInPIP } = usePIPContext();
   const cameraPaneContext = useCameraPaneContext();
-  const resolved = resolveStreamUrl(stream, entityId, index);
-  const isInPIPWindow = isInPIP(entityId, resolved.url);
-  const isInPane = cameraPaneContext?.isInPane(entityId) ?? false;
+  const isInPIPWindow = !!component && isInPIP(entityId, component);
+  const isInPane = cameraPaneContext?.isInPane(cameraEntityId ?? entityId) ?? false;
   const isPaused = isInPIPWindow || isInPane;
 
   return (
@@ -65,8 +68,9 @@ export function VideoFeed({
       {enabled && !isPaused && (
         <StreamPreviewContext value={onPreviewStatus ?? null}>
           <VideoStream
-            url={resolved.url}
-            protocol={resolved.protocol}
+            entityId={entityId}
+            component={component}
+            embedUrl={embedUrl}
             objectFit={objectFit}
             cameraEntityId={cameraEntityId}
           />

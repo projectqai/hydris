@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { answersPush } from "./use-config-handshake";
 
-vi.mock("../../../lib/sonner", () => ({ toast: {} }));
+vi.mock("@hydris/ui/lib/sonner", () => ({ toast: {} }));
 
 const PUSHED = 4n;
 

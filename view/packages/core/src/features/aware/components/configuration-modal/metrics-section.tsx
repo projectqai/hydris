@@ -1,5 +1,3 @@
-"use no memo";
-
 import { useThemeColors } from "@hydris/ui/lib/theme";
 import { cn } from "@hydris/ui/lib/utils";
 import { Progress, ProgressIndicator, ProgressTrack } from "@hydris/ui/progress";
@@ -21,6 +19,8 @@ import {
 } from "lucide-react-native";
 import { Text, View } from "react-native";
 
+import type { Timestamp } from "../../../../lib/api/use-track-utils";
+import { useNowSince } from "../../../../lib/use-now-since";
 import { useEntityStore } from "../../store/entity-store";
 import type { MetricCategory } from "../../utils/format-metrics";
 import {
@@ -50,7 +50,7 @@ export function MetricsSection({
   sharedTimestamp,
 }: {
   entity: Entity;
-  sharedTimestamp: { seconds: bigint } | null;
+  sharedTimestamp: Timestamp | null;
 }) {
   const t = useThemeColors();
   const liveEntity = useEntityStore((s) => s.entities.get(entity.id));
@@ -84,7 +84,7 @@ export function MetricsSection({
                 category={group.category}
                 label={group.label}
                 first={gi === 0}
-                timestamp={groupTimestamp ? formatRelativeTime(groupTimestamp) : undefined}
+                timestamp={groupTimestamp}
               />
             )}
             {group.metrics.map((metric, i) => (
@@ -110,16 +110,18 @@ function SectionHeader({
   category: MetricCategory;
   label: string;
   first: boolean;
-  timestamp?: string;
+  timestamp: Timestamp | null;
 }) {
   const t = useThemeColors();
   const Icon = CATEGORY_ICONS[category];
+  const now = useNowSince(timestamp);
+  const age = timestamp ? formatRelativeTime(timestamp, now) : undefined;
 
   return (
     <View
       accessible
       accessibilityRole="header"
-      accessibilityLabel={timestamp ? `${label}, ${timestamp}` : label}
+      accessibilityLabel={age ? `${label}, ${age}` : label}
       className={cn(
         "flex-row items-center gap-1.5 px-5 pt-3 pb-1",
         !first && "border-foreground/10 border-t",
@@ -129,43 +131,52 @@ function SectionHeader({
       <Text className="text-foreground/75 text-11 font-mono tracking-widest uppercase">
         {label}
       </Text>
-      {timestamp && (
+      {age && (
         <>
           <View className="flex-1" />
-          <Text className="text-muted-foreground font-mono text-xs">{timestamp}</Text>
+          <Text className="text-muted-foreground font-mono text-xs">{age}</Text>
         </>
       )}
     </View>
   );
 }
 
-function metricA11yLabel(metric: Metric): string {
+function metricA11yLabel(metric: Metric, age: string | undefined): string {
   const base = `${getMetricLabel(metric)}: ${formatMetricValue(metric)}`;
-  if (!metric.measuredAt) return base;
-  return `${base}, ${formatRelativeTime(metric.measuredAt)}`;
+
+  if (!age) return base;
+
+  return `${base}, ${age}`;
 }
 
-function MetricTimestamp({ metric }: { metric: Metric }) {
-  if (!metric.measuredAt) return null;
+function MetricTimestamp({ age }: { age: string | undefined }) {
+  if (!age) return null;
   return (
     <Text className="text-muted-foreground shrink-0 text-right font-mono text-xs" numberOfLines={1}>
-      {formatRelativeTime(metric.measuredAt)}
+      {age}
     </Text>
   );
 }
 
+type RowProps = { metric: Metric; age: string | undefined; showTimestamp: boolean };
+
 function MetricRow({ metric, showTimestamp }: { metric: Metric; showTimestamp: boolean }) {
+  const now = useNowSince(metric.measuredAt);
+  const age = metric.measuredAt ? formatRelativeTime(metric.measuredAt, now) : undefined;
   const visual = getMetricVisual(metric);
 
-  if (visual === "gauge") return <GaugeRow metric={metric} showTimestamp={showTimestamp} />;
-  return <ValueRow metric={metric} showTimestamp={showTimestamp} />;
+  const row = { metric, age, showTimestamp };
+
+  if (visual === "gauge") return <GaugeRow {...row} />;
+
+  return <ValueRow {...row} />;
 }
 
-function ValueRow({ metric, showTimestamp }: { metric: Metric; showTimestamp: boolean }) {
+function ValueRow({ metric, age, showTimestamp }: RowProps) {
   return (
     <View
       accessible
-      accessibilityLabel={metricA11yLabel(metric)}
+      accessibilityLabel={metricA11yLabel(metric, age)}
       className="flex-row items-baseline justify-between px-5 py-2"
     >
       <Text className="text-foreground/80 flex-1 font-sans text-sm" numberOfLines={1}>
@@ -173,20 +184,20 @@ function ValueRow({ metric, showTimestamp }: { metric: Metric; showTimestamp: bo
       </Text>
       <View className="flex-row items-baseline gap-2">
         <Text className="text-foreground font-mono text-sm">{formatMetricValue(metric)}</Text>
-        {showTimestamp && <MetricTimestamp metric={metric} />}
+        {showTimestamp && <MetricTimestamp age={age} />}
       </View>
     </View>
   );
 }
 
-function GaugeRow({ metric, showTimestamp }: { metric: Metric; showTimestamp: boolean }) {
+function GaugeRow({ metric, age, showTimestamp }: RowProps) {
   let value = getMetricValue(metric);
   if (metric.unit === MetricUnit.MetricUnitRatio) value *= 100;
 
   return (
     <Progress
       value={value}
-      accessibilityLabel={metricA11yLabel(metric)}
+      accessibilityLabel={metricA11yLabel(metric, age)}
       className="gap-1.5 px-5 py-2"
     >
       <View className="flex-row items-baseline justify-between">
@@ -195,7 +206,7 @@ function GaugeRow({ metric, showTimestamp }: { metric: Metric; showTimestamp: bo
         </Text>
         <View className="flex-row items-baseline gap-2">
           <Text className="text-foreground font-mono text-sm">{formatMetricValue(metric)}</Text>
-          {showTimestamp && <MetricTimestamp metric={metric} />}
+          {showTimestamp && <MetricTimestamp age={age} />}
         </View>
       </View>
       <ProgressTrack>

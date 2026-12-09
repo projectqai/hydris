@@ -124,6 +124,27 @@ type simTrack struct {
 	score    float64
 	rcs      float64 // dBm²
 	history  []*pb.PlanarPoint
+	// unseen for this long yet (s): a dropout, or the wait before a new
+	// target enters. Past the track's ttl the engine expires it, and it is
+	// regained later under the same id.
+	hidden float64
+	// hidden for this long in all, this dropout (s)
+	hiddenTotal float64
+}
+
+// Dropouts, so that the timeline shows tracks lost and regained: a short
+// one leaves a track stale for a while, a long one outlasts its ttl and
+// the track expires before it is regained.
+const (
+	dropoutPerSec = 1.0 / 75 // chance a seen track starts a dropout, per second
+	shortDropoutP = 0.6      // of the dropouts, this many are short
+)
+
+func dropoutDuration() float64 {
+	if rand.Float64() < shortDropoutP {
+		return 4 + rand.Float64()*6 // stale, not expired
+	}
+	return 20 + rand.Float64()*40 // expired, then regained
 }
 
 func runRadar(ctx context.Context, logger *slog.Logger, entity *pb.Entity, ready func()) error {
@@ -237,6 +258,7 @@ func runRadar(ctx context.Context, logger *slog.Logger, entity *pb.Entity, ready
 	for i := range tracks {
 		tracks[i] = randomTrack(radarEntityID, i, cfg)
 	}
+	nextSeq := len(tracks)
 
 	grpcConn, err := builtin.BuiltinClientConn("playground")
 	if err != nil {
@@ -255,7 +277,7 @@ func runRadar(ctx context.Context, logger *slog.Logger, entity *pb.Entity, ready
 			expireTracks(context.Background(), worldClient, tracks)
 			return ctx.Err()
 		case <-ticker.C:
-			stepAndPush(ctx, worldClient, tracks, cfg, geo, blankingSectors, radarEntityID)
+			stepAndPush(ctx, worldClient, tracks, &nextSeq, cfg, geo, blankingSectors, radarEntityID)
 		}
 	}
 }
@@ -294,12 +316,12 @@ func watchRadarGeo(ctx context.Context, entityID string, geo *radarGeo) {
 
 // --- Simulation logic ---
 
-func randomTrack(radarEntityID string, idx int, cfg RadarConfig) *simTrack {
+func randomTrack(radarEntityID string, seq int, cfg RadarConfig) *simTrack {
 	tc := trackClasses[rand.IntN(len(trackClasses))]
 	maxRange := cfg.RangeKM * 1000
 
 	return &simTrack{
-		id:       fmt.Sprintf("%s.track.%d", radarEntityID, idx),
+		id:       fmt.Sprintf("%s.track.%d", radarEntityID, seq),
 		class:    tc,
 		azimuth:  rand.Float64() * 360,
 		rangeM:   200 + rand.Float64()*(maxRange-200),
@@ -311,7 +333,7 @@ func randomTrack(radarEntityID string, idx int, cfg RadarConfig) *simTrack {
 	}
 }
 
-func stepAndPush(ctx context.Context, client pb.WorldServiceClient, tracks []*simTrack, cfg RadarConfig, geo *radarGeo, blankingSectors []BlankingSector, radarEntityID string) {
+func stepAndPush(ctx context.Context, client pb.WorldServiceClient, tracks []*simTrack, nextSeq *int, cfg RadarConfig, geo *radarGeo, blankingSectors []BlankingSector, radarEntityID string) {
 	maxRange := cfg.RangeKM * 1000
 	dt := float64(cfg.UpdateIntervalMs) / 1000.0
 	radarLat, radarLon, _ := geo.get()
@@ -342,13 +364,32 @@ func stepAndPush(ctx context.Context, client pb.WorldServiceClient, tracks []*si
 			t.altM = cfg.GroundLevel + t.class.minAlt + 1
 		}
 
-		// Respawn if out of range
+		// Out of range: the track is lost, and a new target, a new track,
+		// enters a while later
 		if t.rangeM > maxRange || t.rangeM < 50 {
-			old := t.id
-			tracks[i] = randomTrack(radarEntityID, i, cfg)
-			tracks[i].id = old
-			tracks[i].history = nil
+			_, _ = client.ExpireEntity(ctx, &pb.ExpireEntityRequest{Id: t.id})
+			_, _ = client.ExpireEntity(ctx, &pb.ExpireEntityRequest{Id: t.id + ".history"})
+			tracks[i] = randomTrack(radarEntityID, *nextSeq, cfg)
+			*nextSeq++
 			t = tracks[i]
+			t.hidden = rand.Float64() * 30
+			t.hiddenTotal = t.hidden
+		}
+
+		// Dropout: the target is there but not detected
+		if t.hidden <= 0 && rand.Float64() < dropoutPerSec*dt {
+			t.hidden = dropoutDuration()
+			t.hiddenTotal = t.hidden
+		}
+		if t.hidden > 0 {
+			t.hidden -= dt
+			if t.hidden > 0 {
+				continue
+			}
+			// regained: after an expiry, its trail starts anew
+			if t.hiddenTotal > float64(cfg.UpdateIntervalMs)/1000*3+10 {
+				t.history = nil
+			}
 		}
 
 		// Blanking sector check — track exists but radar can't see it
@@ -376,6 +417,8 @@ func stepAndPush(ctx context.Context, client pb.WorldServiceClient, tracks []*si
 		northV := t.speedMps * math.Cos(headRad)
 
 		ttl := timestamppb.New(time.Now().Add(time.Duration(cfg.UpdateIntervalMs)*time.Millisecond*3 + 10*time.Second))
+		// stale after three missed sweeps; kept (until ttl) for fusion and history
+		stale := timestamppb.New(time.Now().Add(time.Duration(cfg.UpdateIntervalMs) * time.Millisecond * 3))
 
 		trackComp := &pb.TrackComponent{
 			Tracker: proto.String(radarEntityID),
@@ -436,7 +479,7 @@ func stepAndPush(ctx context.Context, client pb.WorldServiceClient, tracks []*si
 				HeightM: proto.Float32(t.class.heightM),
 				LengthM: proto.Float32(t.class.depthM),
 			},
-			Lifetime: &pb.Lifetime{Until: ttl},
+			Lifetime: &pb.Lifetime{Stale: stale, Until: ttl},
 		}
 		entities = append(entities, trackEntity)
 	}

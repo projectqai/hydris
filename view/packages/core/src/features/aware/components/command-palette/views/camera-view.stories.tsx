@@ -1,5 +1,5 @@
 import { accessibleName } from "@hydris/ui/storybook/queries";
-import { ConfigurableState, DeviceState } from "@projectqai/proto/world";
+import { ConfigurableState, DeviceState, MediaStreamRole } from "@projectqai/proto/world";
 import type { Meta, StoryObj } from "@storybook/react-native-web-vite";
 import { expect, fn, userEvent, waitFor, within } from "storybook/test";
 
@@ -10,7 +10,7 @@ import {
   simcamService,
 } from "../../../../../storybook/cameras";
 import { withSchema } from "../../../../../storybook/config";
-import { camera, CONFIG_SCHEMA, detection, webrtc } from "../../../../../storybook/entities";
+import { camera, CONFIG_SCHEMA, entity, rtsp } from "../../../../../storybook/entities";
 import { paletteView } from "../../../../../storybook/palette-view";
 import { cameraInPane, coreProviders } from "../../../../../storybook/providers";
 import { seedEntities } from "../../../../../storybook/seed";
@@ -18,7 +18,7 @@ import { CameraView } from "./camera-view";
 
 const LENS_ERROR = "lens heater offline";
 
-const STREAM_NAMES = /^(Main|CAM-2|Thermal)$/;
+const STREAM_NAMES = /^(Main|Thermal|CAM-3)$/;
 
 const setUp = { config: { value: { fov_wide: 60 }, version: 1n } };
 
@@ -40,9 +40,10 @@ const cameras = [
   camera(
     "simcam-3",
     [
-      webrtc("Main", "/whep/simcam-3"),
-      webrtc("", "/whep/simcam-3-sub"),
-      webrtc("Thermal", "/whep/simcam-3-thermal"),
+      { ...rtsp("Main", "rtsp://10.0.4.17/simcam-3"), role: MediaStreamRole.MediaStreamRoleMain },
+      // No role: it is written to the camera like Main, and the engine pulls Main instead.
+      rtsp("Thermal", "rtsp://10.0.4.17/simcam-3-thermal"),
+      { ...rtsp("", "rtsp://10.0.4.17/simcam-3-sub"), role: MediaStreamRole.MediaStreamRoleSub },
     ],
     {
       label: "Quay camera",
@@ -51,13 +52,9 @@ const cameras = [
       ...setUp,
     },
   ),
-  detection("det-1", "simcam-3", {
-    label: "Drone",
-    detection: {
-      detectorEntityId: "simcam-3",
-      confidence: 0.82,
-      imageBbox: { x: 100, y: 60, width: 60, height: 40, frameWidth: 320, frameHeight: 180 },
-    },
+  entity("simcam-3.sub", {
+    device: { parent: "simcam-3" },
+    video: { codec: "avc1" },
   }),
 ];
 
@@ -67,7 +64,7 @@ const meta = {
   tags: ["!autodocs"],
   argTypes: { dispatch: { control: false } },
   args: { entityId: "simcam-1", dispatch: fn() },
-  beforeEach: () => seedEntities(cameras, { isConnected: true }),
+  beforeEach: () => seedEntities(cameras, { stream: { kind: "connected" } }),
   decorators: [paletteView({ keyboard: false }), coreProviders()],
 } satisfies Meta<typeof CameraView>;
 
@@ -110,28 +107,30 @@ export const EveryStream: Story = {
     await step("one entry per stream, labelled as sent or numbered", async () => {
       await expect(
         (await canvas.findAllByRole("group", { name: STREAM_NAMES })).map(accessibleName),
-      ).toEqual(["Main", "CAM-2", "Thermal"]);
-    });
-
-    await step("detections draw on the first stream", async () => {
-      const main = canvas.getByRole("group", { name: "Main" });
-
-      await expect(await within(main).findByText("Drone 82%")).toBeVisible();
+      ).toEqual(["Main", "Thermal", "CAM-3"]);
     });
 
     await step("only the stream in view plays, and plays again when scrolled back", async () => {
       const main = canvas.getByRole("group", { name: "Main" });
-      const thermal = canvas.getByRole("group", { name: "Thermal" });
+      const sub = canvas.getByRole("group", { name: "CAM-3" });
 
       await expect(await within(main).findByText("Connecting…")).toBeVisible();
-      await expect(within(thermal).queryByText("Connecting…")).toBeNull();
+      await expect(within(sub).queryByText("Connecting…")).toBeNull();
 
-      thermal.scrollIntoView();
-      await waitFor(() => expect(within(thermal).getByText("Connecting…")).toBeVisible());
+      sub.scrollIntoView();
+      await waitFor(() => expect(within(sub).getByText("Connecting…")).toBeVisible());
       await expect(within(main).queryByText("Connecting…")).toBeNull();
 
       main.scrollIntoView();
       await waitFor(() => expect(within(main).getByText("Connecting…")).toBeVisible());
+    });
+
+    await step("a second stream written to the camera has nothing of its own to play", async () => {
+      const thermal = canvas.getByRole("group", { name: "Thermal" });
+
+      thermal.scrollIntoView();
+      await expect(await within(thermal).findByText("No stream")).toBeVisible();
+      await expect(within(thermal).queryByRole("button", { name: "Retry connection" })).toBeNull();
     });
   },
 };
@@ -154,7 +153,7 @@ export const RemovedWhileOpen: Story = {
 
     seedEntities(
       cameras.filter((e) => e.id !== "simcam-1"),
-      { isConnected: true },
+      { stream: { kind: "connected" } },
     );
     await expect(await canvas.findByText("Camera no longer exists")).toBeVisible();
     await expect(canvas.queryByText("simcam-1")).toBeNull();
@@ -168,7 +167,7 @@ export const SetupRemovedWhileOpen: Story = {
     await step("the page offers setup in place of the stream", async () => {
       seedEntities(
         cameras.map((e) => (e.id === "simcam-1" ? { ...e, config: undefined } : e)),
-        { isConnected: true },
+        { stream: { kind: "connected" } },
       );
       await waitFor(() =>
         expect(canvas.getByRole("button", { name: /Set up camera/ })).toBeVisible(),

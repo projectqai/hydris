@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -211,7 +212,7 @@ func TestParseExportOpts(t *testing.T) {
 			if tc.wantErr {
 				return
 			}
-			if got != tc.want {
+			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("opts: got %+v, want %+v", got, tc.want)
 			}
 		})

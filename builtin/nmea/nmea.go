@@ -17,6 +17,7 @@ import (
 	"github.com/paulmach/orb/geo"
 	"github.com/projectqai/hydris/builtin"
 	"github.com/projectqai/hydris/builtin/controller"
+	"github.com/projectqai/hydris/pkg/attitude"
 	pb "github.com/projectqai/proto/go"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
@@ -97,9 +98,11 @@ type AISVessel struct {
 	LastSeen           time.Time
 }
 
-// aisRotToYawRate decodes the ITU-R M.1371 ROT field into rad/s (positive =
-// turning starboard): deg/min = (rot/4.733)², signed. -128 = not available,
-// ±127 = turning faster than 5°/30s with no turn indicator (direction only).
+// aisRotToYawRate decodes the ITU-R M.1371 ROT field into rad/s:
+// deg/min = (rot/4.733)², signed. -128 = not available, ±127 = turning faster
+// than 5°/30s with no turn indicator (direction only). AIS ROT is positive
+// turning starboard; yaw_rate is about the body up axis, so it is negated
+// (positive = turning to port).
 func aisRotToYawRate(rot *int16) *float64 {
 	if rot == nil || *rot == -128 || *rot == 127 || *rot == -127 {
 		return nil
@@ -108,7 +111,7 @@ func aisRotToYawRate(rot *int16) *float64 {
 	if *rot < 0 {
 		degPerMin = -degPerMin
 	}
-	yawRate := degPerMin * math.Pi / 180.0 / 60.0
+	yawRate := -degPerMin * math.Pi / 180.0 / 60.0
 	return &yawRate
 }
 
@@ -886,18 +889,8 @@ func processHDT(ctx context.Context, logger *slog.Logger, hdt nmea.HDT, worldCli
 
 	state.lastHeadingHDT = time.Now()
 
-	rad := -hdt.Heading * math.Pi / 180.0
-	halfRad := rad / 2.0
-
 	entity := selfBaseEntity(controllerName, trackerID, config)
-	entity.Orientation = &pb.OrientationComponent{
-		Orientation: &pb.Quaternion{
-			X: 0,
-			Y: 0,
-			Z: math.Sin(halfRad),
-			W: math.Cos(halfRad),
-		},
-	}
+	entity.Orientation = &pb.OrientationComponent{Orientation: attitude.FromHeading(hdt.Heading * math.Pi / 180.0)}
 
 	return pushSelfUpdate(ctx, logger, entity, worldClient, "HDT heading")
 }
@@ -907,7 +900,9 @@ func processROT(ctx context.Context, logger *slog.Logger, rot nmea.ROT, worldCli
 		return false
 	}
 
-	yawRate := rot.RateOfTurn * math.Pi / 180.0 / 60.0
+	// NMEA ROT is positive turning starboard; yaw_rate is about the body up
+	// axis, so positive is turning to port.
+	yawRate := -rot.RateOfTurn * math.Pi / 180.0 / 60.0
 	state.lastYawRate = &yawRate
 
 	entity := selfBaseEntity(controllerName, trackerID, config)
@@ -1037,16 +1032,7 @@ func processOSD(ctx context.Context, logger *slog.Logger, osd nmea.OSD, worldCli
 	acceptHeading := acceptSource(config.SelfHeadingSource, "osd", []time.Time{state.lastHeadingHDT}, config.EntityExpirySeconds)
 	if acceptHeading && osd.Heading >= 0 && osd.Heading < 360 {
 		state.lastHeadingOSD = time.Now()
-		rad := -osd.Heading * math.Pi / 180.0
-		halfRad := rad / 2.0
-		entity.Orientation = &pb.OrientationComponent{
-			Orientation: &pb.Quaternion{
-				X: 0,
-				Y: 0,
-				Z: math.Sin(halfRad),
-				W: math.Cos(halfRad),
-			},
-		}
+		entity.Orientation = &pb.OrientationComponent{Orientation: attitude.FromHeading(osd.Heading * math.Pi / 180.0)}
 	}
 
 	acceptVel := acceptSource(config.SelfVelocitySource, "osd", []time.Time{state.lastVelVTG}, config.EntityExpirySeconds)
@@ -1145,16 +1131,7 @@ func processAISVessel(ctx context.Context, logger *slog.Logger, vessel *AISVesse
 
 		if vessel.Heading >= 0 && vessel.Heading < 360 &&
 			acceptSource(config.SelfHeadingSource, "ais", []time.Time{state.lastHeadingHDT, state.lastHeadingOSD}, config.EntityExpirySeconds) {
-			rad := -float64(vessel.Heading) * math.Pi / 180.0
-			halfRad := rad / 2.0
-			entity.Orientation = &pb.OrientationComponent{
-				Orientation: &pb.Quaternion{
-					X: 0,
-					Y: 0,
-					Z: math.Sin(halfRad),
-					W: math.Cos(halfRad),
-				},
-			}
+			entity.Orientation = &pb.OrientationComponent{Orientation: attitude.FromHeading(float64(vessel.Heading) * math.Pi / 180.0)}
 		}
 		if vessel.Speed > 0 && vessel.Course >= 0 && vessel.Course < 360 &&
 			acceptSource(config.SelfVelocitySource, "ais", []time.Time{state.lastVelVTG, state.lastVelOSD, state.lastVelRMC}, config.EntityExpirySeconds) {
@@ -1468,7 +1445,7 @@ func VesselToEntity(vessel *AISVessel, controllerName string, trackerID string, 
 		Id:    entityID,
 		Label: label,
 		Lifetime: &pb.Lifetime{
-			From:  timestamppb.Now(),
+			From:  timestamppb.New(time.Now()),
 			Until: timestamppb.New(time.Now().Add(expires * time.Second)),
 		},
 		Geo: &pb.GeoSpatialComponent{
@@ -1518,16 +1495,7 @@ func VesselToEntity(vessel *AISVessel, controllerName string, trackerID string, 
 	}
 
 	if vessel.Heading >= 0 && vessel.Heading < 360 {
-		rad := -float64(vessel.Heading) * math.Pi / 180.0
-		halfRad := rad / 2.0
-		entity.Orientation = &pb.OrientationComponent{
-			Orientation: &pb.Quaternion{
-				X: 0,
-				Y: 0,
-				Z: math.Sin(halfRad),
-				W: math.Cos(halfRad),
-			},
-		}
+		entity.Orientation = &pb.OrientationComponent{Orientation: attitude.FromHeading(float64(vessel.Heading) * math.Pi / 180.0)}
 	}
 
 	if vessel.Course >= 0 && vessel.Course < 360 && vessel.Speed > 0 && vessel.Speed < 102.3 {

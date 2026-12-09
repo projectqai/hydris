@@ -1,3 +1,4 @@
+import type { DescField, DescMessage } from "@bufbuild/protobuf";
 import type { ReflectMessage } from "@bufbuild/protobuf/reflect";
 import { reflect } from "@bufbuild/protobuf/reflect";
 import type { BadgeVariant } from "@hydris/ui/badge";
@@ -6,7 +7,7 @@ import {
   ClassificationTaxonomySchema,
 } from "@projectqai/proto/taxonomy";
 import type { Entity } from "@projectqai/proto/world";
-import { ClassificationIdentity } from "@projectqai/proto/world";
+import { ClassificationIdentity, EntitySchema } from "@projectqai/proto/world";
 import { format } from "date-fns";
 
 export type TrackStatus = "Blue" | "Red" | "Neutral" | "Unknown" | "Unclassified";
@@ -30,7 +31,11 @@ export function getLastSeen(entity: Entity): Timestamp | undefined {
 }
 
 export function getTrackStatus(entity: Entity): TrackStatus {
-  switch (entity.classification?.identity) {
+  return identityStatus(entity.classification?.identity);
+}
+
+export function identityStatus(identity: ClassificationIdentity | undefined): TrackStatus {
+  switch (identity) {
     case ClassificationIdentity.ClassificationIdentityFriend:
       return "Blue";
     case ClassificationIdentity.ClassificationIdentityHostile:
@@ -88,18 +93,25 @@ export function getEntityError(entity: Entity): string | undefined {
 }
 
 /**
- * Tracks are entities marked with the TrackComponent
+ * Tracks are entities marked with the TrackComponent: placed on the map,
+ * or seen in a camera's image (a detection, with no place to put it).
  */
 export function isTrack(entity: Entity): boolean {
-  return !!(entity.geo && entity.symbol && entity.track);
+  return !!(entity.symbol && entity.track && (entity.geo || entity.detection));
 }
+
+const ASSET_FIELDS = ["device", "symbol"] as const;
+
+export const ASSET_COMPONENTS = ASSET_FIELDS.map((name) => EntitySchema.field[name].number);
 
 /**
  * Assets are entities with a device and a symbol. Gated on device.state,
  * not just the device component, so it holds if state becomes optional.
  */
 export function isAsset(entity: Entity): boolean {
-  return entity.device?.state != null && entity.symbol != null;
+  for (const name of ASSET_FIELDS) if (entity[name] == null) return false;
+
+  return entity.device?.state != null;
 }
 
 /**
@@ -122,6 +134,7 @@ function primaryTaxonomy(entity: Entity) {
 
 export function formatCaseLabel(name: string): string {
   const spaced = name.replace(/([a-z])([A-Z])/g, "$1 $2");
+
   return spaced.charAt(0).toUpperCase() + spaced.slice(1);
 }
 
@@ -132,6 +145,7 @@ export function formatCaseLabel(name: string): string {
  */
 export function getAssetCategory(entity: Entity): string {
   const kind = primaryTaxonomy(entity)?.kind.case;
+
   return kind ? formatCaseLabel(kind) : "Unclassified";
 }
 
@@ -158,6 +172,35 @@ function toTaxonomyPath(message: ReflectMessage): string[] {
       ? [formatCaseLabel(field.localName), ...toTaxonomyPath(message.get(field))]
       : [],
   );
+}
+
+/**
+ * A taxonomy as the history names it, its proto field names joined by dots ("vehicle.unmanned.air"),
+ * labelled as an entity's taxonomy is ("Vehicle · Unmanned · Air").
+ */
+export function formatTaxonomyKey(key: string): string {
+  if (key === "") return "Unclassified";
+
+  const path: string[] = [];
+  // the key lists a field and then the fields set inside it, so a name the innermost message lacks
+  // belongs to a message further up
+  const open: DescMessage[] = [ClassificationTaxonomySchema];
+
+  for (const name of key.split(".")) {
+    let field: DescField | undefined;
+
+    while (open.length > 0 && !field) {
+      field = open.at(-1)!.fields.find((f) => f.name === name);
+
+      if (!field) open.pop();
+    }
+
+    path.push(formatCaseLabel(field?.localName ?? name));
+
+    if (field?.fieldKind === "message") open.push(field.message);
+  }
+
+  return formatTaxonomyPath(path).text;
 }
 
 export function getTaxonomyEntries(entity: Entity): TaxonomyEntry[] {
@@ -190,11 +233,13 @@ const SIDC_DIMENSION: Record<string, { label: string; rank: number }> = {
 /** Battle dimension label from the engine-populated SIDC position [2]. */
 export function getBattleDimension(entity: Entity): string {
   const char = entity.symbol?.milStd2525C?.[2]?.toUpperCase();
+
   return char ? (SIDC_DIMENSION[char]?.label ?? "Unknown") : "Unknown";
 }
 
 /** Battle dimension as a sortable rank, zero when the entity carries no dimension. */
 export function getBattleDimensionRank(entity: Entity): number {
   const char = entity.symbol?.milStd2525C?.[2]?.toUpperCase();
+
   return char ? (SIDC_DIMENSION[char]?.rank ?? 0) : 0;
 }

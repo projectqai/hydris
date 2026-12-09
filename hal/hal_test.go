@@ -312,6 +312,9 @@ func newMockBLEConn() *mockBLEConn {
 }
 
 func (m *mockBLEConn) ReadCharacteristic(string) ([]byte, error) { return nil, nil }
+func (m *mockBLEConn) WriteCharacteristicWithResponse(uuid string, data []byte) error {
+	return m.WriteCharacteristic(uuid, data)
+}
 func (m *mockBLEConn) WriteCharacteristic(uuid string, data []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -509,5 +512,120 @@ func TestWatchBLE_NormalizesCase(t *testing.T) {
 	}
 	if got[0].ServiceUUIDs[0] != "1234-abcd" {
 		t.Errorf("service uuid = %q, want lowercase", got[0].ServiceUUIDs[0])
+	}
+}
+
+func TestBLEHandle_DisconnectClosesNotificationStream(t *testing.T) {
+	saveP(t)
+	var dropCb func()
+	var notify func([]byte)
+	P = Platform{
+		BLEConnect:      func(string) (int64, error) { return 1, nil },
+		BLEOnDisconnect: func(_ int64, cb func()) { dropCb = cb },
+		BLESubscribe: func(_ int64, _ string, cb func([]byte)) error {
+			notify = cb
+			return nil
+		},
+	}
+	conn, _ := ConnectBLE("addr")
+	ch, err := conn.Subscribe("char")
+	if err != nil {
+		t.Fatal(err)
+	}
+	notify([]byte{1})
+	dropCb()
+	notify([]byte{2}) // late notification must not panic
+
+	if got := <-ch; len(got) != 1 || got[0] != 1 {
+		t.Errorf("got %v", got)
+	}
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Error("stream should be closed after disconnect")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stream not closed on disconnect")
+	}
+	select {
+	case <-conn.Disconnected():
+	default:
+		t.Error("Disconnected not signalled")
+	}
+}
+
+func TestBLEHandle_UnsubscribeClosesStream(t *testing.T) {
+	saveP(t)
+	var notify func([]byte)
+	unsubbed := false
+	P = Platform{
+		BLEConnect:   func(string) (int64, error) { return 1, nil },
+		BLESubscribe: func(_ int64, _ string, cb func([]byte)) error { notify = cb; return nil },
+		BLEUnsubscribe: func(int64, string) error {
+			unsubbed = true
+			return nil
+		},
+	}
+	conn, _ := ConnectBLE("addr")
+	ch, _ := conn.Subscribe("char")
+	if err := conn.Unsubscribe("char"); err != nil {
+		t.Fatal(err)
+	}
+	notify([]byte{1}) // must not panic
+	if _, ok := <-ch; ok || !unsubbed {
+		t.Errorf("ok/unsubbed wrong: unsubbed=%v", unsubbed)
+	}
+}
+
+func TestBLEHandle_WriteWithResponseFallsBack(t *testing.T) {
+	saveP(t)
+	var plain, resp int
+	P = Platform{
+		BLEConnect: func(string) (int64, error) { return 1, nil },
+		BLEWrite:   func(int64, string, []byte) error { plain++; return nil },
+	}
+	conn, _ := ConnectBLE("addr")
+	_ = conn.WriteCharacteristicWithResponse("c", nil)
+	if plain != 1 {
+		t.Errorf("fallback not used")
+	}
+	P.BLEWriteWithResponse = func(int64, string, []byte) error { resp++; return nil }
+	_ = conn.WriteCharacteristicWithResponse("c", nil)
+	if resp != 1 || plain != 1 {
+		t.Errorf("resp=%d plain=%d", resp, plain)
+	}
+}
+
+// Watchers share one advertisement from the platform. Each must get slices
+// of its own: one changing what it got must not change what another reads.
+func TestWatchBLEAdvertisementsCopiesPerWatcher(t *testing.T) {
+	saved := P.BLEWatchAdvertisements
+	t.Cleanup(func() { P.BLEWatchAdvertisements = saved })
+	var subs []func(BLEDevice)
+	P.BLEWatchAdvertisements = func(cb func(BLEDevice)) func() {
+		subs = append(subs, cb)
+		return func() {}
+	}
+	var a, b BLEDevice
+	WatchBLEAdvertisements(func(d BLEDevice) { a = d })
+	WatchBLEAdvertisements(func(d BLEDevice) { b = d })
+
+	shared := BLEDevice{
+		Address:          "AA:BB:CC:DD:EE:FF",
+		ServiceUUIDs:     []string{"0000FFF1-0000-1000-8000-00805F9B34FB"},
+		ServiceData:      []BLEServiceData{{UUID: "FFF1", Data: []byte{1}}},
+		ManufacturerData: []BLEManufacturerData{{CompanyID: 1, Data: []byte{2}}},
+	}
+	for _, cb := range subs {
+		cb(shared)
+	}
+	a.ServiceUUIDs[0] = "changed"
+	a.ServiceData[0].UUID = "changed"
+	a.ManufacturerData[0].CompanyID = 99
+	if b.ServiceUUIDs[0] != "0000fff1-0000-1000-8000-00805f9b34fb" || b.ServiceData[0].UUID != "fff1" || b.ManufacturerData[0].CompanyID != 1 {
+		t.Fatalf("one watcher's change reached another: %+v", b)
+	}
+	if shared.ServiceUUIDs[0] != "0000FFF1-0000-1000-8000-00805F9B34FB" {
+		t.Fatal("watcher changed the platform's advertisement")
 	}
 }

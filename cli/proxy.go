@@ -5,9 +5,7 @@ import (
 	"crypto/tls"
 	"embed"
 	"fmt"
-	"io"
 	"io/fs"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -19,26 +17,27 @@ import (
 	"github.com/rs/cors"
 
 	"github.com/projectqai/hydris/goclient"
-	"github.com/projectqai/hydris/pkg/media"
+	"github.com/projectqai/hydris/pkg/mediaserver"
 	"github.com/projectqai/hydris/pkg/version"
 	"github.com/projectqai/hydris/view"
+	"github.com/projectqai/proto/go/_goconnect"
 )
 
 // proxyHandler serves embedded UI static files locally and proxies
-// everything else to the remote server. WHEP requests are intercepted
-// and handled locally: the proxy connects to the remote's RTSP relay
-// through the tunnel and bridges it to a local WebRTC peer connection.
+// everything else to the remote server. Media sessions are served locally:
+// the browser's WebRTC peer connection ends here, and its frames are read
+// from the remote's stream API through the tunnel, which the remote's own
+// ICE candidates often cannot be reached through.
 type proxyHandler struct {
 	staticFS   http.FileSystem
 	fileServer http.Handler
 	proxy      *httputil.ReverseProxy
-	bridges    *media.BridgeManager
-	remoteAddr string
+	sessions   http.Handler
 }
 
 func (h *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/media/whep/") {
-		h.handleWHEP(w, r)
+	if r.Method == http.MethodPost && r.URL.Path == "/media/session" && h.sessions != nil {
+		h.sessions.ServeHTTP(w, r)
 		return
 	}
 
@@ -69,48 +68,7 @@ func (h *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.proxy.ServeHTTP(w, r)
 }
 
-func (h *proxyHandler) handleWHEP(w http.ResponseWriter, r *http.Request) {
-	entityID := strings.TrimPrefix(r.URL.Path, "/media/whep/")
-	if entityID == "" {
-		http.Error(w, "missing entity ID", http.StatusBadRequest)
-		return
-	}
-
-	streamParam := r.URL.Query().Get("stream")
-	if streamParam == "" {
-		streamParam = "0"
-	}
-
-	offerSDP, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil {
-		http.Error(w, "failed to read offer", http.StatusBadRequest)
-		return
-	}
-
-	rtspURL := fmt.Sprintf("rtsp://%s/media/rtsp/%s?stream=%s", h.remoteAddr, entityID, streamParam)
-	bridgeKey := entityID + "/" + streamParam
-
-	bridge, err := h.bridges.GetOrCreate(bridgeKey, rtspURL)
-	if err != nil {
-		slog.Error("proxy whep: failed to create bridge", "entity", entityID, "url", rtspURL, "error", err)
-		http.Error(w, "failed to connect to camera", http.StatusBadGateway)
-		return
-	}
-
-	answerSDP, err := bridge.AddPeer(string(offerSDP))
-	if err != nil {
-		slog.Error("proxy whep: failed to add peer", "key", bridgeKey, "error", err)
-		http.Error(w, "WebRTC negotiation failed", http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/sdp")
-	w.Header().Set("Location", r.URL.String())
-	w.WriteHeader(http.StatusCreated)
-	_, _ = w.Write([]byte(answerSDP))
-}
-
-func newProxyHandler(distFS embed.FS, proxy *httputil.ReverseProxy, bridges *media.BridgeManager, remoteAddr string) (*proxyHandler, error) {
+func newProxyHandler(distFS embed.FS, proxy *httputil.ReverseProxy, sessions http.Handler) (*proxyHandler, error) {
 	sub, err := fs.Sub(distFS, "apps/foss/build")
 	if err != nil {
 		return nil, err
@@ -120,8 +78,7 @@ func newProxyHandler(distFS embed.FS, proxy *httputil.ReverseProxy, bridges *med
 		staticFS:   fsys,
 		fileServer: http.FileServer(fsys),
 		proxy:      proxy,
-		bridges:    bridges,
-		remoteAddr: remoteAddr,
+		sessions:   sessions,
 	}, nil
 }
 
@@ -165,10 +122,25 @@ func StartProxyServer(server, wgConfigPath string) (listenAddr string, err error
 		},
 	}
 
-	bridges := media.NewBridgeManager()
-	bridges.DialContext = dialContext
+	webrtcAPI, err := mediaserver.NewWebRTCAPI(nil, nil)
+	if err != nil {
+		return "", fmt.Errorf("failed to set up WebRTC: %w", err)
+	}
+	// The media server runs here and reads the remote's API through the
+	// tunnel, as the proxy's own identity: the remote's policy decides what
+	// it may read.
+	remote := &http.Client{Transport: transport}
+	remoteAPI := mediaserver.ConnectConn(
+		_goconnect.NewWorldServiceClient(remote, targetURL.String()),
+		_goconnect.NewStreamServiceClient(remote, targetURL.String()),
+	)
+	remoteAPI.History = mediaserver.ConnectHistory(_goconnect.NewHistoryServiceClient(remote, targetURL.String()))
+	sessions := &mediaserver.SessionServer{
+		API:  webrtcAPI,
+		Open: func(*http.Request) (*mediaserver.Conn, error) { return remoteAPI, nil },
+	}
 
-	handler, err := newProxyHandler(view.Dist, proxy, bridges, hostPort)
+	handler, err := newProxyHandler(view.Dist, proxy, sessions)
 	if err != nil {
 		return "", fmt.Errorf("failed to create proxy handler: %w", err)
 	}

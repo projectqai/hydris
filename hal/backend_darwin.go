@@ -217,7 +217,12 @@ func getHalError() error {
 
 // Serial
 
+// The dylib reports only on a change, so the last snapshot is reported again every 15 s, as Android does: a
+// port's entity expires 45 s after its last report.
 func darwinSerialWatch(cb func([]SerialPort)) (stop func()) {
+	var mu sync.Mutex
+	var last []SerialPort
+	stopped := false
 	goCb := purego.NewCallback(func(ptr *byte, length int32) {
 		data := unsafe.Slice(ptr, length)
 		var ports []SerialPort
@@ -225,10 +230,43 @@ func darwinSerialWatch(cb func([]SerialPort)) (stop func()) {
 			slog.Error("hal serial watch: bad json", "error", err)
 			return
 		}
-		cb(ports)
+		mu.Lock()
+		defer mu.Unlock()
+		if !stopped {
+			last = ports
+			cb(ports)
+		}
 	})
 	handle := cHalSerialWatch(goCb)
-	return func() { cHalStopWatch(handle) }
+
+	done := make(chan struct{})
+	go func() {
+		t := time.NewTicker(15 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				mu.Lock()
+				if !stopped {
+					cb(last)
+				}
+				mu.Unlock()
+			}
+		}
+	}()
+	var once sync.Once
+	// Once stop returns, cb is not running and is not called again.
+	return func() {
+		once.Do(func() {
+			mu.Lock()
+			stopped = true
+			mu.Unlock()
+			close(done)
+			cHalStopWatch(handle)
+		})
+	}
 }
 
 func darwinSerialOpen(path string, baudRate int) (int64, error) {

@@ -2,6 +2,7 @@ import { IconLayer } from "@deck.gl/layers";
 
 import type { EntityData } from "../types";
 import { generateSelectionFrame, getFrameSize } from "../utils/selection-frame";
+import { NO_ROWS } from "./stable-rows";
 
 type SelectionData = {
   entity: EntityData;
@@ -18,7 +19,7 @@ export function createSelectionLayer({ data }: SelectionLayerProps) {
   if (!data) {
     return new IconLayer<SelectionData>({
       id: "selection",
-      data: [],
+      data: NO_ROWS,
       visible: false,
       getPosition: () => [0, 0],
       getIcon: () => ({ url: "", width: 0, height: 0 }),

@@ -65,6 +65,7 @@ const meta = {
     children: { control: "radio", options: Object.keys(SCROLLABLES), mapping: SCROLLABLES },
     visibility: { control: "radio", options: ["auto", "start", "end", "both"] },
     size: { control: "radio", options: ["sm", "default", "lg"] },
+    surface: { control: "radio", options: ["card", "background"] },
     className: { control: "text" },
   },
   decorators: [
@@ -118,5 +119,16 @@ export const BothEdgesForced: Story = {
 export const Small: Story = { args: { size: "sm" } };
 
 export const Large: Story = { args: { size: "lg" } };
+
+export const OnTheBackground: Story = {
+  args: { surface: "background" },
+  decorators: [
+    (Story) => (
+      <View className="bg-background flex-1 rounded">
+        <Story />
+      </View>
+    ),
+  ],
+};
 
 export const Disabled: Story = { args: { disabled: true } };

@@ -1,7 +1,7 @@
 "use no memo";
 
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { View } from "react-native";
+import { Platform, View } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
   interpolate,
@@ -15,6 +15,8 @@ import Animated, {
 import { useThemeColors } from "../lib/theme";
 import { useIsScreenLocked } from "../screen-lock";
 import {
+  COLLAPSED_ABOVE,
+  COLLAPSED_BELOW,
   COLLAPSED_PX,
   DIVIDER_SIZE,
   MID_SNAP_POINTS,
@@ -26,16 +28,29 @@ import {
 import { LayoutEditingContext, SplitDragContext, SplitRatioContext } from "./contexts";
 import type { NodePath } from "./types";
 
+function collapsedRatioFor(containerSize: number, collapsedPx: number) {
+  "worklet";
+
+  if (containerSize <= DIVIDER_SIZE) return collapsedPx / 1000;
+
+  return Math.min(collapsedPx / (containerSize - DIVIDER_SIZE), 0.1);
+}
+
+const DEFAULT_COLLAPSED_PX = { first: COLLAPSED_PX, second: COLLAPSED_PX };
+
 export function AnimatedSplit({
   path,
   direction,
   targetRatio,
+  collapsedPx = DEFAULT_COLLAPSED_PX,
   first,
   second,
 }: {
   path: NodePath;
   direction: "horizontal" | "vertical";
   targetRatio: number;
+  /** px each side keeps when collapsed */
+  collapsedPx?: { first: number; second: number };
   first: React.ReactNode;
   second: React.ReactNode;
 }) {
@@ -57,7 +72,9 @@ export function AnimatedSplit({
     [onRatioChange],
   );
 
-  const isCollapsedRatio = targetRatio < 0.12 || targetRatio > 0.88;
+  const firstCollapsed = targetRatio < COLLAPSED_BELOW;
+  const secondCollapsed = targetRatio > COLLAPSED_ABOVE;
+  const isCollapsedRatio = firstCollapsed || secondCollapsed;
   const restoreRatio = useSharedValue(isCollapsedRatio ? 0.5 : targetRatio);
   const restoreRatioRef = useRef(isCollapsedRatio ? 0.5 : targetRatio);
   if (!isCollapsedRatio) {
@@ -68,18 +85,30 @@ export function AnimatedSplit({
   containerSizeSV.value = measured;
   crossAxisSizeSV.value = isH ? dims.height : dims.width;
 
-  const collapsedRatio = useDerivedValue(() => {
-    const cs = containerSizeSV.value;
-    if (cs <= DIVIDER_SIZE) return COLLAPSED_PX / 1000;
-    return Math.min(COLLAPSED_PX / (cs - DIVIDER_SIZE), 0.1);
-  });
+  const firstPx = collapsedPx.first;
+  const secondPx = collapsedPx.second;
+
+  const firstCollapsedRatio = useDerivedValue(() =>
+    collapsedRatioFor(containerSizeSV.value, firstPx),
+  );
+
+  const secondCollapsedRatio = useDerivedValue(() =>
+    collapsedRatioFor(containerSizeSV.value, secondPx),
+  );
+
+  // a saved collapsed ratio only fits the size it was saved at, so it is recomputed for the current one
+  const shownRatio = firstCollapsed
+    ? collapsedRatioFor(measured, firstPx)
+    : secondCollapsed
+      ? 1 - collapsedRatioFor(measured, secondPx)
+      : targetRatio;
 
   useEffect(() => {
-    ratio.value = withTiming(targetRatio, TIMING_CONFIG);
+    ratio.value = withTiming(shownRatio, TIMING_CONFIG);
     if (!isCollapsedRatio) {
       restoreRatio.value = targetRatio;
     }
-  }, [targetRatio]);
+  }, [shownRatio]);
 
   const firstSize = useDerivedValue(() => (containerSizeSV.value - DIVIDER_SIZE) * ratio.value);
   const secondSize = useDerivedValue(() => containerSizeSV.value - firstSize.value - DIVIDER_SIZE);
@@ -89,8 +118,10 @@ export function AnimatedSplit({
     .hitSlop(isH ? { left: 12, right: 12 } : { top: 12, bottom: 12 })
     .onEnd(() => {
       "worklet";
-      const cr = collapsedRatio.value;
-      if (ratio.value <= cr + 0.01 || ratio.value >= 1 - cr - 0.01) {
+      const firstCr = firstCollapsedRatio.value;
+      const secondCr = secondCollapsedRatio.value;
+
+      if (ratio.value <= firstCr + 0.01 || ratio.value >= 1 - secondCr - 0.01) {
         const restore = restoreRatio.value;
         ratio.value = withTiming(restore, { duration: 200 });
         runOnJS(notifyRatioChange)(restore);
@@ -110,15 +141,17 @@ export function AnimatedSplit({
       const delta = isH ? e.translationX : e.translationY;
       const cs = containerSizeSV.value;
       if (cs <= 0) return;
-      const cr = collapsedRatio.value;
       const rawSize = (cs - DIVIDER_SIZE) * dragStartRatio.value + delta;
-      const r = Math.max(cr, Math.min(rawSize / (cs - DIVIDER_SIZE), 1 - cr));
+
+      const r = Math.max(
+        firstCollapsedRatio.value,
+        Math.min(rawSize / (cs - DIVIDER_SIZE), 1 - secondCollapsedRatio.value),
+      );
       ratio.value = r;
     })
     .onEnd(() => {
       "worklet";
-      const cr = collapsedRatio.value;
-      const snaps = [cr, ...MID_SNAP_POINTS, 1 - cr];
+      const snaps = [firstCollapsedRatio.value, ...MID_SNAP_POINTS, 1 - secondCollapsedRatio.value];
       const r = ratio.value;
       let nearest = snaps[0]!;
       let minDist = Math.abs(r - nearest);
@@ -163,9 +196,15 @@ export function AnimatedSplit({
     borderColor: isCustomizing ? "#58421f" : "transparent",
   }));
 
+  // a side collapsed to a compact form of its own stays resizable, so its handle stays visible
+  const firstFades = firstPx <= COLLAPSED_PX;
+  const secondFades = secondPx <= COLLAPSED_PX;
+
   const pillStyle = useAnimatedStyle(() => {
-    const cr = collapsedRatio.value;
-    const distFromCollapse = Math.min(Math.abs(ratio.value - cr), Math.abs(ratio.value - (1 - cr)));
+    const distFromCollapse = Math.min(
+      firstFades ? Math.abs(ratio.value - firstCollapsedRatio.value) : 1,
+      secondFades ? Math.abs(ratio.value - (1 - secondCollapsedRatio.value)) : 1,
+    );
     const ratioFade = interpolate(distFromCollapse, [0, 0.03], [0, 1], "clamp");
     const sizeFade = interpolate(
       crossAxisSizeSV.value,
@@ -207,8 +246,9 @@ export function AnimatedSplit({
   const firstCtx = useMemo(
     () => ({
       ratio,
-      collapsedRatio,
+      collapsedRatio: firstCollapsedRatio,
       position: "first" as const,
+      collapsed: firstCollapsed || !!parentSplitCtx?.collapsed,
       defaultRatio: restoreRatioRef.current,
       direction,
       path,
@@ -219,8 +259,9 @@ export function AnimatedSplit({
   const secondCtx = useMemo(
     () => ({
       ratio,
-      collapsedRatio,
+      collapsedRatio: secondCollapsedRatio,
       position: "second" as const,
+      collapsed: secondCollapsed || !!parentSplitCtx?.collapsed,
       defaultRatio: restoreRatioRef.current,
       direction,
       path,
@@ -248,7 +289,10 @@ export function AnimatedSplit({
           aria-valuenow={Math.round(targetRatio * 100)}
           style={[
             handleStyle,
-            { cursor: isH ? "col-resize" : "row-resize", outlineStyle: "none" } as never,
+            {
+              cursor: isH ? "col-resize" : "row-resize",
+              ...(Platform.OS === "web" && { outlineStyle: "none" }),
+            } as never,
           ]}
         >
           <Animated.View

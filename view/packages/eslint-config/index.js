@@ -95,6 +95,51 @@ module.exports = [
     },
   },
   {
+    files: ["**/*.{ts,tsx,mts}"],
+    ignores: ["**/vitest.config.ts", "**/__mocks__/**"],
+    languageOptions: {
+      parserOptions: {
+        projectService: true,
+      },
+    },
+    rules: {
+      "@typescript-eslint/switch-exhaustiveness-check": [
+        "error",
+        { considerDefaultExhaustiveForUnions: true },
+      ],
+      "@typescript-eslint/no-floating-promises": "error",
+      "@typescript-eslint/no-misused-promises": [
+        "error",
+        { checksVoidReturn: { attributes: false } },
+      ],
+      "@typescript-eslint/no-unsafe-assignment": "error",
+      "@typescript-eslint/no-unsafe-return": "error",
+      "@typescript-eslint/no-unnecessary-type-assertion": "error",
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector:
+            'TSAsExpression[typeAnnotation.typeName.name!="JsonValue"] > CallExpression.expression[callee.object.name="JSON"][callee.property.name="parse"]',
+          message:
+            "Check the parsed value before using it as a type. Cast to JsonValue only when any JSON is valid.",
+        },
+        {
+          selector:
+            'TSAsExpression[typeAnnotation.typeName.name!="JsonValue"] > AwaitExpression.expression > CallExpression.argument[callee.property.name="json"]',
+          message:
+            "Check the response body before using it as a type. Cast to JsonValue only when any JSON is valid.",
+        },
+      ],
+    },
+  },
+  {
+    files: ["**/__tests__/**/*.[jt]s?(x)", "**/?(*.)+(spec|test).[jt]s?(x)", "**/*.stories.tsx"],
+    rules: {
+      "@typescript-eslint/no-unsafe-assignment": "off",
+      "@typescript-eslint/no-unsafe-return": "off",
+    },
+  },
+  {
     files: ["**/__tests__/**/*.[jt]s?(x)", "**/?(*.)+(spec|test).[jt]s?(x)"],
     languageOptions: {
       globals: {

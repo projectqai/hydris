@@ -4,6 +4,7 @@ import (
 	"math"
 
 	"github.com/projectqai/hydris/engine/meta"
+	"github.com/projectqai/hydris/pkg/attitude"
 	pb "github.com/projectqai/proto/go"
 )
 
@@ -269,30 +270,16 @@ func (pt *PoseTransformer) composeOrientation(child *pb.Entity, offsetQ *pb.Quat
 	child.Orientation = &pb.OrientationComponent{Orientation: q}
 }
 
-// quaternionToYaw extracts the yaw angle (rotation around Z/up axis) from a
-// quaternion, returned as degrees clockwise from north [0, 360).
+// quaternionToYaw returns the compass bearing (degrees clockwise from north,
+// [0, 360)) the body's forward axis points to. See pkg/attitude.
 func quaternionToYaw(q *pb.Quaternion) float64 {
-	// Yaw from quaternion: atan2(2*(w*z + x*y), 1 - 2*(y*y + z*z))
-	// This gives mathematical angle (CCW from east). We need CW from north.
-	siny := 2 * (q.W*q.Z + q.X*q.Y)
-	cosy := 1 - 2*(q.Y*q.Y+q.Z*q.Z)
-	yawRad := math.Atan2(siny, cosy)
-	// Convert from math angle (CCW) to bearing (CW from north)
-	bearingDeg := -yawRad * 180.0 / math.Pi
-	return math.Mod(bearingDeg+360, 360)
+	return attitude.Heading(q) * 180.0 / math.Pi
 }
 
 // yawToQuaternion converts a bearing (degrees clockwise from north) to a
-// rotation quaternion around the Z/up axis.
+// level orientation facing it. See pkg/attitude.
 func yawToQuaternion(bearingDeg float64) *pb.Quaternion {
-	// Bearing is CW from north → negate for math convention (CCW)
-	yaw := -bearingDeg * math.Pi / 180.0
-	return &pb.Quaternion{
-		X: 0,
-		Y: 0,
-		Z: math.Sin(yaw / 2),
-		W: math.Cos(yaw / 2),
-	}
+	return attitude.FromHeading(bearingDeg * math.Pi / 180.0)
 }
 
 // pitchToQuaternion converts an elevation angle (degrees, positive = up) to a

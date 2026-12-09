@@ -1,5 +1,3 @@
-"use no memo";
-
 import { Text } from "react-native";
 
 export function HighlightText({

@@ -9,27 +9,28 @@ import { expect, fn, mocked, screen, userEvent, waitFor } from "storybook/test";
 
 import { worldClient } from "../../../../lib/api/world-client";
 import { decodeViewState } from "../../../../lib/use-url-params";
+import { STORY_NOW } from "../../../../storybook/clock";
 import { entity } from "../../../../storybook/entities";
-import { coreProviders } from "../../../../storybook/providers";
+import { coreProviders, screenEscape } from "../../../../storybook/providers";
 import { acceptPushes } from "../../../../storybook/requests";
-import { seed, seedEntities } from "../../../../storybook/seed";
-import { useBullseyeStore } from "../../store/bullseye-store";
-import { useEditStore } from "../../store/edit-store";
+import { rewindTo, seed, seedEntities } from "../../../../storybook/seed";
+import { useEntityStore } from "../../store/entity-store";
+import { type MapMode, type MapPath, useMapModeStore } from "../../store/map-mode-store";
 import { useMapStore } from "../../store/map-store";
-import type { MapPath } from "../../store/path-store";
-import { usePathStore } from "../../store/path-store";
 import { useSelectionStore } from "../../store/selection-store";
+import { useTabStore } from "../../store/tab-store";
 import { MapControls } from "./map-controls";
 
 const gate: PathPoint = { type: "coordinate", position: { lat: 52.5163, lng: 13.3777 } };
 const tower: PathPoint = { type: "coordinate", position: { lat: 52.5208, lng: 13.4094 } };
 const pier: PathPoint = { type: "coordinate", position: { lat: 52.4987, lng: 13.4461 } };
 
-const movedTower = {
-  entityId: "range-1",
-  kind: "range" as const,
-  points: [gate, tower],
-  history: [{ points: [gate, pier] }],
+const towerBefore: MapPath = { id: "range-1", kind: "range", points: [gate, pier] };
+
+const movedTower: MapMode = {
+  kind: "edit",
+  shape: { ...towerBefore, points: [gate, tower] },
+  history: [towerBefore],
 };
 
 const measuring: MapPath = { id: "1", kind: "range", points: [gate, tower] };
@@ -74,7 +75,6 @@ const meta = {
         zoomOut: fn(),
         flyTo: fn(),
         pushDelta: fn(),
-        pushSelection: fn(),
         pushSettings: fn(),
         pushBullseye: fn(),
         pushPaths: fn(),
@@ -83,14 +83,18 @@ const meta = {
       },
     },
     viewRef: { current: { lat: 52.520008, lng: 13.404954, zoom: 11.26 } },
+    paneRef: { current: null },
+    paneLayout: null,
+    onInsetChange: fn(),
   },
-  argTypes: { mapRef: { control: false } },
+  argTypes: { mapRef: { control: false }, paneRef: { control: false } },
   decorators: [
     (Story) => (
       <View className="native:flex-1 relative h-[420px] w-80 bg-black/20">
         <Story />
       </View>
     ),
+    screenEscape(),
     coreProviders(),
   ],
   parameters: { a11y: { test: "todo" } },
@@ -128,12 +132,20 @@ export const OfflineBasemapSelected: Story = {
   beforeEach: [
     () => seedEntities([offlineBerlin]),
     () => seed(useMapStore, { offlineBasemapId: "basemap-berlin" }),
+    () => () => useEntityStore.getState().resumeLive(),
   ],
-  play: async ({ canvas }) => {
+  play: async ({ canvas, step }) => {
     await userEvent.click(canvas.getByLabelText("Base layer"));
 
     await expect(await screen.findByRole("radio", { name: "Berlin offline" })).toBeChecked();
     await expect(screen.getByRole("radio", { name: "Satellite" })).not.toBeChecked();
+
+    await step("a recorded instant without the basemap keeps the node's basemap", async () => {
+      await rewindTo([roadClosures], STORY_NOW - 3_600_000);
+
+      await expect(screen.getByRole("radio", { name: "Berlin offline" })).toBeChecked();
+      await expect(screen.getByRole("radio", { name: "Satellite" })).not.toBeChecked();
+    });
   },
 };
 
@@ -255,6 +267,25 @@ export const RangeToolsOpen: Story = {
   },
 };
 
+export const MenusCollapseRangeTools: Story = {
+  play: async ({ canvas }) => {
+    const rangeTools = canvas.getByLabelText("Range tools");
+
+    for (const [menu, item] of [
+      ["Base layer", "Street"],
+      ["Overlays", "Geoshapes"],
+      ["Share", "Share view"],
+    ] as const) {
+      await userEvent.click(rangeTools);
+      await expect(rangeTools).toHaveAttribute("aria-expanded", "true");
+
+      await userEvent.click(canvas.getByLabelText(menu));
+      await screen.findByText(item);
+      await expect(rangeTools).toHaveAttribute("aria-expanded", "false");
+    }
+  },
+};
+
 export const ArmsBullseye: Story = {
   play: async ({ canvas }) => {
     const rangeTools = canvas.getByLabelText("Range tools");
@@ -284,7 +315,7 @@ export const TogglesRange: Story = {
 };
 
 export const BullseyePlaced: Story = {
-  beforeEach: () => seed(useBullseyeStore, { center: { lat: 52.52, lng: 13.4 } }),
+  beforeEach: () => seed(useMapModeStore, { bullseye: { lat: 52.52, lng: 13.4 } }),
   play: async ({ canvas }) => {
     await expect(canvas.getByLabelText("Bullseye")).toHaveAttribute("aria-pressed", "true");
   },
@@ -306,7 +337,7 @@ export const CancelsBullseyeOnEscape: Story = {
 export const SavesEditOnEnter: Story = {
   beforeEach: [
     () => seedEntities([entity("range-1", { label: "Range to gate" })]),
-    () => seed(useEditStore, movedTower),
+    () => seed(useMapModeStore, { mode: movedTower }),
     acceptPushes,
   ],
   play: async ({ canvas }) => {
@@ -325,7 +356,7 @@ export const SavesEditOnEnter: Story = {
 export const ShowsEditSaveFailure: Story = {
   beforeEach: [
     () => seedEntities([entity("range-1", { label: "Range to gate" })]),
-    () => seed(useEditStore, movedTower),
+    () => seed(useMapModeStore, { mode: movedTower }),
   ],
   play: async ({ canvas }) => {
     await canvas.findByLabelText("Zoom in");
@@ -339,7 +370,7 @@ export const ShowsEditSaveFailure: Story = {
 
 export const FinishesRangeOnEnter: Story = {
   beforeEach: [
-    () => seed(usePathStore, { paths: [measuring], drawingId: measuring.id }),
+    () => seed(useMapModeStore, { mode: { kind: "range", path: measuring } }),
     () => {
       mocked(worldClient.getLocalNode).mockResolvedValue(
         create(GetLocalNodeResponseSchema, { nodeId: "node-7" }),
@@ -367,7 +398,7 @@ export const FinishesRangeOnEnter: Story = {
 };
 
 export const ShowsRangeSaveFailure: Story = {
-  beforeEach: () => seed(usePathStore, { paths: [measuring], drawingId: measuring.id }),
+  beforeEach: () => seed(useMapModeStore, { mode: { kind: "range", path: measuring } }),
   play: async ({ canvas }) => {
     await canvas.findByLabelText("Zoom in");
     await userEvent.keyboard("{Enter}");
@@ -424,17 +455,46 @@ export const SharesSelectedEntity: Story = {
 };
 
 export const SharesView: Story = {
-  beforeEach: () => seed(useMapStore, { layer: "street" }),
-  play: async ({ canvas }) => {
-    await userEvent.click(canvas.getByLabelText("Share"));
-    await userEvent.click(await screen.findByText("Share view"));
-    await waitFor(() => expect(setStringAsync).toHaveBeenCalledOnce());
+  beforeEach: [
+    () => seed(useMapStore, { layer: "street" }),
+    () =>
+      seedEntities([
+        entity("trk-9", {
+          label: "SIERRA 4",
+          geo: { latitude: 52.5, longitude: 13.4, covariance: { mxx: 400, myy: 900 } },
+        }),
+        entity("trk-7", { label: "TANGO 21" }),
+      ]),
+    () => seed(useSelectionStore, { selectedEntityId: "trk-9" }),
+    () => seed(useTabStore, { activeDetailTab: "location" }),
+  ],
+  play: async ({ canvas, step }) => {
+    const sharedLayout = async () => {
+      await userEvent.click(canvas.getByLabelText("Share"));
+      await userEvent.click(await screen.findByText("Share view"));
+      await waitFor(() => expect(setStringAsync).toHaveBeenCalledOnce());
 
-    const url = new URL(String(mocked(setStringAsync).mock.lastCall?.[0]));
+      const url = new URL(String(mocked(setStringAsync).mock.lastCall?.[0]));
 
-    await expect(url.searchParams.get("lat")).toBe("52.52001");
-    await expect(decodeViewState(url.searchParams.get("layout") ?? "")).toMatchObject({
-      l: "street",
+      mocked(setStringAsync).mockClear();
+
+      return { url, layout: decodeViewState(url.searchParams.get("layout") ?? "") };
+    };
+
+    await step("the copied view keeps the map and the detail tab on screen", async () => {
+      const { url, layout } = await sharedLayout();
+
+      await expect(url.searchParams.get("lat")).toBe("52.52001");
+      await expect(layout).toMatchObject({ l: "street", tab: "location" });
+    });
+
+    // Location stays picked from trk-9, and trk-7 has no Location tab
+    await step("a tab the selected entity does not show is left out", async () => {
+      useSelectionStore.setState({ selectedEntityId: "trk-7" });
+
+      const { layout } = await sharedLayout();
+
+      await expect(layout?.tab).toBeUndefined();
     });
   },
 };

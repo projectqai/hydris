@@ -1,14 +1,15 @@
 import type { JsonObject } from "@bufbuild/protobuf";
 import { ControlButton } from "@hydris/ui/controls";
 import { drag, trackPoint } from "@hydris/ui/storybook/pointer";
-import { shownAlertDialog } from "@hydris/ui/storybook/queries";
+import { shownAlertDialog, toasts } from "@hydris/ui/storybook/queries";
 import type { Meta, StoryObj } from "@storybook/react-native-web-vite";
 import { Timer } from "lucide-react-native";
+import type { ComponentProps, ReactNode } from "react";
 import { View } from "react-native";
 import { expect, fn, screen, userEvent, waitFor } from "storybook/test";
 
 import { CONFIG_VALUE } from "../../../storybook/entities";
-import { SchemaForm } from "./schema-form";
+import { SchemaForm, SchemaFormActions, SchemaFormFields } from "./schema-form";
 
 const host = {
   type: "string",
@@ -29,12 +30,20 @@ function withField(key: string, field: JsonObject): JsonObject {
 
 const abortCooldown = fn().mockName("abortCooldown");
 
+type Args = Omit<ComponentProps<typeof SchemaForm>, "children"> &
+  ComponentProps<typeof SchemaFormActions> & { extraActions?: ReactNode };
+
 const meta = {
   title: "Core/Aware/SchemaForm",
-  component: SchemaForm,
+  render: ({ schema, value, disabled, extraActions, ...actions }) => (
+    <SchemaForm schema={schema} value={value} disabled={disabled}>
+      <SchemaFormFields />
+      {extraActions}
+      <SchemaFormActions {...actions} />
+    </SchemaForm>
+  ),
   argTypes: {
     schema: { control: false },
-    submitStatus: { control: false },
     extraActions: {
       control: "select",
       options: ["None", "Abort cooldown"],
@@ -67,7 +76,7 @@ const meta = {
       </View>
     ),
   ],
-} satisfies Meta<typeof SchemaForm>;
+} satisfies Meta<Args>;
 
 export default meta;
 
@@ -407,6 +416,39 @@ export const UnknownFieldAsJson: Story = {
   },
 };
 
+export const UnknownFieldsKeepTheirType: Story = {
+  args: {
+    schema: {
+      ...schema,
+      properties: {
+        host,
+        port,
+        zones: { type: "array", title: "Zones" },
+        token: { title: "Token" },
+      },
+    },
+    value: { ...CONFIG_VALUE, zones: [5], token: "123" },
+  },
+  play: async ({ args, canvas }) => {
+    const save = canvas.getByLabelText("Save configuration");
+
+    await expect(save).toHaveAttribute("aria-disabled", "true");
+
+    const field = canvas.getByLabelText("Host");
+
+    await userEvent.clear(field);
+    await userEvent.type(field, "10.0.0.20");
+    await userEvent.click(save);
+    await expect(args.onSubmit).toHaveBeenCalledWith({
+      host: "10.0.0.20",
+      port: 8554,
+      zones: [5],
+      token: "123",
+    });
+    await expect(canvas.getByLabelText("Token")).toHaveValue('"123"');
+  },
+};
+
 const everyKind: JsonObject = {
   type: "object",
   properties: {
@@ -658,6 +700,24 @@ export const RejectedSaveKeepsEdits: Story = {
     await userEvent.click(canvas.getByLabelText("Save configuration"));
     await expect(args.onSubmit).toHaveBeenCalledOnce();
     await expect(canvas.getByLabelText("Host")).toHaveValue("10.0.0.20");
+    await expectSave(canvas, true);
+  },
+};
+
+export const CrashedSaveKeepsEdits: Story = {
+  args: {
+    onSubmit: fn(async () => {
+      throw new Error("Engine unreachable");
+    }),
+  },
+  play: async ({ args, canvas }) => {
+    await replace(canvas, "Host", "10.0.0.20");
+    await userEvent.click(canvas.getByLabelText("Save configuration"));
+    await expect(args.onSubmit).toHaveBeenCalledOnce();
+
+    await expect(await toasts().findByText("Engine unreachable")).toBeInTheDocument();
+    await expect(canvas.getByLabelText("Host")).toHaveValue("10.0.0.20");
+    await expect(canvas.getByLabelText("Host")).not.toHaveAttribute("readonly");
     await expectSave(canvas, true);
   },
 };

@@ -1,13 +1,15 @@
 import type { Meta, StoryObj } from "@storybook/react-native-web-vite";
-import type { ComponentProps } from "react";
+import { type ComponentProps, use, useState } from "react";
 import { Text, View } from "react-native";
 import { expect, fn, waitFor } from "storybook/test";
 
 import { FakeLayoutEditing } from "../storybook/layout-editing";
 import { center, drag, tap } from "../storybook/pointer";
+import type { Canvas } from "../storybook/queries";
 import { screenLocked } from "../storybook/screen-lock";
 import { AnimatedSplit } from "./animated-split";
 import { DIVIDER_SIZE } from "./constants";
+import { SplitRatioContext } from "./contexts";
 import type { LayoutEditingContextValue } from "./types";
 
 function Pane({ label }: { label: string }) {
@@ -16,6 +18,15 @@ function Pane({ label }: { label: string }) {
       <Text className="font-sans-medium text-13 text-foreground">{label}</Text>
     </View>
   );
+}
+
+// stands in for a pane that drops its video while collapsed
+function Feed({ label }: { label: string }) {
+  const split = use(SplitRatioContext);
+
+  if (split?.collapsed) return null;
+
+  return <Pane label={label} />;
 }
 
 const offset = (ratio: number, stage: number) =>
@@ -36,8 +47,26 @@ const meta = {
     onRatioChange: fn(),
   },
   argTypes: {
-    first: { control: false, mapping: { First: <Pane label="First" /> } },
-    second: { control: false, mapping: { Second: <Pane label="Second" /> } },
+    first: {
+      control: false,
+      mapping: {
+        First: <Pane label="First" />,
+        "First feed": <Feed label="First feed" />,
+        "Nested split": (
+          <AnimatedSplit
+            path={["first"]}
+            direction="vertical"
+            targetRatio={0.6}
+            first={<Feed label="Upper feed" />}
+            second={<Feed label="Lower feed" />}
+          />
+        ),
+      },
+    },
+    second: {
+      control: false,
+      mapping: { Second: <Pane label="Second" />, "Second feed": <Feed label="Second feed" /> },
+    },
   },
   parameters: { a11y: { test: "todo" } },
   play: async ({ canvas }) => {
@@ -77,6 +106,58 @@ export const WhileCustomizing: Story = {
 };
 
 export const FirstPaneCollapsed: Story = { args: { targetRatio: 0.05 } };
+
+function SavesRatio({ onRatioChange, ...args }: AnimatedSplitPropsAndCustomArgs) {
+  const [targetRatio, setTargetRatio] = useState(args.targetRatio);
+
+  return (
+    <FakeLayoutEditing
+      onRatioChange={(path, ratio) => {
+        onRatioChange(path, ratio);
+        setTargetRatio(ratio);
+      }}
+    >
+      <AnimatedSplit {...args} targetRatio={targetRatio} />
+    </FakeLayoutEditing>
+  );
+}
+
+async function expandFirstPane(
+  canvas: Canvas,
+  onRatioChange: LayoutEditingContextValue["onRatioChange"],
+) {
+  // a tap in the frame of the first layout does not reach the divider
+  await new Promise((resolve) => requestAnimationFrame(resolve));
+  await tap(center(canvas.getByRole("slider", { name: "Resize columns" })));
+  await waitFor(() => expect(onRatioChange).toHaveBeenCalledWith([], 0.5));
+}
+
+export const CollapsedPaneUnmountsContent: Story = {
+  args: { targetRatio: 0.05, first: "First feed", second: "Second feed" },
+  render: (args) => <SavesRatio {...args} />,
+  play: async ({ args, canvas }) => {
+    await expect(await canvas.findByText("Second feed")).toBeVisible();
+    await expect(canvas.queryByText("First feed")).toBeNull();
+
+    await expandFirstPane(canvas, args.onRatioChange);
+    await expect(await canvas.findByText("First feed")).toBeVisible();
+  },
+};
+
+export const NestedUnderCollapsedPane: Story = {
+  args: { targetRatio: 0.05, first: "Nested split", second: "Second feed" },
+  render: (args) => <SavesRatio {...args} />,
+  play: async ({ args, canvas }) => {
+    await expect(await canvas.findByText("Second feed")).toBeVisible();
+    await expect(await canvas.findByRole("slider", { name: "Resize rows" })).toBeVisible();
+    await expect(canvas.queryByText("Upper feed")).toBeNull();
+    await expect(canvas.queryByText("Lower feed")).toBeNull();
+
+    await expandFirstPane(canvas, args.onRatioChange);
+    await expect(await canvas.findByText("Upper feed")).toBeVisible();
+    await expect(canvas.getByText("Lower feed")).toBeVisible();
+  },
+};
 
 export const TapRestoresCollapsedPane: Story = {
   play: async ({ args, canvas }) => {

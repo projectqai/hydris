@@ -26,7 +26,12 @@ import { PulseLayer, ShakeFrame } from "../hold-motion";
 import { useNativeModalBox, usePhoneModalFrame } from "../hooks/use-phone-modal-frame";
 import { SETTLED_SPRING } from "../lib/spring";
 import { useThemeColors } from "../lib/theme";
-import type { HighlightLook, MotionItemProps, MotionRootProps } from "./picker-motion";
+import type {
+  HighlightLook,
+  MotionItemProps,
+  MotionPlaceholderProps,
+  MotionRootProps,
+} from "./picker-motion";
 
 export const OPENS_IN_MODAL = true;
 
@@ -95,28 +100,27 @@ export function MotionRoot({
 }: MotionRootProps) {
   const anchor = useRef<View>(null);
   const [origin, setOrigin] = useState<Rect | null>(null);
-  const sheet = expanded && current !== undefined;
   const closed = useCallback(() => setOrigin(null), []);
 
   useEffect(() => {
-    if (!sheet) return;
+    if (!expanded) return;
 
     anchor.current?.measureInWindow((x, y, width, height) => setOrigin({ x, y, width, height }));
-  }, [sheet]);
+  }, [expanded]);
 
   return (
     <>
       <View ref={anchor} collapsable={false} className={className}>
-        <RowList folded={current !== undefined} highlight={highlight}>
+        <RowList folded highlight={highlight}>
           {children}
         </RowList>
       </View>
-      {origin && current !== undefined && (
+      {origin && (
         <Sheet
           origin={origin}
           current={current}
           highlight={highlight}
-          open={sheet}
+          open={expanded}
           onClosed={closed}
           onPressOutside={onPressOutside}
           onEscape={onEscape}
@@ -139,7 +143,7 @@ function Sheet({
   children,
 }: {
   origin: Rect;
-  current: string;
+  current: string | undefined;
   highlight: MotionRootProps["highlight"];
   open: boolean;
   onClosed: () => void;
@@ -154,7 +158,8 @@ function Sheet({
   const [listHeight, setListHeight] = useState<number>();
   const [currentY, setCurrentY] = useState<number>();
   const [pinnedY, setPinnedY] = useState<number>();
-  const measured = listHeight !== undefined && currentY !== undefined;
+  const anchorY = current === undefined ? 0 : currentY;
+  const measured = listHeight !== undefined && anchorY !== undefined;
   const phoneFrame = usePhoneModalFrame();
   const nativeBox = useNativeModalBox();
   const edge = phoneFrame?.edge ?? (screen.height - nativeBox.height) / 2;
@@ -170,7 +175,7 @@ function Sheet({
   const y = pinnedY ?? centredY;
   const height = Math.min(fullHeight, bottom - y);
   const foldedScale = origin.width / width;
-  const foldedShift = -foldedScale * (currentY ?? 0);
+  const foldedShift = -foldedScale * (anchorY ?? 0);
 
   const placeCurrent = useCallback(
     (value: string, layout: Layout) => {
@@ -404,4 +409,12 @@ export function MotionItem({ value, current, shakes, children }: MotionItemProps
       <ShakeFrame shakes={shakes}>{children}</ShakeFrame>
     </Animated.View>
   );
+}
+
+export function MotionPlaceholder({ shakes, children }: MotionPlaceholderProps) {
+  const { folded } = useList();
+
+  if (!folded) return null;
+
+  return <ShakeFrame shakes={shakes}>{children}</ShakeFrame>;
 }

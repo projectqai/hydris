@@ -189,7 +189,7 @@ func runISR(ctx context.Context, logger *slog.Logger, entity *pb.Entity, ready f
 	go watchGotoTask(ctx, logger, client, ids.task, tasks)
 	tasked, taskActive := false, false
 
-	input := controller.WatchManualControl(ctx, logger, client, ids.drone, nil)
+	input := controller.WatchManualControl(ctx, logger, conn, ids.drone, nil)
 	altTarget := cfg.AltitudeM
 	var pilot manualPilot
 
@@ -209,7 +209,8 @@ func runISR(ctx context.Context, logger *slog.Logger, entity *pb.Entity, ready f
 			pushExecState(ctx, client, ids.task, pb.TaskExecutionState_TaskExecutionStateRunning, "")
 			logger.Info("isr: tasked", "lat", centreLat, "lon", centreLon)
 			continue
-		case now = <-tick.C:
+		case <-tick.C:
+			now = time.Now()
 		}
 		dt := math.Min(now.Sub(last).Seconds(), 0.2)
 		last = now

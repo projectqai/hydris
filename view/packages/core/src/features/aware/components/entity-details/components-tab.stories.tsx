@@ -3,7 +3,7 @@ import type { Meta, StoryObj } from "@storybook/react-native-web-vite";
 import { View } from "react-native";
 import { expect } from "storybook/test";
 
-import { entity, track, webrtc } from "../../../../storybook/entities";
+import { entity, rtsp, track } from "../../../../storybook/entities";
 import { ComponentsTab } from "./components-tab";
 
 const meta = {
@@ -43,7 +43,12 @@ export const EveryComponent: Story = {
       },
       kinematics: { velocityEnu: { east: 3, north: 4 } },
       bearing: { azimuth: 37 },
-      camera: { streams: [webrtc("Main", "/whep/cam-1"), webrtc("Thermal", "/whep/cam-1-ir")] },
+      camera: {
+        streams: [
+          rtsp("Main", "rtsp://10.0.4.17/cam-1"),
+          rtsp("Thermal", "rtsp://10.0.4.17/cam-1-ir"),
+        ],
+      },
       detection: { detectorEntityId: "radar-1", confidence: 0.82 },
       link: { status: LinkStatus.LinkStatusDegraded },
       power: { batteryChargeRemaining: 0.64 },

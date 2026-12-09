@@ -1,5 +1,3 @@
-"use no memo";
-
 import { Badge } from "@hydris/ui/badge";
 import { HighlightText } from "@hydris/ui/command-palette/highlight-text";
 import { useKeyedListNav } from "@hydris/ui/command-palette/use-keyed-list-nav";

@@ -11,11 +11,14 @@ import Animated, {
   withTiming,
 } from "react-native-reanimated";
 
+// SAFETY: require is untyped, and Metro turns a required image into an image source
+const imageSource = (asset: unknown) => asset as ImageSourcePropType;
+
 const FRAMES: { key: string; source: ImageSourcePropType }[] = [
-  { key: "noise-1", source: require("../assets/noise-1.png") },
-  { key: "noise-2", source: require("../assets/noise-2.png") },
-  { key: "noise-3", source: require("../assets/noise-3.png") },
-  { key: "noise-4", source: require("../assets/noise-4.png") },
+  { key: "noise-1", source: imageSource(require("../assets/noise-1.png")) },
+  { key: "noise-2", source: imageSource(require("../assets/noise-2.png")) },
+  { key: "noise-3", source: imageSource(require("../assets/noise-3.png")) },
+  { key: "noise-4", source: imageSource(require("../assets/noise-4.png")) },
 ];
 
 const FRAME_DURATION = 75;

@@ -3,7 +3,7 @@ import { useThemeColors } from "@hydris/ui/lib/theme";
 import { chooseTileFit, type TileGeometry, useTileMeasure } from "@hydris/ui/lib/tile-layout";
 import { cn } from "@hydris/ui/lib/utils";
 import { useIsScreenLocked } from "@hydris/ui/screen-lock";
-import { TileHeader, type TileHeaderContent, type TileHeaderSizes } from "@hydris/ui/tile-header";
+import { TileHeader, type TileHeaderContent, type TileHeaderSizes } from "@hydris/ui/tile";
 import type { Metric } from "@projectqai/proto/metrics";
 import { type MetricKind, MetricUnit } from "@projectqai/proto/metrics";
 import { LinearGradient } from "expo-linear-gradient";
@@ -12,6 +12,7 @@ import { type ReactNode, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import { Directions, Gesture, GestureDetector } from "react-native-gesture-handler";
 
+import { useNowSince } from "../../../lib/use-now-since";
 import { PinButton } from "../components/layout/pane-pin-button";
 import { usePaneEntity } from "../pane-entity-context";
 import { selectEntity, useEntityStore } from "../store/entity-store";
@@ -315,7 +316,7 @@ function MetricRow({
         numberOfLines={1}
       >
         {item.value}
-        {item.unit ? <Text className="text-foreground/60"> {item.unit}</Text> : null}
+        {item.unit ? <Text className="text-foreground/65"> {item.unit}</Text> : null}
       </Text>
       {item.alert && <Text className="sr-only">{item.alert.label}</Text>}
     </View>
@@ -354,7 +355,7 @@ function Hero({
         {hero.value}
         {hero.unit ? (
           <Text
-            className="text-foreground/60"
+            className="text-foreground/65"
             style={{ fontSize: tier.unit }}
           >{` ${hero.unit}`}</Text>
         ) : null}
@@ -399,6 +400,7 @@ function Pager({
     <View className="flex-row items-center justify-center" style={{ gap: 6, marginTop }}>
       <Pressable
         onPress={() => onPage(-1)}
+        role="button"
         aria-label="Previous page"
         hitSlop={8}
         className="hover:bg-glass-hover active:bg-surface-overlay/12 rounded p-0.5"
@@ -406,13 +408,14 @@ function Pager({
         <ChevronLeft aria-hidden size={size} color={t.iconMuted} strokeWidth={2} />
       </Pressable>
       <Text
-        className="font-sans-medium text-foreground/60 tabular-nums"
+        className="font-sans-medium text-foreground/65 tabular-nums"
         style={{ fontSize: size - 2 }}
       >
         {page + 1}/{pages}
       </Text>
       <Pressable
         onPress={() => onPage(1)}
+        role="button"
         aria-label="Next page"
         hitSlop={8}
         className="hover:bg-glass-hover active:bg-surface-overlay/12 rounded p-0.5"
@@ -465,6 +468,9 @@ export function MetricTile({ config, entityId, header }: MetricTileProps) {
       timestamp: getSharedTimestamp(filtered, { strict: false }),
     };
   }, [entity, config.categories, config.heroIds, config.heroPriority]);
+
+  // a header given by the caller brings its own time label
+  const now = useNowSince(header?.timestamp === undefined ? timestamp : null);
 
   const swipe = useMemo(
     () =>
@@ -603,7 +609,8 @@ export function MetricTile({ config, entityId, header }: MetricTileProps) {
 
   const headerContent: TileHeaderContent = {
     name: header?.name ?? entity?.label ?? entity?.id,
-    timestamp: header?.timestamp ?? (timestamp ? formatCompactRelativeTime(timestamp) : undefined),
+    timestamp:
+      header?.timestamp ?? (timestamp ? formatCompactRelativeTime(timestamp, now) : undefined),
     meta:
       header?.meta ??
       ((s) => (onPin ? <PinButton pinned={!!paneEntityId} onPress={onPin} size={s.icon} /> : null)),

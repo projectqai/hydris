@@ -2,17 +2,16 @@ package engine
 
 import (
 	"context"
+	"github.com/projectqai/hydris/pkg/timesync"
+	pb "github.com/projectqai/proto/go"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	"log/slog"
 	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/projectqai/hydris/pkg/timesync"
-	pb "github.com/projectqai/proto/go"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type peerEntityKeyType struct{}
@@ -48,10 +47,23 @@ func NewBuiltinServer(handler http.Handler) *http.Server {
 	protos.SetHTTP1(true)
 	protos.SetUnencryptedHTTP2(true)
 	return &http.Server{
-		Handler:     handler,
+		Handler:     uncompressed(handler),
 		ConnContext: BuiltinConnContext,
 		Protocols:   &protos,
 	}
+}
+
+// uncompressed serves builtins without compressing responses: they connect
+// over an in-memory pipe, where gzip only costs CPU on both ends (it was a
+// third of an idle engine's). Without an accepted encoding, connect answers
+// uncompressed; builtins never compress what they send.
+func uncompressed(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Del("Grpc-Accept-Encoding")
+		r.Header.Del("Connect-Accept-Encoding")
+		r.Header.Del("Accept-Encoding")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // peerConn holds per-connection state for a remote peer: time-sync tracking, the

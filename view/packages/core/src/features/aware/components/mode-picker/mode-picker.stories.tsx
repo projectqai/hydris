@@ -55,17 +55,19 @@ type ModeInit = {
   next?: string;
   unavailable?: string;
   locked?: string;
+  options?: typeof OPTIONS;
 };
 
 function modeTaskable(mode: ModeInit, init: EntityInit = {}) {
   return entity("mode-7", {
     taskable: {
       label: "Operating mode",
+      effect: "Sets how Device 7 scans",
       disabled: mode.unavailable,
       assignee: [{ entityId: device.id }],
       target: {
         mode: {
-          options: OPTIONS.map((option) => ({
+          options: (mode.options ?? OPTIONS).map((option) => ({
             ...option,
             disabled: mode.locked ?? option.disabled,
           })),
@@ -128,18 +130,39 @@ export const Default: Story = {
   },
 };
 
-export const RefusedShowsWhyUntilNextPress: Story = {
-  play: async ({ canvas }) => {
-    await userEvent.click(canvas.getByRole("radio", { name: /Boost/ }));
+const targetAssigned = modeTaskable({
+  active: "boost",
+  secondsLeft: 4 * 60,
+  next: "survey",
+  options: OPTIONS.map((option) => ({ ...option, disabled: undefined })),
+});
 
-    const track = await canvas.findByRole("radio", { name: /Track/ });
-    await waitFor(() => expect(track).toBeVisible());
-    await tap(center(track));
+export const RefusedShowsWhyUntilNextPress: Story = {
+  render: (args) => <LiveModePicker {...args} />,
+  play: async ({ args, canvas, step }) => {
+    const track = () => canvas.getByRole("radio", { name: /Track/ });
+
+    await userEvent.click(canvas.getByRole("radio", { name: /Boost/ }));
+    await waitFor(() => expect(track()).toBeVisible());
+    await tap(center(track()));
 
     const alert = await canvas.findByRole("alert");
     await expect(alert).toHaveTextContent("No target assigned");
-    await expect(track).toContainElement(alert);
+    await expect(track()).toContainElement(alert);
     await expect(worldClient.runTask).not.toHaveBeenCalled();
+
+    await step("the refusal ends when the option opens and stays gone", async () => {
+      seedEntities([device, targetAssigned]);
+      await waitFor(() => expect(track()).not.toHaveAttribute("aria-disabled", "true"));
+      await expect(canvas.queryByRole("alert")).toBeNull();
+
+      seedEntities([device, args.taskable]);
+      await waitFor(() => expect(track()).toHaveAttribute("aria-disabled", "true"));
+      await expect(canvas.queryByRole("alert")).toBeNull();
+
+      await tap(center(track()));
+      await expect(await canvas.findByRole("alert")).toHaveTextContent("No target assigned");
+    });
 
     await userEvent.click(canvas.getByRole("radio", { name: /Standby/ }));
     await waitFor(() => expect(canvas.queryByRole("alert")).toBeNull());
@@ -161,8 +184,15 @@ export const UnlistedActive: Story = {
 export const Unknown: Story = {
   args: { taskable: modeTaskable({}) },
   play: async ({ canvas }) => {
+    const field = canvas.getByRole("button", { name: /^Not available/ });
+    await expect(field).toHaveTextContent("Sets how Device 7 scans");
+    await expect(canvas.queryByRole("radio", { name: /Standby/ })).toBeNull();
+
+    await userEvent.click(field);
+
     for (const name of [/Standby/, /Survey/, /Boost/, /Track/]) {
-      await expect(canvas.getByRole("radio", { name })).toHaveAttribute("aria-checked", "false");
+      const row = await canvas.findByRole("radio", { name });
+      await expect(row).toHaveAttribute("aria-checked", "false");
     }
   },
 };

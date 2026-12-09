@@ -4,7 +4,7 @@ id: self
 id: authz.policy
 label: Authorization Policy
 lifetime:
-  fresh: '1970-01-01T00:00:05Z'
+  fresh: '1970-01-01T00:00:07Z'
 # Every request is authorized by deferring to the acting identity's own policy.
 # admin.actor (the identity authn.policy assigns to trusted connections) carries
 # an allow-all policy; any other identity gets whatever policy an operator
@@ -29,6 +29,9 @@ policy:
       cel: 'is.write && actor.id != "admin.actor" && (change.device.parent == "authn.service" || head(change.id).device.parent == "authn.service")'
       label: only admin may configure trust anchors
     - action: PolicyActionDeny
+      cel: 'is.write && actor.id != "admin.actor" && change.id == "experimental.service"'
+      label: only admin may switch EXPERIMENTAL mode
+    - action: PolicyActionDeny
       cel: |
         is.write && actor.id != "admin.actor" && (
           change.device.parent in ["plugins.service", "plugins.custom"] ||
@@ -48,9 +51,15 @@ policy:
     - action: PolicyActionDeny
       cel: 'is.reset && source.builtin == "plugins" && actor.id != "admin.actor"'
       label: a plugin may not reset the node
+    - action: PolicyActionDeny
+      cel: 'is.load && actor.id != "admin.actor"'
+      label: only admin may load a mission pack (it resets the node and its entities, policy and trust anchors included, skip the per-entity rules)
     - action: PolicyActionDefer
       cel: 'actor.id'
       label: defer to the actor's policy
+    - action: PolicyActionDeny
+      cel: 'is.changehistory'
+      label: importing into the recorded history or deleting it needs an actor whose policy allows it (admin does)
     - action: PolicyActionAllow
       label: insecure by default for backwards-compat for now
 ---
@@ -167,8 +176,7 @@ config:
 id: reolink.service
 config:
   value:
-    auto_probe: true
-    username: admin
+    discover: true
 ---
 id: observe.service
 config:
@@ -183,6 +191,7 @@ config:
     serial: false
     bluetooth: false
     camera: false
+    location: auto
 ---
 id: mediaserver.service
 config:
@@ -207,3 +216,17 @@ config:
 id: simcam.service
 config:
   value: {}
+---
+id: recorder.service
+config:
+  value:
+    compress: true
+---
+id: moxgo.service
+config:
+  value: {}
+---
+id: experimental.service
+config:
+  value:
+    enabled: false

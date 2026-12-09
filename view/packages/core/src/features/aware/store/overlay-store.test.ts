@@ -1,20 +1,33 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createJSONStorage } from "zustand/middleware";
 
 import { DEFAULT_OVERLAYS, useOverlayStore } from "./overlay-store";
 
-// the store now persists via AsyncStorage, which has no native module under the
-// node test env. stub it so persist writes are no-ops.
-vi.mock("@react-native-async-storage/async-storage", () => ({
-  default: {
-    getItem: () => Promise.resolve(null),
-    setItem: () => Promise.resolve(),
-    removeItem: () => Promise.resolve(),
+const storage = new Map<string, string>();
+const persistStorage = createJSONStorage(() => ({
+  getItem: async (key: string) => storage.get(key) ?? null,
+  setItem: async (key: string, value: string) => {
+    storage.set(key, value);
+  },
+  removeItem: async (key: string) => {
+    storage.delete(key);
   },
 }));
 
+async function reloadOverlayStore() {
+  vi.resetModules();
+  const { useOverlayStore: reloaded } = await import("./overlay-store");
+  reloaded.persist.setOptions({ storage: persistStorage });
+  await reloaded.persist.rehydrate();
+
+  return reloaded;
+}
+
 describe("overlay toggle isolation", () => {
   beforeEach(() => {
-    useOverlayStore.setState({ ...DEFAULT_OVERLAYS });
+    storage.clear();
+    useOverlayStore.persist.setOptions({ storage: persistStorage });
+    useOverlayStore.setState(useOverlayStore.getInitialState(), true);
   });
 
   it("toggling one track affiliation does not affect others", () => {
@@ -32,9 +45,23 @@ describe("overlay toggle isolation", () => {
     useOverlayStore.getState().toggle("visualization", "detections");
 
     const state = useOverlayStore.getState();
-    expect(state.visualization.detections).toBe(true);
+    expect(state.visualization.detections).toBe(!DEFAULT_OVERLAYS.visualization.detections);
     expect(state.tracks).toEqual(DEFAULT_OVERLAYS.tracks);
     expect(state.sensors).toEqual(DEFAULT_OVERLAYS.sensors);
+  });
+
+  it("retains the MGRS overlay selection across store reloads", async () => {
+    useOverlayStore.getState().toggle("visualization", "mgrsGrid");
+
+    const enabled = await reloadOverlayStore();
+
+    expect(enabled.getState().visualization.mgrsGrid).toBe(true);
+
+    enabled.getState().toggle("visualization", "mgrsGrid");
+
+    const disabled = await reloadOverlayStore();
+
+    expect(disabled.getState().visualization.mgrsGrid).toBe(false);
   });
 
   it("double toggle restores original state", () => {
@@ -43,5 +70,11 @@ describe("overlay toggle isolation", () => {
     toggle("tracks", "red");
 
     expect(useOverlayStore.getState().tracks.red).toBe(true);
+  });
+});
+
+describe("overlay defaults", () => {
+  it("shows detections by default", () => {
+    expect(DEFAULT_OVERLAYS.visualization.detections).toBe(true);
   });
 });

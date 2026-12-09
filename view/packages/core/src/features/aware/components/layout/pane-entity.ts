@@ -9,6 +9,7 @@ import { ENVIRONMENT_CONFIG } from "../../widgets/environment-widget";
 import { EQUIPMENT_CONFIG } from "../../widgets/equipment-widget";
 import type { MetricTileConfig } from "../../widgets/metric-tile";
 import { VITAL_CONFIG } from "../../widgets/vital-widget";
+import { getCameraFeeds } from "../video-stream/camera-feeds";
 
 const METRIC_WIDGET_CONFIGS: Record<string, MetricTileConfig> = {
   vitals: VITAL_CONFIG,
@@ -48,7 +49,7 @@ export function paneEntityMeta(content: PaneContent): PaneEntityMeta | null {
   }
   if (content.type === "camera") {
     return {
-      match: (e) => (e.camera?.streams?.length ?? 0) > 0,
+      match: (e) => getCameraFeeds(e).length > 0,
       icon: Video,
       itemsLabel: "cameras",
       title: "Switch camera",

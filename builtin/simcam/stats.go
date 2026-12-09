@@ -2,12 +2,11 @@ package simcam
 
 import (
 	"context"
-	"sync"
-	"time"
-
 	pb "github.com/projectqai/proto/go"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"sync"
+	"time"
 )
 
 const (

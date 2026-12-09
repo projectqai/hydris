@@ -28,7 +28,22 @@ function elementAt(point: Point): Element {
   return target;
 }
 
+function nextFrame() {
+  return new Promise((resolve) => requestAnimationFrame(resolve));
+}
+
+// react-native-web reports onLayout from a ResizeObserver callback through a setTimeout, so a
+// gesture that reads a measured size can start before the first measurement arrives. The observer
+// runs by the second frame, and a timeout queued after it runs after the measurement.
+async function layoutDelivered() {
+  await nextFrame();
+  await nextFrame();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 export async function tap(point: Point) {
+  await layoutDelivered();
+
   const target = elementAt(point);
 
   await userEvent.pointer([
@@ -45,6 +60,9 @@ type DragOptions = {
 
 export async function drag(from: Point, to: Point, options: DragOptions = {}) {
   const { moveFrom = from, steps = 10, delay = 50 } = options;
+
+  await layoutDelivered();
+
   const target = elementAt(from);
   const step = (i: number): Point => ({
     clientX: moveFrom.clientX + ((to.clientX - moveFrom.clientX) * i) / steps,

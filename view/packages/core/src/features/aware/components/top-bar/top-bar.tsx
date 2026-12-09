@@ -1,5 +1,3 @@
-"use no memo";
-
 import { ControlButton, ControlIconButton } from "@hydris/ui/controls";
 import { useThemeColors } from "@hydris/ui/lib/theme";
 import { CustomizeHelpIcon } from "@hydris/ui/top-bar/customize-help-icon";
@@ -30,6 +28,7 @@ type ActiveMode = {
 export function TopBar({
   activePresetId,
   onPresetSelect,
+  onOpenTimeline,
   customizeProgress,
   isCustomizing,
   onCustomize,
@@ -42,6 +41,7 @@ export function TopBar({
 }: {
   activePresetId: string;
   onPresetSelect: (id: string) => void;
+  onOpenTimeline: () => void;
   customizeProgress: SharedValue<number>;
   isCustomizing: boolean;
   onCustomize: () => void;
@@ -58,12 +58,12 @@ export function TopBar({
   const modeBarProgress = mode?.progress ?? noModeProgress;
 
   const modeProgress = useDerivedValue(() =>
-    Math.max(customizeProgress.value, modeBarProgress.value),
+    Math.max(customizeProgress.get(), modeBarProgress.get()),
   );
 
   const containerStyle = useAnimatedStyle(() => {
-    const cp = customizeProgress.value;
-    const pp = modeBarProgress.value;
+    const cp = customizeProgress.get();
+    const pp = modeBarProgress.get();
     const bg =
       pp > cp
         ? interpolateColor(pp, [0, 1], [t.topBarBg, t.topBarPlacementBg])
@@ -76,18 +76,18 @@ export function TopBar({
   });
 
   const operateStyle = useAnimatedStyle(() => ({
-    opacity: interpolate(modeProgress.value, [0, 0.4], [1, 0], "clamp"),
-    transform: [{ translateY: interpolate(modeProgress.value, [0, 0.4], [0, -8], "clamp") }],
+    opacity: interpolate(modeProgress.get(), [0, 0.4], [1, 0], "clamp"),
+    transform: [{ translateY: interpolate(modeProgress.get(), [0, 0.4], [0, -8], "clamp") }],
   }));
 
   const customizeBarStyle = useAnimatedStyle(() => ({
-    opacity: interpolate(customizeProgress.value, [0.5, 1], [0, 1], "clamp"),
-    transform: [{ translateY: interpolate(customizeProgress.value, [0.5, 1], [8, 0], "clamp") }],
+    opacity: interpolate(customizeProgress.get(), [0.5, 1], [0, 1], "clamp"),
+    transform: [{ translateY: interpolate(customizeProgress.get(), [0.5, 1], [8, 0], "clamp") }],
   }));
 
   const modeBarStyle = useAnimatedStyle(() => ({
-    opacity: interpolate(modeBarProgress.value, [0.5, 1], [0, 1], "clamp"),
-    transform: [{ translateY: interpolate(modeBarProgress.value, [0.5, 1], [8, 0], "clamp") }],
+    opacity: interpolate(modeBarProgress.get(), [0.5, 1], [0, 1], "clamp"),
+    transform: [{ translateY: interpolate(modeBarProgress.get(), [0.5, 1], [8, 0], "clamp") }],
   }));
 
   return (
@@ -121,8 +121,14 @@ export function TopBar({
         ]}
         pointerEvents={isCustomizing || mode?.isActive ? "none" : "auto"}
       >
-        <View className="flex-1" pointerEvents={isScreenLocked ? "none" : "auto"}>
-          <ContextStrip />
+        <View
+          className="flex-1"
+          pointerEvents={isScreenLocked ? "none" : "auto"}
+          // pointerEvents stops touches only, inert also keeps Tab and Enter out
+          // @ts-expect-error inert is a React Native Web prop
+          inert={isScreenLocked}
+        >
+          <ContextStrip onOpenTimeline={onOpenTimeline} />
         </View>
         {!commandButtonRight && <MissionCommandTrigger />}
         <View className="flex-1 flex-row items-center justify-end gap-1.5">
@@ -130,6 +136,8 @@ export function TopBar({
           <View
             className="flex-row items-center gap-1.5"
             pointerEvents={isScreenLocked ? "none" : "auto"}
+            // @ts-expect-error inert is a React Native Web prop
+            inert={isScreenLocked}
           >
             <LayoutMenu
               activePresetId={activePresetId}

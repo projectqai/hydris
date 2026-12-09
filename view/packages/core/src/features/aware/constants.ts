@@ -15,6 +15,3 @@ export const Z = {
   COLLAPSED: 20,
   HEADER: 10,
 } as const;
-
-// feature flag: hides the shape drawing tools in map controls
-export const FEATURE_SHAPE_DRAWING = false;

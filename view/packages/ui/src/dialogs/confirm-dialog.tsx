@@ -37,6 +37,7 @@ export function ConfirmDialog({
     if (Platform.OS === "web") return;
     const wasVisible = prevVisibleRef.current;
     prevVisibleRef.current = visible;
+
     if (!visible || wasVisible) return;
     Alert.alert(
       title,
@@ -102,9 +103,9 @@ export function ConfirmDialog({
             >
               <View style={{ padding: 20, gap: 8 }}>
                 <Text className="font-sans-semibold text-foreground text-base">{title}</Text>
-                {message && (
+                {message ? (
                   <Text className="text-muted-foreground font-sans text-sm">{message}</Text>
-                )}
+                ) : null}
               </View>
 
               <View

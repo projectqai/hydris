@@ -521,8 +521,8 @@ describe("buildPathLayerData, rectangle sides", () => {
     );
     const [width, depth] = sides();
 
-    expect(width!.groundDistanceM / 1000).toBeCloseTo(published["Width"]!, 6);
-    expect(depth!.groundDistanceM / 1000).toBeCloseTo(published["Depth"]!, 6);
+    expect(width!.groundDistanceM / 1000).toBeCloseTo(published["Width"], 6);
+    expect(depth!.groundDistanceM / 1000).toBeCloseTo(published["Depth"], 6);
   });
 
   // The right length on the wrong side would still be wrong, so this asserts

@@ -1,3 +1,4 @@
+import { ColorSchemeProvider } from "@hydris/ui/lib/theme";
 import { useFonts } from "expo-font";
 import { LinearGradient } from "expo-linear-gradient";
 import { cssInterop, useColorScheme } from "nativewind";
@@ -23,9 +24,11 @@ export function ThemeFrame({ scheme, children }: { scheme: Scheme; children: Rea
   if (!fontsLoaded) return null;
 
   return (
-    <View className="native:flex-1 bg-background">
-      {children}
-      <AppToaster />
-    </View>
+    <ColorSchemeProvider>
+      <View className="native:flex-1 bg-background">
+        {children}
+        <AppToaster />
+      </View>
+    </ColorSchemeProvider>
   );
 }

@@ -1,9 +1,8 @@
 import type { Meta, StoryObj } from "@storybook/react-native-web-vite";
 import { expect, fn, mocked, screen, userEvent, waitFor } from "storybook/test";
 
-import { downloadFromEndpoint } from "../../../../../lib/download";
+import { streamDownload } from "../../../../../lib/download";
 import { paletteView } from "../../../../../storybook/palette-view";
-import { downloadNeverFinishes } from "../../../../../storybook/requests";
 import { MissionExportView } from "./mission-export-view";
 
 const meta = {
@@ -29,10 +28,11 @@ export const SendsChosenParts: Story = {
   play: async ({ canvas }) => {
     await userEvent.click(canvas.getByRole("switch", { name: "Access policy" }));
     await userEvent.click(canvas.getByText("Export mission pack"));
-    await waitFor(() => expect(downloadFromEndpoint).toHaveBeenCalledOnce());
-    await expect(downloadFromEndpoint).toHaveBeenCalledWith(
+    await waitFor(() => expect(streamDownload).toHaveBeenCalledOnce());
+    await expect(streamDownload).toHaveBeenCalledWith(
       expect.objectContaining({
         url: "http://storybook.invalid/mission/export",
+        method: "POST",
         body: JSON.stringify({
           include_mission_kit: true,
           with_artifacts: true,
@@ -55,7 +55,7 @@ export const PressingARowLabelToggles: Story = {
 
 export const ClosesAfterExport: Story = {
   beforeEach: () => {
-    mocked(downloadFromEndpoint).mockResolvedValue();
+    mocked(streamDownload).mockResolvedValue({ kind: "saved", name: "pack.zip" });
   },
   play: async ({ args, canvas }) => {
     await userEvent.click(canvas.getByText("Export mission pack"));
@@ -64,20 +64,43 @@ export const ClosesAfterExport: Story = {
 };
 
 export const Exporting: Story = {
-  beforeEach: downloadNeverFinishes,
+  beforeEach: () => {
+    mocked(streamDownload).mockImplementation((opts) => {
+      opts.onStart?.();
+      opts.onProgress?.(12_345_678);
+
+      return new Promise(() => {});
+    });
+  },
   play: async ({ args, canvas }) => {
     await userEvent.click(canvas.getByText("Export mission pack"));
-    await expect(await canvas.findByText("Exporting…")).toBeVisible();
+    await expect(await canvas.findByText("Cancel · 12.3 MB")).toBeVisible();
     await expect(args.onClose).not.toHaveBeenCalled();
+  },
+};
+
+export const SecondPressBeforeTheDownloadStarts: Story = {
+  // The save dialog is open or the layout is saving, so the download has not started.
+  beforeEach: () => {
+    mocked(streamDownload).mockReturnValue(new Promise(() => {}));
+  },
+  play: async ({ canvas }) => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+
+    await user.click(canvas.getByText("Export mission pack"));
+    await expect(canvas.getByRole("button", { name: "Export mission pack" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    await user.click(canvas.getByText("Export mission pack"));
+    await expect(streamDownload).toHaveBeenCalledOnce();
   },
 };
 
 export const ExportFails: Story = {
   play: async ({ args, canvas }) => {
     await userEvent.click(canvas.getByText("Export mission pack"));
-    await expect(
-      await screen.findByText("downloadFromEndpoint called from a story"),
-    ).toBeInTheDocument();
+    await expect(await screen.findByText("streamDownload called from a story")).toBeInTheDocument();
     await waitFor(() => expect(canvas.getByText("Export mission pack")).toBeVisible());
     await expect(args.onClose).not.toHaveBeenCalled();
   },

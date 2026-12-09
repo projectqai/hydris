@@ -28,6 +28,32 @@ func Run(ctx context.Context, logger *slog.Logger, _ string) error {
 				"description": "UDP address for receiving GWMP uplinks from the packet forwarder.",
 				"default":     defaultListenAddress,
 			},
+			"tx_freq_mhz": map[string]any{
+				"type":        "number",
+				"title":       "Transmit frequency (MHz)",
+				"description": "The frequency the instance sends frames on. Without it nothing is sent.",
+			},
+			"tx_datr": map[string]any{
+				"type":    "string",
+				"title":   "Transmit data rate",
+				"default": "SF10BW125",
+			},
+			"tx_codr": map[string]any{
+				"type":    "string",
+				"title":   "Transmit coding rate",
+				"default": "4/5",
+			},
+			"tx_power_dbm": map[string]any{
+				"type":    "integer",
+				"title":   "Transmit power (dBm)",
+				"default": 14,
+			},
+			"tx_ipol": map[string]any{
+				"type":        "boolean",
+				"title":       "Inverted IQ",
+				"description": "LoRaWAN downlinks use inverted IQ; a raw link usually does not.",
+				"default":     false,
+			},
 		},
 	})
 

@@ -135,6 +135,7 @@ export function EntityList({
       ) : (
         <ScrollShadow size="sm" className="flex-1">
           <FlashList
+            keyboardShouldPersistTaps="handled"
             data={items}
             keyExtractor={(item: ListItem) => item.key}
             renderItem={({ item, index }: { item: ListItem; index: number }) => {

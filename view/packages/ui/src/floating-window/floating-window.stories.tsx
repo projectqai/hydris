@@ -90,7 +90,7 @@ export const DragsByHeader: Story = {
 };
 
 export const ResizesFromRightEdge: Story = {
-  play: async ({ canvas }) => {
+  play: async ({ args, canvas }) => {
     const content = await canvas.findByText("content area is always black");
     const title = canvas.getByText("Camera 04 (drag to move)");
     const before = center(content);
@@ -103,11 +103,12 @@ export const ResizesFromRightEdge: Story = {
     await waitFor(() => expect(center(content).clientX).toBeCloseTo(before.clientX + 20, 0));
     await expect(title.getBoundingClientRect().left).toBeCloseTo(left, 0);
     await expect(center(content).clientY).toBeCloseTo(before.clientY, 0);
+    await waitFor(() => expect(args.onPositionChange).toHaveBeenCalledWith({ x: 40, y: 40 }));
   },
 };
 
 export const ResizesFromLeftEdge: Story = {
-  play: async ({ canvas }) => {
+  play: async ({ args, canvas }) => {
     const content = await canvas.findByText("content area is always black");
     const title = canvas.getByText("Camera 04 (drag to move)");
     const before = center(content);
@@ -120,6 +121,27 @@ export const ResizesFromLeftEdge: Story = {
     await waitFor(() => expect(center(content).clientX).toBeCloseTo(before.clientX - 10, 0));
     await expect(title.getBoundingClientRect().left).toBeCloseTo(left - 20, 0);
     await expect(center(content).clientY).toBeCloseTo(before.clientY, 0);
+    await waitFor(() => expect(args.onPositionChange).toHaveBeenCalledWith({ x: 20, y: 40 }));
+  },
+};
+
+export const ResizesFromTopLeftCorner: Story = {
+  play: async ({ args, canvas }) => {
+    const title = await canvas.findByText("Camera 04 (drag to move)");
+    const before = title.getBoundingClientRect();
+    const corner = { clientX: before.left - 4, clientY: before.top };
+    const start = { clientX: corner.clientX + 30, clientY: corner.clientY + 30 };
+
+    await drag(
+      corner,
+      { clientX: start.clientX - 20, clientY: start.clientY - 10 },
+      { moveFrom: start },
+    );
+
+    // The first of the ten steps only leaves the small handle, so the resize counts nine of them.
+    await waitFor(() =>
+      expect(args.onPositionChange).toHaveBeenCalledWith({ x: 40 - 18, y: 40 - 9 }),
+    );
   },
 };
 

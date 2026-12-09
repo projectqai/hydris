@@ -2,9 +2,7 @@ package missionpkg
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"path"
@@ -16,6 +14,8 @@ type Unpacked struct {
 	Index     Index
 	Logs      []byte
 	Artifacts []Artifact
+	// History is set for an MCAP pack holding recorded history.
+	History *History
 }
 
 type Artifact struct {
@@ -25,7 +25,11 @@ type Artifact struct {
 
 var maxDecompressedBytes int64 = 512 << 20 // 512 MB total inflated
 
+// Unpack reads a zip mission pack or an MCAP diagnostic pack.
 func Unpack(ctx context.Context, r io.ReaderAt, size int64) (Unpacked, error) {
+	if IsMCAP(r) {
+		return unpackMCAP(ctx, r, size)
+	}
 	var out Unpacked
 
 	zr, err := zip.NewReader(r, size)
@@ -48,25 +52,8 @@ func Unpack(ctx context.Context, r io.ReaderAt, size int64) (Unpacked, error) {
 		if err != nil {
 			return out, err
 		}
-		switch {
-		case name == "world.yaml":
-			out.World = data
-		case name == "index.json":
-			data = bytes.TrimSpace(data)
-			if len(data) == 0 {
-				continue
-			}
-			if err := json.Unmarshal(data, &out.Index); err != nil {
-				return out, fmt.Errorf("parse index.json: %w", err)
-			}
-		case name == "logs.txt":
-			out.Logs = data
-		case strings.HasPrefix(name, "artifacts/"):
-			id := strings.TrimPrefix(name, "artifacts/")
-			if id == "" {
-				continue
-			}
-			out.Artifacts = append(out.Artifacts, Artifact{ID: id, Data: data})
+		if err := out.add(name, data); err != nil {
+			return out, err
 		}
 	}
 	return out, nil

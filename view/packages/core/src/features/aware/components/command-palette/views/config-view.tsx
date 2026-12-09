@@ -1,6 +1,5 @@
-"use no memo";
-
 import { ListDetailShell } from "@hydris/ui/command-palette/list-detail-drawer";
+import type { PaletteAction } from "@hydris/ui/command-palette/palette-reducer";
 import { useCallback, useState } from "react";
 
 import { useDiscardUnsavedDevice } from "../../../hooks/use-discard-unsaved-device";
@@ -10,19 +9,23 @@ import type { ConfigSelection } from "../../configuration-modal/use-config-tree"
 import { useConfigTree } from "../../configuration-modal/use-config-tree";
 
 export function ConfigView({
+  dispatch,
   entityId,
   focusCategory,
   adding,
   query,
   isWide,
+  isCompact,
   treeOpen,
   onTreeOpenChange,
 }: {
+  dispatch: React.Dispatch<PaletteAction>;
   entityId?: string;
   focusCategory?: string;
   adding?: boolean;
   query: string;
   isWide: boolean;
+  isCompact: boolean;
   treeOpen: boolean;
   onTreeOpenChange: (open: boolean) => void;
 }) {
@@ -40,9 +43,14 @@ export function ConfigView({
   const handleSelect = useCallback(
     (sel: ConfigSelection) => {
       setSelection(sel);
+      dispatch({
+        type: "replace",
+        mode: { kind: "config", entityId: sel?.entityId, focusCategory },
+      });
+
       if (!isWide) onTreeOpenChange(false);
     },
-    [isWide, onTreeOpenChange],
+    [dispatch, focusCategory, isWide, onTreeOpenChange],
   );
 
   const handleCreated = useCallback(
@@ -69,7 +77,12 @@ export function ConfigView({
         />
       }
     >
-      <ConfigPanel selection={selection} onCreated={handleCreated} defaultAddMode={adding} />
+      <ConfigPanel
+        selection={selection}
+        onCreated={handleCreated}
+        defaultAddMode={adding}
+        pinActions={!isCompact}
+      />
     </ListDetailShell>
   );
 }

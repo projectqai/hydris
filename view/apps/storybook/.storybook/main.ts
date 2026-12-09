@@ -33,7 +33,7 @@ const config: StorybookConfig = {
       optimizeDeps: { rolldownOptions: { shimMissingExports: true } },
       resolve: {
         // Bun's isolated install hides or duplicates these across packages
-        dedupe: ["react-native-web", "expo-linear-gradient", "expo-clipboard"],
+        dedupe: ["react-native-web", "expo-linear-gradient", "expo-clipboard", "nativewind"],
         // sb.mock fails for expo-router. Keep in sync with the Metro config
         alias: [
           {

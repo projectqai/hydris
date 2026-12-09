@@ -1,7 +1,7 @@
+import { toast } from "@hydris/ui/lib/sonner";
 import { useEffect, useRef } from "react";
 import { Linking } from "react-native";
 
-import { toast } from "../../../lib/sonner";
 import { useUpdateAvailable } from "../store/version-store";
 
 export function useUpdateBanner() {
@@ -18,7 +18,7 @@ export function useUpdateBanner() {
       duration: Infinity,
       action: {
         label: "Download Now",
-        onClick: () => Linking.openURL("https://github.com/projectqai/hydris/releases"),
+        onClick: () => void Linking.openURL("https://github.com/projectqai/hydris/releases"),
       },
       cancel: {
         label: "Dismiss",

@@ -6,13 +6,15 @@ export type PageTab = "overview" | "metrics" | "status";
 export type PaletteMode =
   | { kind: "root" }
   | { kind: "dimension"; dimension: string; dimensionLabel: string; category: Category }
-  | { kind: "location-search" }
+  | { kind: "go-to" }
   | { kind: "config"; entityId?: string; focusCategory?: string; adding?: boolean }
   | { kind: "asset-readiness" }
   | { kind: "tracks" }
   | { kind: "asset"; entityId: string }
   | { kind: "command-group"; groupId: string; groupLabel: string; initialCommandId?: string }
   | { kind: "mission-health" }
+  | { kind: "history-import" }
+  | { kind: "history-export" }
   | { kind: "diagnostic-export" }
   | { kind: "mission-export" }
   | { kind: "sources" }
@@ -23,6 +25,7 @@ export type PaletteMode =
   | { kind: "device"; source?: string; entityId: string; tab?: PageTab }
   | { kind: "setup"; entityId: string; created?: boolean }
   | { kind: "settings"; entityId: string }
+  | { kind: "experimental"; enable: boolean }
   | { kind: "other-services" }
   | { kind: "devices-without-service" };
 
@@ -76,6 +79,7 @@ export function paletteReducer(state: PaletteState, action: PaletteAction): Pale
     case "popTo": {
       const i = action.index;
       const len = Math.max(i + 1, 0);
+
       return {
         ...state,
         stack: state.stack.slice(0, len),

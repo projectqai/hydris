@@ -9,6 +9,7 @@ import "time"
 type Component struct {
 	Fresh      time.Time
 	Until      time.Time
+	Stale      time.Time // zero: current until Until
 	NoLifetime bool
 
 	// How the value was produced (mutually exclusive in practice, but tracked

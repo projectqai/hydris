@@ -12,6 +12,7 @@ import (
 	goSHA256 "crypto/sha256"
 	goSHA512 "crypto/sha512"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	goHash "hash"
 	"io"
@@ -30,10 +31,10 @@ var epoch = time.Now()
 // setupGlobals registers process, performance, AbortController and AbortSignal
 // on the goja VM. console and setTimeout/setInterval are provided by the
 // goja_nodejs eventloop.
-func setupGlobals(loop *eventloop.EventLoop, vm *goja.Runtime) {
+func setupGlobals(loop *eventloop.EventLoop, vm *goja.Runtime, res *resources) {
 	setupProcess(vm)
 	setupPerformance(vm)
-	setupAbort(vm)
+	setupAbort(loop, vm)
 	setupBase64(vm)
 	setupEncoding(vm)
 	setupSymbols(vm)
@@ -44,7 +45,7 @@ func setupGlobals(loop *eventloop.EventLoop, vm *goja.Runtime) {
 	setupCrypto(vm)
 	setupHTMLRewriter(vm)
 	setupNet(loop, vm)
-	setupDevice(loop, vm)
+	setupDevice(loop, vm, res)
 }
 
 func setupSymbols(vm *goja.Runtime) {
@@ -144,7 +145,7 @@ func setupPerformance(vm *goja.Runtime) {
 
 // setupAbort provides AbortController and AbortSignal.timeout(ms).
 // Each signal carries an internal Go context used by fetch.
-func setupAbort(vm *goja.Runtime) {
+func setupAbort(loop *eventloop.EventLoop, vm *goja.Runtime) {
 	// AbortSignal helper: creates a signal object backed by a Go context.
 	makeSignal := func(ctx context.Context, cancel context.CancelFunc) *goja.Object {
 		sig := vm.NewObject()
@@ -155,14 +156,31 @@ func setupAbort(vm *goja.Runtime) {
 		sig.Set("_cancel", cancel)
 
 		type listener struct {
-			cb   goja.Callable
-			once bool
+			fn      goja.Value // the function given, which removeEventListener matches
+			cb      goja.Callable
+			once    bool
+			removed bool
 		}
-		var listeners []listener
+		var listeners []*listener
+
+		// drop takes the listeners that match out of the list and marks them,
+		// so that an abort under way skips them too.
+		drop := func(match func(*listener) bool) {
+			kept := make([]*listener, 0, len(listeners))
+			for _, l := range listeners {
+				if match(l) {
+					l.removed = true
+				} else {
+					kept = append(kept, l)
+				}
+			}
+			listeners = kept
+		}
 
 		sig.Set("addEventListener", func(call goja.FunctionCall) goja.Value {
 			event := call.Argument(0).String()
-			cb, ok := goja.AssertFunction(call.Argument(1))
+			fn := call.Argument(1)
+			cb, ok := goja.AssertFunction(fn)
 			if event != "abort" || !ok {
 				return goja.Undefined()
 			}
@@ -173,21 +191,31 @@ func setupAbort(vm *goja.Runtime) {
 					once = v.ToBoolean()
 				}
 			}
-			listeners = append(listeners, listener{cb, once})
+			listeners = append(listeners, &listener{fn: fn, cb: cb, once: once})
 			return goja.Undefined()
 		})
 
-		// fire fires abort listeners. Called from within the event loop.
+		// removeEventListener takes back a listener that addEventListener took.
+		// Without it, a signal that lives long keeps every listener ever added
+		// to it, such as one for each timed wait on the signal.
+		sig.Set("removeEventListener", func(call goja.FunctionCall) goja.Value {
+			if call.Argument(0).String() == "abort" {
+				fn := call.Argument(1)
+				drop(func(l *listener) bool { return l.fn.StrictEquals(fn) })
+			}
+			return goja.Undefined()
+		})
+
+		// fire fires abort listeners. Called from within the event loop. A
+		// listener that an earlier one took back does not run.
 		fire := func() {
 			sig.Set("aborted", true)
-			remaining := listeners[:0]
-			for _, l := range listeners {
-				_, _ = l.cb(nil, sig)
-				if !l.once {
-					remaining = append(remaining, l)
+			for _, l := range append([]*listener(nil), listeners...) {
+				if !l.removed {
+					_, _ = l.cb(nil, sig)
 				}
 			}
-			listeners = remaining
+			drop(func(l *listener) bool { return l.once })
 		}
 
 		sig.Set("_fire", fire)
@@ -213,11 +241,30 @@ func setupAbort(vm *goja.Runtime) {
 		return nil
 	})
 
-	// AbortSignal.timeout(ms)
+	// AbortSignal.timeout(ms) aborts its signal with a TimeoutError once ms
+	// have passed. Its context ends at the same time, so a fetch that holds
+	// the signal stops even before the loop gets to the listeners. Code that
+	// follows the signal through its abort event, as an RPC client does with a
+	// signal of its own for each call, stops when the listeners run. The timer
+	// does not keep the loop alive.
 	abortSignal := vm.NewObject()
 	abortSignal.Set("timeout", func(ms int64) *goja.Object {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(ms)*time.Millisecond)
+		d := time.Duration(ms) * time.Millisecond
+		ctx, cancel := context.WithTimeout(context.Background(), d)
 		sig := makeSignal(ctx, cancel)
+		time.AfterFunc(d, func() {
+			loop.RunOnLoop(func(vm *goja.Runtime) {
+				if sig.Get("aborted").ToBoolean() {
+					return
+				}
+				reason := vm.NewGoError(errors.New("the operation was aborted due to timeout"))
+				reason.Set("name", "TimeoutError")
+				sig.Set("reason", reason)
+				if fire, ok := goja.AssertFunction(sig.Get("_fire")); ok {
+					_, _ = fire(nil)
+				}
+			})
+		})
 		return sig
 	})
 	vm.Set("AbortSignal", abortSignal)

@@ -39,7 +39,7 @@ const meta = {
   tags: ["!autodocs"],
   argTypes: { dispatch: { control: false } },
   args: { dispatch: fn() },
-  beforeEach: () => seedEntities(services, { isConnected: true }),
+  beforeEach: () => seedEntities(services, { stream: { kind: "connected" } }),
   decorators: [paletteView()],
 } satisfies Meta<typeof OtherServicesView>;
 
@@ -93,7 +93,7 @@ export const ArrowDownMovesToTheNextCategory: Story = {
 };
 
 export const NoOtherServices: Story = {
-  beforeEach: () => seedEntities([], { isConnected: true }),
+  beforeEach: () => seedEntities([], { stream: { kind: "connected" } }),
   play: async ({ canvas }) => {
     await expect(canvas.getByText("No other services")).toBeVisible();
     await expect(

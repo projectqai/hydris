@@ -2,8 +2,10 @@ package hydris
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/projectqai/hydris/builtin"
@@ -40,6 +42,10 @@ func getAndroidCacheDir() string {
 	if idx := strings.IndexByte(packageName, 0); idx > 0 {
 		packageName = packageName[:idx]
 	}
+	// a process of its own (com.q.hydris:engine) is still the package's
+	if idx := strings.IndexByte(packageName, ':'); idx > 0 {
+		packageName = packageName[:idx]
+	}
 	if packageName == "" {
 		return ""
 	}
@@ -48,16 +54,24 @@ func getAndroidCacheDir() string {
 	return dir
 }
 
-func StartEngine() string {
+// StartEngine starts the engine. gomobile turns a returned error into an
+// exception on the Kotlin side.
+func StartEngine() error {
 	if globalService != nil {
-		slog.Warn("engine already running")
-		return "Error: engine already running"
+		return errors.New("engine already running")
 	}
 	cacheDir := getAndroidCacheDir()
 	if cacheDir == "" {
-		return "Error: no cache directory for world state"
+		return errors.New("no cache directory for world state")
 	}
 	plugin.TempDir = cacheDir
+	// Android apps have no $HOME, so os.UserHomeDir falls back to /sdcard,
+	// which apps may not write. Use the app's private data dir instead.
+	if h := os.Getenv("HOME"); h == "" || strings.HasPrefix(h, "/sdcard") {
+		home := filepath.Dir(cacheDir)
+		os.Setenv("HOME", home)
+		slog.Info("set HOME", "path", home)
+	}
 	worldFile := cacheDir + "/world.yaml"
 	slog.Info("StartEngine called", "worldFile", worldFile)
 
@@ -69,14 +83,14 @@ func StartEngine() string {
 	if err != nil {
 		cancel()
 		slog.Error("failed to start engine", "error", err)
-		return "Error: " + err.Error()
+		return err
 	}
 	globalService = &EngineService{engine: ws, addr: addr, cancelFunc: cancel}
 
 	builtin.StartAll(ctx, addr)
-	slog.Info("builtins started")
+	slog.Info("builtins started", "addr", addr)
 
-	return "Engine started on " + addr
+	return nil
 }
 
 func StopEngine() string {
@@ -132,7 +146,10 @@ type PlatformBLE interface {
 	Connect(address string) (int64, error)
 	Disconnect(handle int64) error
 	ReadCharacteristic(handle int64, charUUID string) ([]byte, error)
+	// WriteCharacteristic is a write without response (ATT write command).
 	WriteCharacteristic(handle int64, charUUID string, data []byte) error
+	// WriteCharacteristicWithResponse waits for the peripheral's acknowledgement.
+	WriteCharacteristicWithResponse(handle int64, charUUID string, data []byte) error
 	Subscribe(handle int64, charUUID string) error
 	Unsubscribe(handle int64, charUUID string) error
 }
@@ -169,13 +186,35 @@ type PlatformSensors interface {
 	ReadSensors() string
 }
 
+// PlatformLocation is implemented by Kotlin for locating the device.
+type PlatformLocation interface {
+	// StartLocation starts delivering fixes through HalHandler.OnLocation;
+	// accuracy is "coarse" or "fine".
+	StartLocation(accuracy string)
+	StopLocation()
+}
+
+// SetHalLocation wires device location. Call before StartEngine.
+func SetHalLocation(location PlatformLocation) {
+	hal.SetLocation(location.StartLocation, location.StopLocation)
+}
+
 // HalHandler receives events from Kotlin platform code.
 type HalHandler interface {
 	OnSerialPorts(json string)
 	OnBLEDevices(json string)
+	// OnBLEAdvertisement delivers a single received advertisement as a JSON BLEDevice.
+	OnBLEAdvertisement(json string)
 	OnMDNSPeers(json string)
+	// OnLocation takes a JSON-encoded hal.Location.
+	OnLocation(json string)
+	// OnLocationLost says the device turned location off.
+	OnLocationLost()
 	OnBLENotification(handle int64, charUUID string, data []byte)
 	OnBLEDisconnect(handle int64)
+	// a frame of an open camera: I420, planes tightly packed
+	OnCameraFrame(handle int64, width, height int, capturedNanos int64, i420 []byte)
+	OnCameraError(handle int64, message string)
 }
 
 // SetHalPlatform registers the Kotlin hardware implementations.
@@ -183,7 +222,7 @@ type HalHandler interface {
 func SetHalPlatform(ble PlatformBLE, serial PlatformSerial, sensors PlatformSensors, mdns PlatformMDNS) {
 	if ble != nil {
 		hal.SetBLEWatch(ble.StartScan, ble.StopScan)
-		hal.SetBLEOps(ble.Connect, ble.Disconnect, ble.ReadCharacteristic, ble.WriteCharacteristic, ble.Subscribe, ble.Unsubscribe)
+		hal.SetBLEOps(ble.Connect, ble.Disconnect, ble.ReadCharacteristic, ble.WriteCharacteristic, ble.WriteCharacteristicWithResponse, ble.Subscribe, ble.Unsubscribe)
 	}
 	if serial != nil {
 		hal.SetSerialWatch(serial.StartDiscovery, serial.StopDiscovery)
@@ -208,6 +247,50 @@ type PlatformJoystick interface {
 // SetHalJoystick wires gamepad access.
 func SetHalJoystick(joystick PlatformJoystick) {
 	hal.SetJoystick(joystick.ListJoysticks, joystick.ReadJoystick)
+}
+
+// PlatformMulticast is implemented by Kotlin to hold Wi-Fi's multicast lock,
+// without which Android drops multicast to the app.
+type PlatformMulticast interface {
+	// AcquireMulticastLock and ReleaseMulticastLock are counted.
+	AcquireMulticastLock()
+	ReleaseMulticastLock()
+}
+
+// SetHalMulticast wires the multicast lock. Call before StartEngine.
+func SetHalMulticast(m PlatformMulticast) {
+	hal.SetMulticastLock(m.AcquireMulticastLock, m.ReleaseMulticastLock)
+}
+
+// PlatformTAK is implemented by Kotlin to reach a TAK app (ATAK) on the device.
+type PlatformTAK interface {
+	// InstalledApp returns the package name of an installed TAK app, or "".
+	InstalledApp() string
+	// ImportFile hands a file to the TAK app's importer, which brings that
+	// app to the front.
+	ImportFile(filename string, data []byte) error
+}
+
+// SetHalTAK wires the TAK app integration. Call before StartEngine.
+func SetHalTAK(tak PlatformTAK) {
+	hal.SetTAK(tak.InstalledApp, tak.ImportFile)
+}
+
+// PlatformCamera is implemented by Kotlin for the device's cameras (Camera2).
+type PlatformCamera interface {
+	// ListCameras returns a JSON-encoded []CameraDevice snapshot. Listing
+	// needs no permission.
+	ListCameras() string
+	// Open asks for the camera permission when not granted yet, then
+	// starts pushing frames of about width×height (0: the default) under
+	// handle through HalHandler.OnCameraFrame.
+	Open(handle int64, id string, width, height int) error
+	Close(handle int64) error
+}
+
+// SetHalCamera wires camera access.
+func SetHalCamera(camera PlatformCamera) {
+	hal.SetCamera(camera.ListCameras, camera.Open, camera.Close)
 }
 
 // GetHalHandler returns the Go-side handler that Kotlin calls for events.

@@ -39,6 +39,7 @@ export type SplitRatioContextValue = {
   ratio: SharedValue<number>;
   collapsedRatio: SharedValue<number>;
   position: "first" | "second";
+  collapsed: boolean;
   defaultRatio: number;
   direction: "horizontal" | "vertical";
   path: NodePath;

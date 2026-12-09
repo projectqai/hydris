@@ -6,7 +6,9 @@
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+  <uses-permission android:name="android.permission.WAKE_LOCK" />
 
   <!-- Microphone -->
   <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -14,7 +16,10 @@
   <!-- BLE: legacy (pre-Android 12) -->
   <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
   <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
-  <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
+
+  <!-- Self location; also BLE before Android 12 -->
+  <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+  <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
   <!-- BLE: Android 12+ -->
   <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
@@ -26,6 +31,8 @@
   <!-- Network -->
   <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
   <uses-permission android:name="android.permission.INTERNET" />
+  <!-- receiving multicast, such as the TAK mesh (KotlinMulticast) -->
+  <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
   <!-- Optional hardware features -->
   <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
@@ -33,11 +40,52 @@
   <uses-feature android:name="android.hardware.usb.host" android:required="false" />
   <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
+  <!-- ATAK, which the TAK builtin hands its connection to (KotlinTak) -->
+  <queries>
+    <package android:name="com.atakmap.app.civ" />
+    <package android:name="com.atakmap.app" />
+  </queries>
+
   <application>
+    <!-- Qualcomm's DSP RPC library, a vendor public library that apps may
+         only load when they declare it: ONNX Runtime's QNN execution
+         provider reaches the NPU through it. Absent on other phones. -->
+    <uses-native-library android:name="libcdsprpc.so" android:required="false" />
+
+    <!-- The engine runs in a process of its own, so that Android may end
+         the app's (the view, React Native) while the engine goes on, in the
+         foreground with its notification. -->
     <service
       android:name=".HydrisEngineService"
-      android:foregroundServiceType="connectedDevice|microphone|camera"
+      android:process=":engine"
+      android:foregroundServiceType="connectedDevice|microphone|camera|location"
       android:stopWithTask="false"
       android:exported="false" />
+
+    <!-- asks for runtime permissions on the engine's behalf -->
+    <activity
+      android:name=".PermissionActivity"
+      android:process=":engine"
+      android:theme="@android:style/Theme.Translucent.NoTitleBar"
+      android:excludeFromRecents="true"
+      android:taskAffinity=""
+      android:exported="false" />
+
+    <!-- takes gamepad input, which only the app's window gets, to the engine -->
+    <service
+      android:name=".JoystickBridgeService"
+      android:process=":engine"
+      android:exported="false" />
+
+    <!-- shares files with other apps, such as ATAK (KotlinTak) -->
+    <provider
+      android:name=".HydrisFileProvider"
+      android:authorities="${applicationId}.hydris.files"
+      android:exported="false"
+      android:grantUriPermissions="true">
+      <meta-data
+        android:name="android.support.FILE_PROVIDER_PATHS"
+        android:resource="@xml/hydris_file_paths" />
+    </provider>
   </application>
 </manifest>

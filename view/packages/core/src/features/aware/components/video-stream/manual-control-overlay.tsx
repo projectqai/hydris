@@ -1,3 +1,4 @@
+import { toast } from "@hydris/ui/lib/sonner";
 import { useIsScreenLocked } from "@hydris/ui/screen-lock";
 import type { Entity } from "@projectqai/proto/world";
 import type { ReactNode } from "react";
@@ -9,6 +10,7 @@ import { runOnJS } from "react-native-reanimated";
 import { type AxesInput, useManualControl } from "../../../../lib/api/use-manual-control";
 import { useRunTask } from "../../../../lib/api/use-run-task";
 import { useEntityTaskables } from "../../hooks/use-entity-taskables";
+import { NotShowingLiveError } from "../../store/entity-store";
 
 const MOUSE_SENSITIVITY = 0.3;
 const DEAD_ZONE = 2;
@@ -22,6 +24,7 @@ export function ManualControlOverlay({
 }) {
   const viewRef = useRef<View>(null);
   const keysRef = useRef(new Set<string>());
+  const draggingRef = useRef(false);
   const [showHint, setShowHint] = useState(true);
 
   const { enabled, start, stop, setAxes } = useManualControl(camera);
@@ -30,6 +33,7 @@ export function ManualControlOverlay({
   const { runTask } = useRunTask();
 
   const onPanStart = useCallback(() => {
+    draggingRef.current = true;
     setShowHint(false);
     start();
   }, [start]);
@@ -57,6 +61,8 @@ export function ManualControlOverlay({
   );
 
   const onPanEnd = useCallback(() => {
+    draggingRef.current = false;
+
     if (keysRef.current.size === 0) stop();
   }, [stop]);
 
@@ -98,7 +104,8 @@ export function ManualControlOverlay({
       const k = e.key.toLowerCase();
       keysRef.current.delete(k);
       onPanUpdate(0, 0);
-      if (keysRef.current.size === 0) stop();
+
+      if (keysRef.current.size === 0 && !draggingRef.current) stop();
     };
 
     document.addEventListener("keydown", onKeyDown);
@@ -118,7 +125,14 @@ export function ManualControlOverlay({
     const onContextMenu = (e: MouseEvent) => {
       e.preventDefault();
       setShowHint(false);
-      if (taskables[0]) void runTask(taskables[0].id);
+
+      if (!taskables[0]) return;
+
+      runTask(taskables[0].id).catch((err) => {
+        if (!(err instanceof NotShowingLiveError)) throw err;
+
+        toast.error(err.message);
+      });
     };
 
     const onDragStart = (e: Event) => e.preventDefault();

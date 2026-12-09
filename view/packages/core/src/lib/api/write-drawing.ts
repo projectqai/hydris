@@ -83,7 +83,7 @@ function toPlane(
         case: "polygon" as const,
         value: create(PlanarPolygonSchema, {
           outer: create(PlanarRingSchema, {
-            points: [...corners, corners[0]!].map((position) =>
+            points: [...corners, corners[0]].map((position) =>
               create(PlanarPointSchema, { latitude: position.lat, longitude: position.lng }),
             ),
           }),
@@ -248,7 +248,7 @@ function metricSpecs(
       return [
         lengthSpec("Width", width.groundDistanceM),
         lengthSpec("Depth", depth.groundDistanceM),
-        areaSpec(ellipsoidPolygonArea([...corners, corners[0]!].map(toGeoPoint))),
+        areaSpec(ellipsoidPolygonArea([...corners, corners[0]].map(toGeoPoint))),
       ];
     }
   }

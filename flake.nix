@@ -18,6 +18,20 @@
   }: let
     inherit (nixpkgs) lib;
 
+    # temp fix while nixpkgs does not ship the go in go.mod
+    goVersion = lib.removePrefix "go " (lib.findFirst (l: lib.hasPrefix "go " l)
+      (throw "no go directive in go.mod")
+      (lib.splitString "\n" (builtins.readFile ./go.mod)));
+
+    goFor = pkgs:
+      pkgs.go_1_27.overrideAttrs (_: {
+        version = goVersion;
+        src = pkgs.fetchurl {
+          url = "https://go.dev/dl/go${goVersion}.src.tar.gz";
+          hash = "sha256-c8+4VxrsDAEXdofbhxY9Rqog6XeWcncokaoXZU2aYJk=";
+        };
+      });
+
     systems = ["x86_64-linux" "aarch64-linux" "aarch64-darwin"];
     forAllSystems = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
@@ -25,7 +39,8 @@
 
     hydrisFor = pkgs:
       import ./nix {
-        inherit pkgs version;
+        inherit version;
+        pkgs = pkgs // {buildGoModule = pkgs.buildGoModule.override {go = goFor pkgs;};};
         bun2nix = bun2nix.packages.${pkgs.stdenv.hostPlatform.system}.default;
       };
   in {
@@ -50,7 +65,7 @@
     devShells = forAllSystems (pkgs: let
       h = hydrisFor pkgs;
 
-      goTools = with pkgs; [go gopls gotools go-tools golangci-lint govulncheck delve];
+      goTools = with pkgs; [(goFor pkgs) gopls gotools go-tools golangci-lint govulncheck delve];
 
       protoTools = with pkgs; [buf protobuf protoc-gen-go protoc-gen-go-grpc protoc-gen-connect-go];
 
@@ -65,8 +80,7 @@
       default = pkgs.mkShell {
         packages = goTools ++ protoTools ++ frontendTools ++ pythonTools ++ packagingTools ++ editorTools ++ [h.hydris];
 
-        # Use Go toolchain from Nix
-        GOTOOLCHAIN = "local";
+        GOTOOLCHAIN = "auto";
       };
     });
 

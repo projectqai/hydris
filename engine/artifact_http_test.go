@@ -5,12 +5,17 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"connectrpc.com/connect"
 	"github.com/projectqai/hydris/builtin/artifacts"
 	pb "github.com/projectqai/proto/go"
+	"google.golang.org/grpc"
 )
 
 func TestHandleArtifactGet_RangeAndETag(t *testing.T) {
@@ -111,5 +116,67 @@ func TestHandleArtifactGet_RemoteBackendFallsBackWithoutRange(t *testing.T) {
 	}
 	if etag := rec.Header().Get("ETag"); etag != `"cafef00d"` {
 		t.Errorf("expected ETag %q, got %q", `"cafef00d"`, etag)
+	}
+}
+
+// worldClient is the world as the artifact server calls it, served by w.
+type worldClient struct {
+	pb.WorldServiceClient
+	w *WorldServer
+}
+
+func (c worldClient) GetEntity(ctx context.Context, in *pb.GetEntityRequest, _ ...grpc.CallOption) (*pb.GetEntityResponse, error) {
+	resp, err := c.w.GetEntity(ctx, connect.NewRequest(in))
+	if err != nil {
+		return nil, err
+	}
+	return resp.Msg, nil
+}
+
+func (c worldClient) Push(ctx context.Context, in *pb.EntityChangeRequest, _ ...grpc.CallOption) (*pb.EntityChangeResponse, error) {
+	resp, err := c.w.Push(ctx, connect.NewRequest(in))
+	if err != nil {
+		return nil, err
+	}
+	return resp.Msg, nil
+}
+
+// An artifact id that leads out of the store reads and writes nothing there.
+func TestArtifactIDStaysInStore(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(dir, "outside")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := artifacts.NewLocalStore(filepath.Join(dir, "artifacts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := testWorld(nil)
+	artifacts.Server = artifacts.NewArtifactServer(store, worldClient{w: w})
+	t.Cleanup(func() { artifacts.Server = nil })
+	w.initEntity(&pb.Entity{Id: "x", Artifact: &pb.ArtifactComponent{Id: "../outside"}}) //nolint:staticcheck // SA1019
+
+	req := httptest.NewRequest(http.MethodGet, "/artifacts/x", nil)
+	req.SetPathValue("id", "x")
+	rec := httptest.NewRecorder()
+	handleArtifactGet(w).ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "secret") {
+		t.Errorf("GET: status %d, body %q", rec.Code, rec.Body)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/artifacts/x", strings.NewReader("written"))
+	req.SetPathValue("id", "x")
+	handleArtifactPost(nil).ServeHTTP(httptest.NewRecorder(), req)
+	if b, err := os.ReadFile(outside); err != nil || string(b) != "secret" {
+		t.Errorf("POST wrote outside the store: %q, %v", b, err)
+	}
+	rc, err := store.Get(context.Background(), "../outside")
+	if err != nil {
+		t.Fatalf("POST wrote nothing in the store: %v", err)
+	}
+	defer rc.Close()
+	if b, _ := io.ReadAll(rc); string(b) != "written" {
+		t.Errorf("store holds %q", b)
 	}
 }

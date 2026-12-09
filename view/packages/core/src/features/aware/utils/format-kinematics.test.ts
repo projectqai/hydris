@@ -108,23 +108,24 @@ describe("a reading of zero is not a missing reading", () => {
   });
 });
 
-// aerospace ZYX intrinsic, matching the producers
+// ENU convention (see pkg/attitude): yaw(-heading) about up, then pitch
+// about the right axis, then roll about the forward axis
 function attitude(yawDeg: number, pitchDeg: number, rollDeg: number): OrientationComponent {
-  const [y, p, r] = [yawDeg, pitchDeg, rollDeg].map((d) => (d * Math.PI) / 180 / 2);
-  const [cy, sy, cp, sp, cr, sr] = [
-    Math.cos(y!),
-    Math.sin(y!),
-    Math.cos(p!),
+  const [h, p, r] = [-yawDeg, pitchDeg, rollDeg].map((d) => (d * Math.PI) / 180 / 2);
+  const [sy, cy, sp, cp, sr, cr] = [
+    Math.sin(h!),
+    Math.cos(h!),
     Math.sin(p!),
-    Math.cos(r!),
+    Math.cos(p!),
     Math.sin(r!),
+    Math.cos(r!),
   ];
   return {
     orientation: {
-      w: cr * cp * cy + sr * sp * sy,
-      x: sr * cp * cy - cr * sp * sy,
-      y: cr * sp * cy + sr * cp * sy,
-      z: cr * cp * sy - sr * sp * cy,
+      x: cy * sp * cr - sy * cp * sr,
+      y: cy * cp * sr + sy * sp * cr,
+      z: sy * cp * cr + cy * sp * sr,
+      w: cy * cp * cr - sy * sp * sr,
     },
   } as OrientationComponent;
 }
@@ -132,6 +133,15 @@ function attitude(yawDeg: number, pitchDeg: number, rollDeg: number): Orientatio
 describe("calculateHeadingFromOrientation", () => {
   it("recovers the heading when past north", () => {
     expect(calculateHeadingFromOrientation(attitude(350, 15, 25))).toBeCloseTo(350, 9);
+  });
+
+  it("reads the documented example: heading 030 is z = sin(-15°)", () => {
+    const rad = (15 * Math.PI) / 180;
+    const q = { x: 0, y: 0, z: -Math.sin(rad), w: Math.cos(rad) };
+    expect(calculateHeadingFromOrientation({ orientation: q } as OrientationComponent)).toBeCloseTo(
+      30,
+      9,
+    );
   });
 
   it("is unknown without an orientation", () => {

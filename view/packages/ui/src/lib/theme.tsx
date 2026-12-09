@@ -1,6 +1,7 @@
 import { LinearGradient } from "expo-linear-gradient";
 import { useColorScheme } from "nativewind";
-import type { ComponentProps } from "react";
+import type { ComponentProps, ReactNode } from "react";
+import { createContext, use } from "react";
 
 export const ON_DARK_ICON_MUTED = "rgba(255, 255, 255, 0.5)";
 
@@ -106,14 +107,17 @@ type ThemeColorValues = {
   insetShadow: string;
   activeGreen: string;
   activeGreenGlow: string;
+  onGreen: string;
   green: string;
   blue: string;
   warning: string;
   destructiveRed: string;
   destructiveRedGlow: string;
   successForeground: string;
+  pending: string;
   pendingForeground: string;
   redForeground: string;
+  violetForeground: string;
   cardShadow: string;
   segmentBg: string;
   segmentShadow: string;
@@ -121,6 +125,11 @@ type ThemeColorValues = {
   customizeAccent: string;
   customizeAccentSubtle: string;
   customizeSwapBorder: string;
+  timelineAccent: string;
+  timelineFriend: string;
+  timelineHostile: string;
+  timelineNeutral: string;
+  timelineUnknown: string;
   placementAccent: string;
   placementAccentSubtle: string;
   topBarPlacementBg: string;
@@ -174,14 +183,17 @@ const THEME_COLORS: Record<"dark" | "light", ThemeColorValues> = {
     insetShadow: "inset 0 1px 3px rgba(0,0,0,0.45)",
     activeGreen: "rgb(34, 197, 94)",
     activeGreenGlow: "rgba(34, 197, 94, 0.4)",
+    onGreen: "rgb(9, 9, 11)",
     green: "rgb(34, 197, 94)",
     blue: "rgb(59, 130, 246)",
     warning: "rgb(249, 87, 56)",
     destructiveRed: "rgb(205, 24, 24)",
     destructiveRedGlow: "rgba(205, 24, 24, 0.4)",
     successForeground: "rgb(52, 211, 153)",
+    pending: "rgb(245, 158, 11)",
     pendingForeground: "rgb(251, 191, 36)",
     redForeground: "rgb(248, 113, 113)",
+    violetForeground: "rgb(192, 132, 252)",
     cardShadow: "0 1px 4px rgba(0,0,0,0.40), 0 1px 2px rgba(0,0,0,0.30)",
     segmentBg: "rgb(50, 50, 52)",
     segmentShadow: "0 1px 2px rgba(0,0,0,0.3)",
@@ -189,6 +201,11 @@ const THEME_COLORS: Record<"dark" | "light", ThemeColorValues> = {
     customizeAccent: "rgb(245, 158, 11)",
     customizeAccentSubtle: "rgba(245, 158, 11, 0.25)",
     customizeSwapBorder: "rgb(245, 158, 11)",
+    timelineAccent: "rgb(245, 158, 11)",
+    timelineFriend: "rgb(128, 224, 255)",
+    timelineHostile: "rgb(255, 128, 128)",
+    timelineNeutral: "rgb(170, 255, 170)",
+    timelineUnknown: "rgb(255, 255, 128)",
     placementAccent: "rgb(16, 185, 129)",
     placementAccentSubtle: "rgba(16, 185, 129, 0.25)",
     topBarPlacementBg: "rgb(8, 32, 26)",
@@ -235,14 +252,17 @@ const THEME_COLORS: Record<"dark" | "light", ThemeColorValues> = {
     insetShadow: "inset 0 1px 3px rgba(0,0,0,0.12)",
     activeGreen: "rgb(40, 180, 99)",
     activeGreenGlow: "rgba(40, 180, 99, 0.4)",
+    onGreen: "rgb(24, 24, 26)",
     green: "rgb(14, 108, 48)",
     blue: "rgb(28, 82, 208)",
     warning: "rgb(168, 52, 8)",
     destructiveRed: "rgb(190, 18, 18)",
     destructiveRedGlow: "rgba(190, 18, 18, 0.4)",
     successForeground: "rgb(2, 90, 65)",
+    pending: "rgb(168, 88, 0)",
     pendingForeground: "rgb(132, 58, 0)",
     redForeground: "rgb(148, 18, 18)",
+    violetForeground: "rgb(108, 36, 112)",
     cardShadow: "0 1px 3px rgba(0,0,0,0.08), 0 1px 2px rgba(0,0,0,0.06)",
     segmentBg: "rgb(238, 238, 240)",
     segmentShadow: "0 1px 3px rgba(0,0,0,0.10), 0 1px 2px rgba(0,0,0,0.06)",
@@ -250,6 +270,11 @@ const THEME_COLORS: Record<"dark" | "light", ThemeColorValues> = {
     customizeAccent: "rgb(245, 158, 11)",
     customizeAccentSubtle: "rgba(245, 158, 11, 0.25)",
     customizeSwapBorder: "rgb(245, 158, 11)",
+    timelineAccent: "rgb(180, 83, 9)",
+    timelineFriend: "rgb(73, 128, 145)",
+    timelineHostile: "rgb(184, 92, 92)",
+    timelineNeutral: "rgb(87, 130, 87)",
+    timelineUnknown: "rgb(122, 122, 61)",
     placementAccent: "rgb(5, 150, 105)",
     placementAccentSubtle: "rgba(5, 150, 105, 0.25)",
     topBarPlacementBg: "rgb(200, 232, 222)",
@@ -260,16 +285,33 @@ const THEME_COLORS: Record<"dark" | "light", ThemeColorValues> = {
 
 export type ThemeColors = ThemeColorValues;
 
-export function useThemeColors(): ThemeColors {
+export type ColorScheme = "light" | "dark";
+
+const ColorSchemeContext = createContext<ColorScheme>("dark");
+
+// nativewind's useColorScheme keeps every component that called it subscribed after it unmounts,
+// and with it the component's fiber and DOM (react-native-css-interop 0.2.6). The app subscribes
+// once here and components read the context.
+export function ColorSchemeProvider({ children }: { children: ReactNode }) {
   const { colorScheme } = useColorScheme();
-  return THEME_COLORS[colorScheme ?? "dark"];
+
+  return (
+    <ColorSchemeContext value={colorScheme === "light" ? "light" : "dark"}>
+      {children}
+    </ColorSchemeContext>
+  );
 }
 
-export function useOnGreenColor(): string {
-  const t = useThemeColors();
-  const { colorScheme } = useColorScheme();
+export function useActiveColorScheme(): ColorScheme {
+  return use(ColorSchemeContext);
+}
 
-  return colorScheme === "light" ? t.foreground : t.controlInputBg;
+export function themeColorsFor(scheme: ColorScheme): ThemeColors {
+  return THEME_COLORS[scheme];
+}
+
+export function useThemeColors(): ThemeColors {
+  return themeColorsFor(useActiveColorScheme());
 }
 
 export const GRADIENT_PROPS = {
@@ -286,6 +328,7 @@ type GradientPanelProps = Omit<ComponentProps<typeof LinearGradient>, "colors"> 
 
 export function GradientPanel({ variant = "default", children, ...props }: GradientPanelProps) {
   const t = useThemeColors();
+
   return (
     <LinearGradient colors={t.gradients[variant]} {...GRADIENT_PROPS} {...props}>
       {children}

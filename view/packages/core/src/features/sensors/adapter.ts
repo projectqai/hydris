@@ -3,6 +3,7 @@ import { MetricKind, MetricUnit } from "@projectqai/proto/metrics";
 import type { Entity } from "@projectqai/proto/world";
 import { DeviceState, LinkStatus } from "@projectqai/proto/world";
 
+import { type Timestamp, timestampToMs } from "../../lib/api/use-track-utils";
 import { RAD_ACCUMULATED_IDS, RAD_DOSE_RATE_IDS, SENSOR_ERROR_MASK_IDS } from "./metric-ids";
 import type {
   CardStatus,
@@ -126,14 +127,15 @@ function extractReading(entity: Entity, kind: SensorKind): SensorReading | null 
   return null;
 }
 
-function extractMeasuredAt(entity: Entity): { seconds: bigint } | undefined {
+function extractMeasuredAt(entity: Entity): Timestamp | undefined {
   const metrics = entity.metric?.metrics;
   if (!metrics?.length) return undefined;
 
-  let latest: { seconds: bigint } | undefined;
+  let latest: Timestamp | undefined;
   for (const m of metrics) {
     const t = m.measuredAt;
-    if (t && (latest == null || t.seconds > latest.seconds)) latest = t;
+
+    if (t && (latest == null || timestampToMs(t) > timestampToMs(latest))) latest = t;
   }
   return latest;
 }

@@ -6,6 +6,7 @@ import {
   densifyGeodesicRing,
   type GeodesicViewport,
 } from "../utils/geodesic-path";
+import { boxesOverlap, type LabelBox } from "../utils/label-box";
 
 export type PathVertex = {
   pathId: string;
@@ -233,8 +234,6 @@ function preparePath(
   };
 }
 
-type LabelBox = { x: number; y: number; halfWidth: number; halfHeight: number };
-
 function labelBox(
   center: { x: number; y: number },
   text: string,
@@ -269,13 +268,6 @@ function projectLabelBox(
     text,
     fontSize,
     angleDegrees,
-  );
-}
-
-function boxesOverlap(a: LabelBox, b: LabelBox): boolean {
-  return (
-    Math.abs(a.x - b.x) < a.halfWidth + b.halfWidth &&
-    Math.abs(a.y - b.y) < a.halfHeight + b.halfHeight
   );
 }
 

@@ -209,7 +209,7 @@ describe("collectRenderedPaths, centre-and-radius shapes", () => {
             pathKind: "circle",
             pathPoints: circle.points,
             pathRadiusM: 1000,
-          } as EntityData,
+          },
         ],
       ]),
       local: [],

@@ -6,13 +6,23 @@ import {
 } from "@projectqai/proto/world";
 import { mocked } from "storybook/test";
 
-import { worldClient } from "../lib/api/world-client";
-import { downloadFromEndpoint } from "../lib/download";
+import { historyClient, worldClient } from "../lib/api/world-client";
+import { streamDownload } from "../lib/download";
+import { type LocationResult, searchLocations } from "../lib/location-search";
 
 export function acceptPushes() {
   mocked(worldClient.push).mockResolvedValue(
     create(EntityChangeResponseSchema, { accepted: true }),
   );
+}
+
+// nothing answers the history polls, so the seeded history state stays
+export function historyNeverAnswers() {
+  const pending = () => new Promise<never>(() => {});
+
+  mocked(historyClient.range).mockImplementation(pending);
+  mocked(historyClient.histogram).mockImplementation(pending);
+  mocked(historyClient.lanes).mockImplementation(pending);
 }
 
 export function acceptRuns() {
@@ -41,6 +51,27 @@ export function answerRunLater(executionId: string) {
   return { answer: () => answer(), fail: () => fail() };
 }
 
+export function answerSearchLater() {
+  const answers = new Map<string, (places: LocationResult[]) => void>();
+
+  mocked(searchLocations).mockImplementation(
+    (query) =>
+      new Promise((resolve) => {
+        answers.set(query, resolve);
+      }),
+  );
+
+  return {
+    answer: (query: string, places: LocationResult[]) => {
+      const answer = answers.get(query);
+
+      if (!answer) throw new Error(`searchLocations was not called with "${query}"`);
+
+      answer(places);
+    },
+  };
+}
+
 export function downloadNeverFinishes() {
-  mocked(downloadFromEndpoint).mockReturnValue(new Promise(() => {}));
+  mocked(streamDownload).mockReturnValue(new Promise(() => {}));
 }

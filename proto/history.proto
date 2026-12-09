@@ -1,0 +1,463 @@
+syntax = "proto3";
+
+package world;
+
+import "components.proto";
+import "google/protobuf/timestamp.proto";
+import "world.proto";
+
+option go_package = "github.com/projectqai/proto/go";
+
+// HistoryService reads the node's recorded history (cold storage).
+// It is read only: nothing here touches the live world or its watchers.
+// Playing is one Replay stream per viewer; scrubbing in the UI is a sequence
+// of paused ones (speed 0), each the world at one instant.
+//
+// The recorder is configured through the recorder.service entity: its
+// config sets the storage limit and whether every span is recorded, and
+// its taskables recorder.clear, recorder.stop and recorder.resume act on it.
+
+// Which time the history is read on.
+enum HistoryTimeline {
+  // as HistoryTimelineFresh
+  HistoryTimelineUnspecified = 0;
+  // when it happened: Lifetime.fresh
+  HistoryTimelineFresh = 1;
+  // when this node accepted it: EntityChangeEvent.now as recorded
+  HistoryTimelineAccepted = 2;
+}
+
+message HistoryRangeRequest {
+  HistoryTimeline timeline = 1;
+}
+
+message HistoryRangeResponse {
+  // oldest and newest recorded instant. unset when nothing is recorded.
+  google.protobuf.Timestamp min = 1;
+  google.protobuf.Timestamp max = 2;
+}
+
+// The lanes of the entities matching filter within [from, until]: when each
+// was alive, computed from the history without sending every version.
+//
+// Lanes come newest first: by the end of their last alive interval, latest
+// first, then by first_seen, latest first, then by id (a taxonomy lane: by
+// taxonomy). A lane alive nowhere in the range is left out.
+// The limits are the caller's: what it expects to draw (unset, a default that
+// is safe to send). An answer holds at
+// most limit lanes, each with at most children_limit children, each of those
+// with at most children_limit of its own, and each of them at most
+// interval_limit intervals in alive and as many in current.
+message HistoryLanesRequest {
+  google.protobuf.Timestamp from = 1;
+  google.protobuf.Timestamp until = 2;
+  EntityFilter filter = 3;
+  HistoryTimeline timeline = 4;
+  // at most this many lanes, the newest; 0: 500. With by_detector, the lanes
+  // at the top (detectors, and entities produced by none), of however many
+  // entities. The others are on the next page (next_page_token).
+  uint32 limit = 5;
+  // the entities a detector produced (see HistoryLane.detector_id) come as
+  // one lane of that detector, with a lane a taxonomy under it (see
+  // HistoryLane.children)
+  bool by_detector = 6;
+  // with by_detector: the detectors whose taxonomy lanes also hold the lanes
+  // of their entities
+  repeated string expand = 7;
+  // at most this many intervals in each of a lane's alive and current; 0:
+  // 1000. Past it, the shortest gaps between its intervals close first, so a
+  // lane is never shown not alive where it was. current stays within alive.
+  uint32 interval_limit = 8;
+  // at most this many children of each lane, the newest; 0: 100. The others
+  // are on the lane's children page (HistoryLane.children_page_token).
+  uint32 children_limit = 9;
+  // the page after a previous answer: its next_page_token, or a lane's
+  // children_page_token (then the lanes are that lane's children). The rest
+  // of the request is as for that answer; limit may differ.
+  string page_token = 10;
+  // the entities whose lanes are sent whatever the limits, in their place
+  // (on every page): with by_detector, in each detector's lane they are in,
+  // their taxonomy lane shown with its entities. Where they are: kept.
+  repeated string keep = 11;
+}
+
+// Where an entity's lane is in a Lanes answer: at the top (detector_id
+// empty), or in that detector's lane, in the lane of that taxonomy.
+message HistoryLanePlace {
+  string entity_id = 1;
+  string detector_id = 2;
+  string taxonomy = 3;
+}
+
+message HistoryInterval {
+  google.protobuf.Timestamp from = 1;
+  google.protobuf.Timestamp until = 2;
+}
+
+message HistoryLane {
+  string entity_id = 1;
+  // its last label in the range, else its id
+  string label = 2;
+  // when it appeared: its Lifetime.from (else fresh) as of its last
+  // version in the range, not clipped to the range. Of a detector's or
+  // taxonomy's lane, its entities' earliest.
+  google.protobuf.Timestamp first_seen = 11;
+  // of a detector's or taxonomy's lane, how many entities it holds (in all,
+  // whatever children_limit)
+  uint32 entities = 12;
+  // alive: each version's Lifetime.from (else fresh) to its until, or until
+  // the next version takes over or it expires; merged, clipped to the range
+  repeated HistoryInterval alive = 3;
+  // current: fresh to stale (else until), within alive
+  repeated HistoryInterval current = 4;
+  // its last classification.identity in the range, else unset
+  ClassificationIdentity identity = 5;
+  // what produced it: its last detection.detectorEntityId in the range, else
+  // its last track.tracker, else empty
+  string detector_id = 6;
+  // its last classification taxonomy in the range (the first with a kind), as
+  // the names of the fields set from ClassificationTaxonomy down, joined by
+  // dots, e.g. "vehicle.unmanned.air"; else empty
+  string taxonomy = 7;
+  // With by_detector, the lanes are one deep: each detector is one lane,
+  // with a lane a taxonomy under it, with the entities under that. A
+  // detector's lane: entity_id is the detector, label its last label in the
+  // range (else, past what the server keeps of the entities that are not
+  // lanes, its label now; else its id), alive and current where any of its
+  // entities was, identity the most severe of theirs, and children a lane a
+  // taxonomy of them, newest first. Its entities are those it produced, and
+  // when it is an entity itself (that matches the filter), that one too: a
+  // detector another produced is in both their lanes. A taxonomy's lane has
+  // detector_id and taxonomy set, no entity_id, and when its detector is
+  // expanded or it holds an entity kept, its entities' lanes as children. A
+  // group's alive, current and identity are of all its entities,
+  // children_limit or not. An entity neither produced by a detector nor one
+  // is a lane at the top.
+  repeated HistoryLane children = 8;
+  // how many children are left out by children_limit, and the page of them:
+  // a request with this as its page_token. Empty when none are.
+  uint32 children_omitted = 9;
+  string children_page_token = 10;
+}
+
+message HistoryLanesResponse {
+  // newest first
+  repeated HistoryLane lanes = 1;
+  reserved 2;
+  reserved "capped";
+  // how many lanes there are, on every page: at the top, or the children of
+  // the lane paged
+  uint32 total = 3;
+  // the next page: a request with this as its page_token. Empty: none.
+  string next_page_token = 4;
+  // where the lanes of the entities kept are, in the order of keep: one place
+  // each lane of one (none for one alive nowhere in the range)
+  repeated HistoryLanePlace kept = 5;
+}
+
+message HistoryHistogramRequest {
+  google.protobuf.Timestamp from = 1;
+  google.protobuf.Timestamp until = 2;
+  // bucket width in milliseconds, 0 = the server picks about 120 buckets.
+  // The server may use wider buckets than asked: the width is a multiple
+  // of 10s (10000 ms) and at least a 2000th of the range. The response
+  // says the width used.
+  uint32 bucket_ms = 3;
+  HistoryTimeline timeline = 4;
+}
+
+enum HistoryEventKind {
+  HistoryEventKindInvalid = 0;
+  HistoryEventKindTrackNew = 1;
+  HistoryEventKindTrackLost = 2;
+  HistoryEventKindAlert = 3;
+  HistoryEventKindSensor = 4;
+  // a change accepted well after it happened (its fresh)
+  HistoryEventKindLate = 5;
+}
+
+message HistoryEvent {
+  google.protobuf.Timestamp at = 1;
+  HistoryEventKind kind = 2;
+  string entity_id = 3;
+  string label = 4;
+  // its entity's affiliation then: its classification.identity, else its
+  // symbol's standard identity, else unset. Files recorded before this was
+  // kept have none.
+  ClassificationIdentity identity = 5;
+}
+
+message HistoryBucket {
+  google.protobuf.Timestamp from = 1;
+  uint32 changes = 2;
+  uint32 detections = 3;
+  // changes accepted well after they happened
+  uint32 late = 4;
+  // the entities that changed, by affiliation: its classification.identity,
+  // else its symbol's standard identity. An entity is counted once in each
+  // 10s (the recorder's bucket width) it changed in, so a wider bucket sums
+  // them: an entity changing throughout a minute counts 6. An entity of
+  // neither is not counted here; one whose affiliation changed within 10s
+  // is counted in each it had. On the accepted timeline a late change is
+  // counted here where it happened, not where it arrived. Files recorded
+  // before entities were counted count their changes instead; files
+  // recorded before that have none.
+  HistoryAffiliationCounts affiliation = 5;
+}
+
+// Entities (or, in older files, changes) counted by affiliation, as
+// ClassificationIdentity.
+message HistoryAffiliationCounts {
+  uint32 pending = 1;
+  uint32 unknown = 2;
+  uint32 friend = 3;
+  uint32 neutral = 4;
+  uint32 hostile = 5;
+  uint32 suspect = 6;
+}
+
+message HistoryHistogramResponse {
+  // the bucket width used, in milliseconds: at least the width asked for
+  uint32 bucket_ms = 1;
+  repeated HistoryBucket buckets = 2;
+  repeated HistoryEvent events = 3;
+}
+
+// The recorded samples of a sampled component of an entity, each with the
+// entities citing it. Reading needs the same right as reading the
+// component live (StreamService).
+message HistoryReadStreamRequest {
+  string entity_id = 1;
+  EntityComponent component = 2;
+
+  // the first sample's time (Lifetime.fresh) at the earliest
+  google.protobuf.Timestamp from = 3;
+
+  // the last sample's time at the latest. unset: to the end of what is
+  // recorded now
+  google.protobuf.Timestamp until = 4;
+
+  // start at the last keyframe at or before from instead, so that video
+  // read from there can be decoded
+  bool keyframe = 5;
+
+  HistoryTimeline timeline = 6;
+}
+
+// One recorded sample (a video frame, an image, an audio frame, an MCAP
+// message) and the entities citing it: those with a Reference (a
+// detection's frame or references, a track's references) of its entity and
+// component that names it exactly (from alone = its fresh) or spans it
+// (from and until, its fresh in between: a detection made of a window of
+// samples). A sample is returned once the changes citing it are recorded,
+// so a very recent sample may be held back; a later read from the last
+// sample's time returns it.
+message RecordedSample {
+  // the sample as recorded: its entity as it was written (when it
+  // happened: Lifetime.fresh), and now, when this node accepted it (the
+  // accepted timeline)
+  EntityChangeEvent event = 1;
+
+  // the entities citing this sample, each as its recorded changes citing
+  // the sample merge into it
+  repeated Entity citing = 2;
+}
+
+message HistoryReadStreamResponse {
+  // in order of their time
+  repeated RecordedSample samples = 1;
+}
+
+// Plays the history from an instant, for one viewer: the world as it was at
+// `at`, then the changes after it as they were recorded, paced at speed
+// times real time, until the replay reaches the present. Pausing is ending
+// the stream; a seek, a new speed or timeline is a new one.
+message HistoryReplayRequest {
+  // the instant to start at: as happened at `at` (fresh), or as known then
+  // (accepted)
+  google.protobuf.Timestamp at = 1;
+  EntityFilter filter = 2;
+  HistoryTimeline timeline = 3;
+  // times real time, at most 3600. unset: 1. 0: paused, the world at `at`
+  // is the only response and the stream ends after it (a seek while
+  // scrubbing)
+  optional double speed = 4;
+  // at most this many entities in the first response. 0 or more than
+  // 10000: 10000
+  uint32 limit = 5;
+}
+
+message HistoryReplayResponse {
+  // the replay's instant: the world up to it has been sent. Sent several
+  // times a second, with or without changes. In the first response it is
+  // the instant actually served, which may be clamped to the recorded
+  // range; unset there when nothing is recorded.
+  google.protobuf.Timestamp at = 1;
+  // the first response only: every entity matching the filter alive at
+  // `at`, as it was then, in order of id
+  repeated Entity entities = 2;
+  // what changed after the previous response's `at`, up to this one's, the
+  // last change of each entity only. An entity that stops matching the
+  // filter or whose lifetime ended comes as EntityChangeExpired.
+  repeated EntityChangeEvent changes = 3;
+  // the replay reached the present: this is the last response
+  bool live = 4;
+  // the first response only: more entities matched than the limit; the
+  // others are left out, and come only with their next change
+  bool capped = 5;
+}
+
+message HistoryClearRequest {}
+
+message HistoryClearResponse {}
+
+service HistoryService {
+  rpc Range(HistoryRangeRequest) returns (HistoryRangeResponse);
+  // the world as it was at an instant, then as it changed after it, paced;
+  // paused, the world at that instant alone
+  rpc Replay(HistoryReplayRequest) returns (stream HistoryReplayResponse);
+  // per entity, when it was alive within a range
+  rpc Lanes(HistoryLanesRequest) returns (HistoryLanesResponse);
+  rpc Histogram(HistoryHistogramRequest) returns (HistoryHistogramResponse);
+  // deletes the recorded history; recording continues
+  rpc Clear(HistoryClearRequest) returns (HistoryClearResponse);
+  // the recorded samples of a sampled component of an entity, each with
+  // the entities citing it
+  rpc ReadStream(HistoryReadStreamRequest) returns (stream HistoryReadStreamResponse);
+}
+
+// A recording made elsewhere (a sensor that records while it is away) is
+// MCAP that an import reads as a recording of hydris. Channels are
+// recognized by schema (protobuf) and metadata, not by topic:
+//
+//   metadata "hydris"    "recording": the recording's id, stable over its
+//                        files: files of one id join into one recording,
+//                        so the segments of one are imported one at a time,
+//                        in any order
+//   world.EntityChangeBatch
+//                        changes of entities (log time: the entity's
+//                        Lifetime.fresh; publish time: when it was
+//                        recorded). Description components (AudioComponent,
+//                        VideoComponent) are changes too, written before
+//                        the first sample they apply to
+//   world.EntityChangeEvent with metadata "entity" and "component" (the
+//                        component's field name, "audio_frame")
+//                        the samples of that component of that entity, one
+//                        per message (log time: its fresh), each continuing
+//                        the one before: a sample does not repeat what
+//                        another holds
+//   OTLP logs, traces, metrics
+//
+// Our topics are hydris/world, hydris/stream/<entity>/<component> and
+// otel/logs|traces|metrics. Keyframes and the index are not needed: an
+// import makes them. An entity made of samples (a detection) cites them
+// by a Reference of their entity and component: from alone the one sample
+// of that fresh, from and until the samples whose fresh lies in between.
+
+// The index of a recorded MCAP file: the MCAP attachment "hydris/index",
+// one for the whole file. The recorder writes it into each file it records,
+// an export into the file it exports, and an import after the data of a file
+// it had to scan (one of another device, or of ours without an index). It
+// holds nothing the file's messages do not: without it, a file is scanned
+// again and given one.
+//
+// A scanned file keeps its data section as it came; after it come this
+// index and the keyframes it names, as attachments, then the file's own
+// summary records with the indexes of these added, and a footer:
+//
+//   hydris/index         this message
+//   hydris/keyframe/<k>  world.EntityChangeBatch: the world keyframe view k
+//                        (HistoryIndex.View) starts from, which the file
+//                        itself does not have
+//   hydris/entities      world.EntityChangeBatch: the entities made of a
+//                        foreign file's channels and of its recording, in
+//                        every keyframe of it
+//
+// The file's schemas, channels, attachments and message counts are its MCAP
+// summary's.
+message HistoryIndexEntry {
+  google.protobuf.Timestamp time = 1; // its log time (fresh)
+  uint64 chunk = 2; // offset of the MCAP chunk (or run of records) holding it
+}
+
+message HistoryIndex {
+  // where reading a channel can start: world keyframes, frames that start a
+  // group of pictures
+  message Keyframes {
+    uint32 channel = 1; // MCAP channel id in this file
+    repeated HistoryIndexEntry entries = 2;
+  }
+  repeated Keyframes keyframes = 1;
+
+  // the changes citing an entity (a Reference in them names it)
+  message Citations {
+    string entity_id = 1;
+    repeated HistoryIndexEntry entries = 2;
+  }
+  repeated Citations citations = 2;
+
+  // the timeline: histogram and markers
+  repeated HistoryBucket buckets = 3;
+  repeated HistoryEvent events = 4;
+
+  // artifact files were kept here (blobs, artifacts): an artifact is not
+  // kept beyond its lifetime
+  reserved 5, 6;
+  reserved "blobs", "artifacts";
+
+  // the routing channels of the entities in this file ("" the default), and
+  // whether it holds entities without Routing (internal)
+  repeated string routing_channels = 7;
+  bool internal = 8;
+
+  // the file is not written by hydris: its channels are mapped to ours
+  // when read (by schema and metadata)
+  bool foreign = 9;
+
+  // Seek points of a long file. To show the world at a time t, a reader
+  // takes a keyframe (a snapshot of every entity) from before t and replays
+  // the changes after it up to t. The recorder starts a new file with a
+  // keyframe every keyframe interval (a minute), so that never replays
+  // more than that. An export or an import is one file of hours: its views
+  // are its keyframes every interval, and where in the file the changes
+  // after each start. A reader reads each view as if it were one of the
+  // recorder's files: from its keyframe up to the next view's.
+  //
+  // A file the recorder writes starts with its only keyframe; it says no
+  // views.
+  message View {
+    // the keyframe holds the world as accepted up to this time, included;
+    // the view, what was accepted after it
+    google.protobuf.Timestamp accepted = 1;
+    // where the view's messages start: the offset of the chunk (or run of
+    // records) holding the first of them. The first view also holds
+    // whatever comes before it in the file.
+    uint64 chunk = 2;
+    // where the keyframe is. Set: it is the file's own world keyframe
+    // message of this log time, in that chunk (an export writes them), and
+    // the view's messages are those after it. Unset: it is the attachment
+    // hydris/keyframe/<the view's number, from 0> (a scan writes them, the
+    // file having none), and the view's messages start with the chunk.
+    google.protobuf.Timestamp keyframe_time = 3;
+  }
+  // in the order of the file
+  repeated View views = 10;
+
+  // A stretch of the file that is read on its own: an MCAP chunk, or a run
+  // of records outside chunks.
+  message Chunk {
+    uint64 offset = 1; // of its first record
+    uint64 length = 2; // in bytes, its records' headers included
+    // the fresh (log) times of the messages it holds; unset: none
+    google.protobuf.Timestamp start = 3;
+    google.protobuf.Timestamp end = 4;
+    // the accepted (publish) time of its first message; unset: not known
+    google.protobuf.Timestamp first_accepted = 5;
+    // the MCAP channel ids of the messages it holds, ascending: a read of
+    // one channel skips the chunks that hold none of it. Empty: not known
+    repeated uint32 channels = 6;
+  }
+  // in the order of the file; empty: the file's MCAP chunk indexes (with
+  // their message indexes) say
+  repeated Chunk chunks = 11;
+}

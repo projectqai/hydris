@@ -1,21 +1,21 @@
 import { ControlIconButton } from "@hydris/ui/controls";
-import { useThemeColors } from "@hydris/ui/lib/theme";
+import { toast } from "@hydris/ui/lib/sonner";
+import { useActiveColorScheme, useThemeColors } from "@hydris/ui/lib/theme";
 import { cn } from "@hydris/ui/lib/utils";
 import { format } from "date-fns";
 import { MessageSquare, Reply, SendHorizontal, X } from "lucide-react-native";
-import { useColorScheme } from "nativewind";
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
-import type { NativeScrollEvent, NativeSyntheticEvent } from "react-native";
-import { FlatList, Platform, Pressable, Text, TextInput, View } from "react-native";
+import { findNodeHandle, FlatList, Platform, Pressable, Text, TextInput, View } from "react-native";
 import Animated, { interpolate, useAnimatedStyle } from "react-native-reanimated";
 
+import { errorMessage } from "../../../../lib/api/error-message";
 import { getSelfLabel, isSelfMessage, useSendChat } from "../../../../lib/api/use-chat";
 import type { ChatMessage } from "../../store/chat-store";
 import { useChatStore } from "../../store/chat-store";
-import { useEntityStore } from "../../store/entity-store";
+import { selectIsConnected, selectStreamError, useEntityStore } from "../../store/entity-store";
 import { useSelectionStore } from "../../store/selection-store";
 import { senderColor } from "../../utils/sender-color";
-import { chatFocusProgress, floatingTextInputRef } from "./chat-input-shared";
+import { chatFocusProgress, floatingTextInputRef, floatingTextInputTag } from "./chat-input-shared";
 
 const IS_NATIVE = Platform.OS !== "web";
 
@@ -42,7 +42,7 @@ function MessageRow({
   isGrouped: boolean;
 }) {
   const isSelf = isSelfMessage(item.senderId, item.id);
-  const { colorScheme } = useColorScheme();
+  const colorScheme = useActiveColorScheme();
   const t = useThemeColors();
   const select = useSelectionStore((s) => s.select);
   const entities = useEntityStore((s) => s.entities);
@@ -63,7 +63,7 @@ function MessageRow({
   const handleSenderPress = () => {
     if (!item.senderId) return;
     if (!entities.has(item.senderId)) {
-      fetchEntity(item.senderId);
+      void fetchEntity(item.senderId);
     }
     select(item.senderId);
   };
@@ -143,7 +143,7 @@ function MessageRow({
 
 function ReplyBanner() {
   const t = useThemeColors();
-  const { colorScheme } = useColorScheme();
+  const colorScheme = useActiveColorScheme();
   const replyTo = useChatStore((s) => s.replyTo);
   const setReplyTo = useChatStore((s) => s.setReplyTo);
   const [dismissHovered, setDismissHovered] = useState(false);
@@ -194,29 +194,42 @@ export function ChatInput({
 } = {}) {
   const t = useThemeColors();
   const { sendMessage, sendReply, isPending } = useSendChat();
-  const isConnected = useEntityStore((s) => s.isConnected);
-  const hasError = useEntityStore((s) => s.error !== null);
+  const isConnected = useEntityStore(selectIsConnected);
+  const hasError = useEntityStore((s) => selectStreamError(s) !== null);
   const replyTo = useChatStore((s) => s.replyTo);
   const setReplyTo = useChatStore((s) => s.setReplyTo);
   const pinToBottom = useChatStore((s) => s.pinToBottom);
-  const internalRef = useRef<TextInput>(null);
-  const inputRef = textInputRef ?? internalRef;
-  const textRef = useRef("");
+  const [text, setText] = useState("");
   const disabled = !isConnected || isPending;
 
-  const handleSend = () => {
-    const text = textRef.current;
+  const restoreUnsentDraft = (draft: string, target: ChatMessage | null) => {
+    setText((current) => (current === "" ? draft : current));
+
+    if (target && !useChatStore.getState().replyTo) setReplyTo(target);
+  };
+
+  const handleSend = async () => {
     if (!text.trim() || disabled) return;
-    textRef.current = "";
-    inputRef.current?.clear();
-    if (replyTo) {
-      sendReply(text, replyTo.id);
-      setReplyTo(null);
-    } else {
-      sendMessage(text);
-    }
+
+    const target = replyTo;
+
+    setText("");
+
+    if (target) setReplyTo(null);
+
+    const sent = target ? sendReply(text, target.id) : sendMessage(text);
+
     pinToBottom();
     onSend?.();
+
+    try {
+      await sent;
+    } catch (err) {
+      toast.error("Message not sent", {
+        description: errorMessage(err) || String(err),
+      });
+      restoreUnsentDraft(text, target);
+    }
   };
 
   return (
@@ -230,23 +243,25 @@ export function ChatInput({
       >
         <View className="border-control-border bg-control-input flex-1 overflow-hidden rounded-lg border">
           <TextInput
-            ref={inputRef}
+            ref={textInputRef}
             placeholder={
               isConnected ? "Message..." : hasError ? "Connection lost" : "Connecting..."
             }
             placeholderTextColor={t.placeholder}
             editable={interactive && isConnected}
-            onChangeText={(text) => {
-              textRef.current = text;
-            }}
+            value={text}
+            onChangeText={setText}
             onSubmitEditing={handleSend}
             blurOnSubmit={Platform.OS !== "web"}
             autoCapitalize="none"
             autoCorrect={false}
             disableFullscreenUI
             className="text-foreground px-3 py-2.5 font-sans text-sm"
-            // @ts-expect-error outlineStyle is a React Native Web prop
-            style={{ outlineStyle: "none", backgroundColor: "transparent" }}
+            style={[
+              { backgroundColor: "transparent" },
+              // @ts-expect-error outlineStyle is a React Native Web prop
+              Platform.OS === "web" && { outlineStyle: "none" },
+            ]}
           />
         </View>
         <ControlIconButton
@@ -269,17 +284,18 @@ export function ChatPane() {
   const messages = useChatStore((s) => s.messages);
   const markRead = useChatStore((s) => s.markRead);
   const registerPinToBottom = useChatStore((s) => s.registerPinToBottom);
+  const holdStream = useChatStore((s) => s.holdStream);
   const listRef = useRef<FlatList<ChatMessage>>(null);
-  const isNearBottomRef = useRef(true);
   const [flashingId, setFlashingId] = useState<string | null>(null);
   const flashTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Inverted list: newest message at index 0 (rendered at bottom)
   const reversedMessages = [...sortedMessages].reverse();
 
+  useEffect(() => holdStream(), [holdStream]);
+
   useEffect(() => {
     registerPinToBottom(() => {
-      isNearBottomRef.current = true;
       listRef.current?.scrollToOffset({ offset: 0, animated: true });
     });
     return () => registerPinToBottom(null);
@@ -294,11 +310,6 @@ export function ChatPane() {
       if (flashTimeoutRef.current) clearTimeout(flashTimeoutRef.current);
     };
   }, []);
-
-  const handleScroll = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const { contentOffset } = e.nativeEvent;
-    isNearBottomRef.current = contentOffset.y <= 80;
-  };
 
   const scrollToMessage = (id: string) => {
     const index = reversedMessages.findIndex((m) => m.id === id);
@@ -340,7 +351,6 @@ export function ChatPane() {
               );
             }}
             contentContainerStyle={LIST_CONTENT_STYLE}
-            onScroll={handleScroll}
             scrollEventThrottle={100}
             onScrollToIndexFailed={(info) => {
               listRef.current?.scrollToOffset({
@@ -378,6 +388,8 @@ function NativeChatInput() {
   const handlePress = useCallback(() => {
     const input = floatingTextInputRef.current;
     if (!input) return;
+
+    floatingTextInputTag.set(findNodeHandle(input) ?? -1);
     input.blur();
     input.focus();
   }, []);

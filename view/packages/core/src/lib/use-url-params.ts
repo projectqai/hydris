@@ -1,9 +1,10 @@
+import { toast } from "@hydris/ui/lib/sonner";
 import * as Clipboard from "expo-clipboard";
 import Constants from "expo-constants";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { Share } from "react-native";
 
-import { toast } from "./sonner";
+import { bool, num, recordOf, str } from "./json-field";
 
 export type AwareUrlParams = {
   entityId?: string;
@@ -28,27 +29,12 @@ export function useUrlParams() {
   const router = useRouter();
   const params = useLocalSearchParams<AwareUrlParams>();
 
-  const updateParams = (updates: Partial<AwareUrlParams>) => {
-    const newParams: Record<string, string | string[] | undefined> = { ...params };
-    for (const [key, value] of Object.entries(updates)) {
-      if (value === undefined) {
-        newParams[key] = undefined;
-      } else {
-        newParams[key] = value;
-      }
-    }
-    router.setParams(newParams);
-  };
+  // setParams merges into the route's current params. Sending only the cleared keys keeps a call from writing
+  // back the params this render saw, which another call may have changed since.
+  const clearParams = (keys: (keyof AwareUrlParams)[]) =>
+    router.setParams(Object.fromEntries(keys.map((key) => [key, undefined])));
 
-  const clearParams = (keys: (keyof AwareUrlParams)[]) => {
-    const newParams: Record<string, string | string[] | undefined> = { ...params };
-    for (const key of keys) {
-      newParams[key] = undefined;
-    }
-    router.setParams(newParams);
-  };
-
-  return { params, updateParams, clearParams };
+  return { params, clearParams };
 }
 
 export function getShareableEntityUrl(
@@ -67,7 +53,7 @@ export function getShareableEntityUrl(
     return `${window.location.origin}/aware?entityId=${encodeURIComponent(entityId)}${tabParam}${zoomParam}${latParam}${lngParam}`;
   }
 
-  const scheme = Constants.expoConfig?.extra?.SCHEME ?? "hydris";
+  const scheme = str(Constants.expoConfig?.extra?.SCHEME) ?? "hydris";
   return `${scheme}://aware?entityId=${encodeURIComponent(entityId)}${tabParam}${zoomParam}${latParam}${lngParam}`;
 }
 
@@ -88,16 +74,17 @@ export function getShareableLocationUrl(
     return `${window.location.origin}/aware?lat=${latRounded}&lng=${lngRounded}${altParam}${zoomParam}`;
   }
 
-  const scheme = Constants.expoConfig?.extra?.SCHEME ?? "hydris";
+  const scheme = str(Constants.expoConfig?.extra?.SCHEME) ?? "hydris";
   return `${scheme}://aware?lat=${latRounded}&lng=${lngRounded}${altParam}${zoomParam}`;
 }
 
 export async function copyShareableLink(url: string) {
   if (process.env.EXPO_OS === "web") {
-    await Clipboard.setStringAsync(url);
-    toast.success("Link copied to clipboard");
+    if (await Clipboard.setStringAsync(url)) toast.success("Link copied to clipboard");
+    else toast.error("Failed to copy link");
   } else {
-    await Share.share({ url });
+    // Android shares only the message and drops a url
+    await Share.share({ message: url });
   }
 }
 
@@ -136,10 +123,25 @@ function encodeViewState(payload: ViewStatePayload): string {
 
 export function decodeViewState(encoded: string): ViewStatePayload | null {
   try {
-    const json = base64urlDecode(encoded);
-    const parsed = JSON.parse(json);
-    if (!parsed || typeof parsed !== "object" || typeof parsed.p !== "string") return null;
-    return parsed as ViewStatePayload;
+    const parsed: unknown = JSON.parse(base64urlDecode(encoded));
+
+    if (!parsed || typeof parsed !== "object") return null;
+
+    const link: Partial<Record<keyof ViewStatePayload, unknown>> = parsed;
+    const p = str(link.p);
+
+    if (p === undefined) return null;
+
+    return {
+      p,
+      t: link.t,
+      o: recordOf(link.o, (category) => recordOf(category, bool)),
+      hl: recordOf(link.hl, (hidden) => (hidden === true ? true : undefined)),
+      lo: recordOf(link.lo, num),
+      l: str(link.l),
+      list: str(link.list),
+      tab: str(link.tab),
+    };
   } catch {
     return null;
   }

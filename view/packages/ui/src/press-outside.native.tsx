@@ -9,6 +9,7 @@ import {
   useRef,
 } from "react";
 import { type GestureResponderEvent, StyleSheet, View } from "react-native";
+import { KeyboardController } from "react-native-keyboard-controller";
 
 import type { PressOutsideTarget } from "./press-outside";
 
@@ -49,22 +50,29 @@ export function PressOutsideRoot({ children }: { children: ReactNode }) {
     start.current = { x: event.nativeEvent.pageX, y: event.nativeEvent.pageY };
   };
 
-  const onTouchEnd = (event: GestureResponderEvent) => {
+  const isPress = (event: GestureResponderEvent) => {
     const from = start.current;
 
-    const pressed =
+    return (
       from !== undefined &&
       Math.abs(event.nativeEvent.pageX - from.x) <= TOUCH_SLOP &&
-      Math.abs(event.nativeEvent.pageY - from.y) <= TOUCH_SLOP;
+      Math.abs(event.nativeEvent.pageY - from.y) <= TOUCH_SLOP
+    );
+  };
 
-    if (pressed) {
+  const onTouchEnd = (event: GestureResponderEvent) => {
+    if (isPress(event)) {
       for (const listener of listeners.current) {
         if (!inside.current.has(listener)) listener.press();
       }
     }
 
-    start.current = undefined;
     inside.current.clear();
+  };
+
+  // the root only becomes responder when no view under the touch claimed it
+  const onResponderRelease = (event: GestureResponderEvent) => {
+    if (isPress(event)) void KeyboardController.dismiss();
   };
 
   const onTouchCancel = () => {
@@ -79,6 +87,8 @@ export function PressOutsideRoot({ children }: { children: ReactNode }) {
         onTouchStart={onTouchStart}
         onTouchEnd={onTouchEnd}
         onTouchCancel={onTouchCancel}
+        onStartShouldSetResponder={KeyboardController.isVisible}
+        onResponderRelease={onResponderRelease}
       >
         {children}
       </View>

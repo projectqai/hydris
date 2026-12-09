@@ -312,7 +312,7 @@ func buildHikerEntity(h *hiker, blueTeamEntityID string, memberIDs []string, ttl
 }
 
 func buildWindSensor(h *hiker, ttl *timestamppb.Timestamp) *pb.Entity {
-	now := timestamppb.Now()
+	now := timestamppb.New(time.Now())
 	return &pb.Entity{
 		Id:    h.id + ".wind",
 		Label: proto.String(h.name + " Wind Sensor"),
@@ -362,7 +362,7 @@ func buildWindSensor(h *hiker, ttl *timestamppb.Timestamp) *pb.Entity {
 }
 
 func buildVitalSensor(h *hiker, ttl *timestamppb.Timestamp) *pb.Entity {
-	now := timestamppb.Now()
+	now := timestamppb.New(time.Now())
 	return &pb.Entity{
 		Id:    h.id + ".vitals",
 		Label: proto.String(h.name + " Vital Monitor"),
@@ -420,7 +420,7 @@ func buildVitalSensor(h *hiker, ttl *timestamppb.Timestamp) *pb.Entity {
 }
 
 func buildRadioEntity(h *hiker, campID string, ttl *timestamppb.Timestamp) *pb.Entity {
-	now := timestamppb.Now()
+	now := timestamppb.New(time.Now())
 	linkStatus := pb.LinkStatus_LinkStatusConnected
 	if h.radioRssi < -85 {
 		linkStatus = pb.LinkStatus_LinkStatusDegraded

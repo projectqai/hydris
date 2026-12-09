@@ -2,7 +2,7 @@ import type { Meta, StoryObj } from "@storybook/react-native-web-vite";
 import { View } from "react-native";
 import { expect, fn, mocked, screen, userEvent } from "storybook/test";
 
-import { downloadFromEndpoint } from "../../../../lib/download";
+import { streamDownload } from "../../../../lib/download";
 import { artifact } from "../../../../storybook/entities";
 import { downloadNeverFinishes } from "../../../../storybook/requests";
 import { ArtifactRow } from "./artifact-row";
@@ -134,27 +134,35 @@ export const DownloadFails: Story = {
   args: ExpandedDocument.args,
   play: async ({ canvas }) => {
     await userEvent.click(canvas.getByLabelText("Download artifact"));
-    await expect(
-      await screen.findByText("downloadFromEndpoint called from a story"),
-    ).toBeInTheDocument();
+    await expect(await screen.findByText("streamDownload called from a story")).toBeInTheDocument();
   },
 };
 
 export const Downloads: Story = {
   args: ExpandedDocument.args,
   beforeEach: () => {
-    mocked(downloadFromEndpoint).mockResolvedValue();
+    mocked(streamDownload).mockResolvedValue({ kind: "browser" });
   },
   play: async ({ canvas }) => {
     await userEvent.click(canvas.getByLabelText("Download artifact"));
     await expect(await screen.findByText("Sent to downloads")).toBeInTheDocument();
-    await expect(downloadFromEndpoint).toHaveBeenCalledWith({
+    await expect(streamDownload).toHaveBeenCalledWith({
       url: "http://storybook.invalid/artifacts/doc-1",
-      method: "GET",
       mimeType: "application/pdf",
       parentFolder: "Hydris-Artifacts",
       fallbackFilename: "doc-1",
     });
+  },
+};
+
+export const SavedWhereChosen: Story = {
+  args: ExpandedDocument.args,
+  beforeEach: () => {
+    mocked(streamDownload).mockResolvedValue({ kind: "saved", name: "survey-notes.pdf" });
+  },
+  play: async ({ canvas }) => {
+    await userEvent.click(canvas.getByLabelText("Download artifact"));
+    await expect(await screen.findByText("Saved as survey-notes.pdf")).toBeInTheDocument();
   },
 };
 

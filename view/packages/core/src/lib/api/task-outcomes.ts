@@ -1,9 +1,9 @@
 import type { Timestamp } from "@bufbuild/protobuf/wkt";
+import { toast } from "@hydris/ui/lib/sonner";
 import type { Entity } from "@projectqai/proto/world";
 import { TaskExecutionState } from "@projectqai/proto/world";
 
-import { useEntityStore } from "../../features/aware/store/entity-store";
-import { toast } from "../sonner";
+import { getLiveEntities, useEntityStore } from "../../features/aware/store/entity-store";
 import { timestampToMs } from "./use-track-utils";
 
 type Run = {
@@ -28,15 +28,18 @@ export function isFresherThan(entity: Entity, since: number) {
   return runFreshness(entity) > since;
 }
 
+// Reads the live world, so a result that arrives while a recorded instant is shown appears at once.
 function check() {
-  const { entities } = useEntityStore.getState();
+  const entities = getLiveEntities();
+  const { liveChange } = useEntityStore.getState();
 
   for (const [id, run] of runs) {
     const entity = entities.get(id);
 
-    // A spawned execution's entity may not have arrived yet.
+    // A spawned execution's entity may not have arrived yet, and an entity can be missing for a
+    // moment without being deleted. Only a delete ends the wait.
     if (!entity) {
-      if (run.seen) runs.delete(id);
+      if (run.seen && liveChange.deletedIds.has(id)) runs.delete(id);
       continue;
     }
 

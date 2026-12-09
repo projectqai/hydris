@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/projectqai/hydris/engine/behavior"
+
 	"github.com/projectqai/hydris/builtin"
 	"github.com/projectqai/hydris/engine/meta"
 	"github.com/projectqai/hydris/engine/transform"
@@ -98,7 +100,7 @@ func (s *WorldServer) LoadDefaultEntities(entities []*pb.Entity) error {
 		}
 
 		if es, ok := s.head[e.Id]; ok {
-			merged, accepted, _ := s.mergeEntityComponents(e.Id, es, e, meta.Component{Reloaded: true})
+			merged, accepted, _ := mergeEntityComponents(e.Id, es, e, meta.Component{Reloaded: true})
 			if !accepted {
 				continue
 			}
@@ -157,7 +159,7 @@ func (s *WorldServer) LoadFromFile(path string) error {
 			e.Lifetime = &pb.Lifetime{}
 		}
 		if !e.Lifetime.From.IsValid() {
-			e.Lifetime.From = timestamppb.Now()
+			e.Lifetime.From = timestamppb.New(time.Now())
 		}
 		if e.Lifetime.Fresh == nil || !e.Lifetime.Fresh.IsValid() {
 			e.Lifetime.Fresh = e.Lifetime.From
@@ -200,11 +202,12 @@ func (s *WorldServer) isLocal(e *pb.Entity) bool {
 // isDurable reports whether a component survives a FlushToFile/LoadFromFile
 // round-trip: it must never expire and must not be transformer-generated.
 // Generated components are recomputed from their sources; persisting them
-// would make them look externally authored after a reload. Leases are never
-// durable — a persisted lock would leave the entity locked to a controller
-// that no longer exists after a restart.
+// would make them look externally authored after a reload. Volatile
+// components (such as leases) are never durable, nor are samples: what of
+// them is in head is a preview of a live stream (a frame every few seconds),
+// stale after a restart, and recorded in the history anyway.
 func (es *entityState) isDurable(protoNum int32) bool {
-	if protoNum == int32(pb.EntityComponent_EntityComponentLease) {
+	if behavior.IsVolatile(protoNum) || behavior.IsSampled(protoNum) {
 		return false
 	}
 	return !es.lifetimes[protoNum].Generated && es.isInfinite(protoNum)

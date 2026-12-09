@@ -61,6 +61,7 @@ export type SymbolAtlas = {
   getCanvas: () => HTMLCanvasElement;
   getImageData: () => ImageData;
   getMapping: () => IconMapping;
+  getEntry: (key: string) => AtlasEntry | undefined;
   getVersion: () => number;
   getStats: () => AtlasStats;
   hasSymbol: (sidc: string, size?: number) => boolean;
@@ -85,6 +86,8 @@ function createSymbolAtlas(symbolSize = 32): SymbolAtlas {
   let version = 0;
   let cachedImageData: ImageData | null = null;
   let cachedImageDataVersion = -1;
+  let cachedMapping: IconMapping = {};
+  let cachedMappingSize = 0;
   let pendingLoads = 0;
   let onReadyCallbacks: (() => void)[] = [];
 
@@ -260,13 +263,17 @@ function createSymbolAtlas(symbolSize = 32): SymbolAtlas {
       }
       return cachedImageData;
     },
+    // IconLayer recomputes its icon frames whenever it gets a new mapping object, so make one only
+    // after an entry was added (entries are never replaced)
     getMapping: () => {
-      const result: IconMapping = {};
-      for (const [key, entry] of mapping) {
-        result[key] = entry;
+      if (cachedMappingSize !== mapping.size) {
+        cachedMapping = Object.fromEntries(mapping);
+        cachedMappingSize = mapping.size;
       }
-      return result;
+
+      return cachedMapping;
     },
+    getEntry: (key) => mapping.get(key),
     getVersion: () => version,
     getStats,
     hasSymbol: (sidc, size) => {

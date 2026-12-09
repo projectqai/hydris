@@ -46,7 +46,7 @@ func wsHandshakeProto(t *testing.T, js string) string {
 
 	opened := make(chan struct{}, 1)
 	loop.RunOnLoop(func(vm *goja.Runtime) {
-		setupGlobals(loop, vm)
+		setupGlobals(loop, vm, nil)
 		vm.Set("__url", wsURL)
 		vm.Set("__opened", func(goja.FunctionCall) goja.Value {
 			select {

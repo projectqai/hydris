@@ -1,5 +1,6 @@
 import type { Entity } from "@projectqai/proto/world";
 
+import type { Timestamp } from "../../../../lib/api/use-track-utils";
 import { MetricsSection } from "./metrics-section";
 import { readStatus, StatusSection } from "./status-section";
 
@@ -23,7 +24,7 @@ export function DataTabContent({
 }: {
   tab: DataTab;
   entity: Entity;
-  sharedTimestamp: { seconds: bigint } | null;
+  sharedTimestamp: Timestamp | null;
 }) {
   return tab === "metrics" ? (
     <MetricsSection entity={entity} sharedTimestamp={sharedTimestamp} />

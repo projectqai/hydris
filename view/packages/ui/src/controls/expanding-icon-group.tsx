@@ -1,5 +1,3 @@
-"use no memo";
-
 import type { LucideIcon } from "lucide-react-native";
 import { useEffect } from "react";
 import type { ViewStyle } from "react-native";
@@ -61,18 +59,20 @@ function ExpandingIconGroupButton({
   useEffect(() => {
     // The trigger is on the right, so the last rendered option enters first.
     const order = expanded ? optionCount - index - 1 : index;
-    progress.value = withDelay(
-      order * STAGGER_MS,
-      withSpring(expanded ? 1 : 0, { ...SPRING_CONFIG, reduceMotion: ReduceMotion.System }),
-      ReduceMotion.System,
+    progress.set(
+      withDelay(
+        order * STAGGER_MS,
+        withSpring(expanded ? 1 : 0, { ...SPRING_CONFIG, reduceMotion: ReduceMotion.System }),
+        ReduceMotion.System,
+      ),
     );
   }, [expanded, index, optionCount, progress]);
 
   const animatedStyle = useAnimatedStyle(() => ({
-    opacity: Math.min(progress.value * 2, 1),
+    opacity: Math.min(progress.get() * 2, 1),
     transform: [
-      { translateX: (1 - progress.value) * START_OFFSET },
-      { scale: START_SCALE + progress.value * (1 - START_SCALE) },
+      { translateX: (1 - progress.get()) * START_OFFSET },
+      { scale: START_SCALE + progress.get() * (1 - START_SCALE) },
     ],
   }));
 

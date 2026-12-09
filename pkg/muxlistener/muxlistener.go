@@ -153,17 +153,21 @@ func isRTSP(firstLine string) bool {
 
 // HTTP returns a net.Listener that yields HTTP connections.
 func (m *MuxListener) HTTP() net.Listener {
-	return &subListener{ch: m.httpCh, addr: m.inner.Addr(), closeCh: m.closeCh}
+	return m.sub(m.httpCh)
 }
 
 // RTSP returns a net.Listener that yields RTSP connections.
 func (m *MuxListener) RTSP() net.Listener {
-	return &subListener{ch: m.rtspCh, addr: m.inner.Addr(), closeCh: m.closeCh}
+	return m.sub(m.rtspCh)
 }
 
 // ICE returns a net.Listener that yields ICE/STUN TCP connections.
 func (m *MuxListener) ICE() net.Listener {
-	return &subListener{ch: m.iceCh, addr: m.inner.Addr(), closeCh: m.closeCh}
+	return m.sub(m.iceCh)
+}
+
+func (m *MuxListener) sub(ch chan net.Conn) *subListener {
+	return &subListener{ch: ch, addr: m.inner.Addr(), closeCh: m.closeCh, closed: make(chan struct{})}
 }
 
 // Close stops routing and closes the inner listener.
@@ -177,6 +181,8 @@ type subListener struct {
 	ch      chan net.Conn
 	addr    net.Addr
 	closeCh chan struct{}
+	closed  chan struct{}
+	once    sync.Once
 }
 
 func (s *subListener) Accept() (net.Conn, error) {
@@ -185,10 +191,16 @@ func (s *subListener) Accept() (net.Conn, error) {
 		return conn, nil
 	case <-s.closeCh:
 		return nil, net.ErrClosed
+	case <-s.closed:
+		return nil, net.ErrClosed
 	}
 }
 
-func (s *subListener) Close() error   { return nil }
+func (s *subListener) Close() error {
+	s.once.Do(func() { close(s.closed) })
+	return nil
+}
+
 func (s *subListener) Addr() net.Addr { return s.addr }
 
 // peekedConn is a net.Conn that replays peeked bytes before reading from the

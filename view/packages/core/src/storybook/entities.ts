@@ -45,7 +45,8 @@ export const CONFIG_SCHEMA = {
 
 export const CONFIG_VALUE = { host: "10.0.0.12", port: 8554 };
 
-const HEADING_110 = { w: 0.573576, x: 0, y: 0, z: 0.819152 };
+// heading 110: a compass bearing is a negative rotation about up, z = sin(-55°)
+const HEADING_110 = { w: 0.573576, x: 0, y: 0, z: -0.819152 };
 
 export function entity(id: string, init: EntityInit = {}): Entity {
   return create(EntitySchema, { ...init, id });
@@ -95,7 +96,7 @@ export function equipmentAsset(id: string, label: string, init?: EntityInit): En
 export function track(id: string, identity: ClassificationIdentity, init?: EntityInit): Entity {
   return entity(id, {
     symbol: { milStd2525C: `S${AFFILIATION[identity]}GPUCR---*****` },
-    geo: { latitude: 52.5309, longitude: 13.3847, altitude: 34 },
+    geo: { latitude: 52.5309, longitude: 3.8847, altitude: 34 },
     classification: { identity },
     track: { tracker: "radar-1" },
     lifetime: { from: ago(600), fresh: ago(60) },
@@ -124,15 +125,17 @@ export function detection(id: string, detectorEntityId: string, init?: EntityIni
 
 type StreamInit = NonNullable<NonNullable<EntityInit["camera"]>["streams"]>[number];
 
-export function webrtc(label: string, url: string): StreamInit {
-  return { label, url, protocol: MediaStreamProtocol.MediaStreamProtocolWebrtc };
+export function rtsp(label: string, url: string): StreamInit {
+  return { label, url, protocol: MediaStreamProtocol.MediaStreamProtocolRtsp };
 }
 
+// The camera carries its main stream itself, so it states its own video.
 export function camera(id: string, streams: StreamInit[], init?: EntityInit): Entity {
   return entity(id, {
     symbol: SYMBOL,
     geo: { latitude: 52.5163, longitude: 13.3777 },
     camera: { streams },
+    ...(streams.length > 0 && { video: { codec: "avc1" } }),
     ...init,
   });
 }

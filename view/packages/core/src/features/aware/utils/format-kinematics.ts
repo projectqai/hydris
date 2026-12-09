@@ -3,14 +3,18 @@ import type { AngularVelocity, KinematicsEnu, OrientationComponent } from "@proj
 export function formatDistance(
   meters: number,
   options?: {
-    precision?: "standard" | "precise";
+    precision?: "standard" | "precise" | "integer";
     unitStyle?: "compact" | "spaced";
   },
 ): string {
   const unitSeparator = options?.unitStyle === "spaced" ? " " : "";
+
   if (meters < 1000) return `${Math.round(meters)}${unitSeparator}m`;
   const kilometers = meters / 1000;
-  const fractionDigits = options?.precision === "precise" ? 2 : 1;
+
+  const fractionDigits =
+    options?.precision === "precise" ? 2 : options?.precision === "integer" ? 0 : 1;
+
   return `${kilometers.toFixed(fractionDigits)}${unitSeparator}km`;
 }
 
@@ -57,10 +61,14 @@ export function calculateHeadingFromOrientation(
 ): number | undefined {
   const q = orientation?.orientation;
   if (!q) return undefined;
-  // the x and y terms only vanish for a rotation about a single axis, so the shorter
-  // 2 * atan2(z, w) skews once roll and pitch are both present
-  const yawRad = Math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z));
-  return ((yawRad * 180) / Math.PI + 360) % 360;
+  // The quaternion rotates the local ENU frame; at identity the body faces
+  // north (+y) with its right side east (+x), so a compass heading is a
+  // negative rotation about up (heading 030 is z = sin(-15°)). The heading is
+  // the bearing of the rotated forward axis, which stays exact under pitch
+  // and roll.
+  const east = 2 * (q.x * q.y - q.w * q.z);
+  const north = 1 - 2 * (q.x * q.x + q.z * q.z);
+  return ((Math.atan2(east, north) * 180) / Math.PI + 360) % 360;
 }
 
 // zero horizontal velocity has no direction of travel, but atan2(0, 0) would report it as due north.

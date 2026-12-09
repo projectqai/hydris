@@ -3,11 +3,12 @@ import { useCallback } from "react";
 import type { FilePickerOpts, PickedFile } from "./use-file-picker";
 
 export function useFilePicker() {
-  return useCallback((opts: FilePickerOpts = {}): Promise<PickedFile | null> => {
+  return useCallback((opts: FilePickerOpts = {}): Promise<PickedFile[]> => {
     return new Promise((resolve) => {
       const input = document.createElement("input");
       input.type = "file";
       if (opts.accept) input.accept = opts.accept;
+      input.multiple = !!opts.multiple;
       input.style.display = "none";
 
       const cleanup = () => {
@@ -15,13 +16,13 @@ export function useFilePicker() {
       };
 
       input.onchange = () => {
-        const file = input.files?.[0] ?? null;
+        const files = [...(input.files ?? [])];
         cleanup();
-        resolve(file ? { kind: "web", file } : null);
+        resolve(files.map((file) => ({ kind: "web", file })));
       };
       input.oncancel = () => {
         cleanup();
-        resolve(null);
+        resolve([]);
       };
 
       document.body.appendChild(input);

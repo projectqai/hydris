@@ -8,7 +8,12 @@ module.exports = {
         "sans-medium": ["Inter-Medium", "sans-serif"],
         "sans-semibold": ["Inter-SemiBold", "sans-serif"],
         "sans-bold": ["Inter-Bold", "sans-serif"],
-        mono: ["ui-monospace", "SFMono-Regular", "Menlo", "Consolas", "monospace"],
+        // Android takes the first family name only and has none of the web's, so it gets its own.
+        // Not nativewind's platformSelect: it leaves web an empty .font-mono rule (nativewind#1179).
+        mono:
+          process.env.NATIVEWIND_OS === "android"
+            ? ["monospace"]
+            : ["ui-monospace", "SFMono-Regular", "Menlo", "Consolas", "monospace"],
       },
       fontSize: {
         8: "8px",
@@ -63,6 +68,8 @@ module.exports = {
         "blue-foreground": "rgb(var(--color-blue-foreground) / <alpha-value>)",
         yellow: "rgb(var(--color-yellow) / <alpha-value>)",
         violet: "rgb(var(--color-violet) / <alpha-value>)",
+        "violet-foreground": "rgb(var(--color-violet-foreground) / <alpha-value>)",
+        "timeline-accent": "rgb(var(--color-timeline-accent) / <alpha-value>)",
         "milsymbol-friend": "rgb(128 224 255 / <alpha-value>)",
         "milsymbol-hostile": "rgb(255 128 128 / <alpha-value>)",
         "milsymbol-neutral": "rgb(170 255 170 / <alpha-value>)",
@@ -87,6 +94,7 @@ module.exports = {
           "text-muted": "rgb(var(--color-control-text-muted) / <alpha-value>)",
         },
         "active-green": "rgb(var(--color-active-green) / <alpha-value>)",
+        "on-green": "rgb(var(--color-on-green) / <alpha-value>)",
       },
       zIndex: {
         1: "1",
@@ -133,6 +141,8 @@ module.exports = {
           "--color-blue-foreground": "20 65 178",
           "--color-yellow": "138 82 0",
           "--color-violet": "108 36 112",
+          "--color-violet-foreground": "108 36 112",
+          "--color-timeline-accent": "180 83 9",
           "--color-glass": "0 0 0",
           "--color-control": "226 226 228",
           "--color-control-hover": "216 216 218",
@@ -144,6 +154,7 @@ module.exports = {
           "--color-control-input": "240 240 242",
           "--color-control-text-muted": "84 84 90",
           "--color-active-green": "40 180 99",
+          "--color-on-green": "24 24 26",
         },
         ".dark:root": {
           "--color-background": "22 22 22",
@@ -176,6 +187,8 @@ module.exports = {
           "--color-blue-foreground": "125 185 255",
           "--color-yellow": "247 239 129",
           "--color-violet": "126 46 132",
+          "--color-violet-foreground": "192 132 252",
+          "--color-timeline-accent": "245 158 11",
           "--color-glass": "255 255 255",
           "--color-control": "34 34 34",
           "--color-control-hover": "42 42 46",
@@ -187,6 +200,7 @@ module.exports = {
           "--color-control-input": "9 9 11",
           "--color-control-text-muted": "140 140 140",
           "--color-active-green": "34 197 94",
+          "--color-on-green": "9 9 11",
         },
       }),
   ],

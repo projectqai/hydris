@@ -1,11 +1,13 @@
 import type { JsonObject } from "@bufbuild/protobuf";
-import { create } from "@bufbuild/protobuf";
+import { clone, create } from "@bufbuild/protobuf";
 import type { Canvas } from "@hydris/ui/storybook/queries";
 import { accessibleName, shownAlertDialog, toasts, wholeText } from "@hydris/ui/storybook/queries";
 import {
   ConfigurableState,
+  ConfigurationComponentSchema,
   DeviceState,
   EntityChangeResponseSchema,
+  EntitySchema,
   ExpireEntityResponseSchema,
 } from "@projectqai/proto/world";
 import type { Meta, StoryObj } from "@storybook/react-native-web-vite";
@@ -18,12 +20,17 @@ import {
   cameraAwaitingSetup,
   wildlifeService,
 } from "../../../../../storybook/cameras";
-import { elapseHeldTimeouts, holdTimeouts } from "../../../../../storybook/clock";
+import {
+  elapseHeldTimeouts,
+  holdTimeouts,
+  nextFrame,
+  STORY_NOW,
+} from "../../../../../storybook/clock";
 import { answeredWith, streamSchema, WAITING } from "../../../../../storybook/config";
 import { entity } from "../../../../../storybook/entities";
 import { coreProviders } from "../../../../../storybook/providers";
 import { acceptPushes } from "../../../../../storybook/requests";
-import { seedEntities } from "../../../../../storybook/seed";
+import { rewindTo, seedEntities } from "../../../../../storybook/seed";
 import { sensorServiceNotSetUp } from "../../../../../storybook/sensors";
 import { HANDSHAKE_TIMEOUT_MS } from "../../../hooks/use-config-handshake";
 import { SetupView } from "./setup-view";
@@ -90,6 +97,19 @@ async function finishAxisWizard(canvas: Canvas, response = { accepted: true, deb
   mocked(worldClient.push).mockResolvedValueOnce(create(EntityChangeResponseSchema, response));
   await userEvent.click(canvas.getByRole("button", { name: "Finish" }));
   await userEvent.click((await shownAlertDialog("Confirm")).getByLabelText("Continue"));
+}
+
+function answerPushLater() {
+  let accept = () => {};
+
+  mocked(worldClient.push).mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        accept = () => resolve(create(EntityChangeResponseSchema, { accepted: true }));
+      }),
+  );
+
+  return { accept: () => accept() };
 }
 
 async function waitsForAnswer(canvas: Canvas) {
@@ -209,10 +229,16 @@ export const SaveRejected: Story = {
 export const Saves: Story = {
   parameters: { a11y: { test: "todo" } },
   play: async ({ args, canvas, step }) => {
-    await finishAxisWizard(canvas);
+    await fillAxisWizard(canvas);
 
-    await step("Finish saves the settings and waits for the camera to apply them", async () => {
+    const push = answerPushLater();
+
+    await userEvent.click(canvas.getByRole("button", { name: "Finish" }));
+    await userEvent.click((await shownAlertDialog("Confirm")).getByLabelText("Continue"));
+
+    await step("Finish sends the settings and is held while they are on their way", async () => {
       await waitsForAnswer(canvas);
+      await expect(canvas.getByLabelText("Finish")).toHaveAttribute("aria-disabled", "true");
 
       const saved = mocked(worldClient.push).mock.lastCall?.[0].changes?.[0];
 
@@ -222,6 +248,13 @@ export const Saves: Story = {
         host: "10.0.4.17",
         enable_direct_drive: true,
       });
+    });
+
+    await step("Finish stays held while the camera applies them", async () => {
+      push.accept();
+      await nextFrame();
+      await waitsForAnswer(canvas);
+      await expect(canvas.getByLabelText("Finish")).toHaveAttribute("aria-disabled", "true");
       await expect(screen.queryByText(/configuration applied$/)).toBeNull();
       await expect(args.dispatch).not.toHaveBeenCalled();
     });
@@ -233,6 +266,30 @@ export const Saves: Story = {
       ).toBeInTheDocument();
       await waitFor(() => expect(args.dispatch).toHaveBeenCalledWith(POP));
     });
+  },
+};
+
+export const SavesTheLiveDeviceWhileRewound: Story = {
+  parameters: { a11y: { test: "todo" } },
+  beforeEach: () => {
+    const live = clone(EntitySchema, axisCamera);
+
+    live.config = create(ConfigurationComponentSchema, { version: 6n });
+
+    const recorded = clone(EntitySchema, axisCamera);
+
+    recorded.config = create(ConfigurationComponentSchema, { version: 2n });
+    seedEntities([axisCameras, live]);
+
+    return rewindTo([clone(EntitySchema, axisCameras), recorded], STORY_NOW - 3_600_000);
+  },
+  play: async ({ canvas }) => {
+    await finishAxisWizard(canvas);
+    await waitsForAnswer(canvas);
+
+    const saved = mocked(worldClient.push).mock.lastCall?.[0].changes?.[0];
+
+    await expect(saved?.config?.version).toBe(7n);
   },
 };
 

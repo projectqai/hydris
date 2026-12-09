@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/dop251/goja"
 	"github.com/dop251/goja_nodejs/eventloop"
@@ -35,7 +36,7 @@ func getInsecureClient() *http.Client {
 // setupFetch registers global fetch(url, opts?), Headers, and Request classes,
 // backed by Go's net/http. Requests whose URL starts with serverURL go through
 // serverClient (when set) so the host can attach the plugin's identity.
-func setupFetch(loop *eventloop.EventLoop, vm *goja.Runtime, serverURL string, serverClient *http.Client) {
+func setupFetch(loop *eventloop.EventLoop, vm *goja.Runtime, serverURL string, serverClient *http.Client, tr *tracer) {
 	setupHeaders(vm)
 	setupURL(vm)
 	setupRequest(vm)
@@ -120,6 +121,23 @@ func setupFetch(loop *eventloop.EventLoop, vm *goja.Runtime, serverURL string, s
 
 		promise, resolve, reject := vm.NewPromise()
 
+		var opID uint64
+		if tr != nil {
+			tr.fetchCalls.Add(1)
+			tr.lastFetch.Store(time.Now().UnixNano())
+			opID = tr.begin(opFetch, method+" "+urlStr, jsStack(vm), "http")
+		}
+		// settle runs on the loop, or records that the loop refused it.
+		settle := func(phase string, fn func(*goja.Runtime)) {
+			tr.setPhase(opID, phase)
+			if !loop.RunOnLoop(func(vm *goja.Runtime) {
+				tr.end(opID)
+				fn(vm)
+			}) {
+				tr.setPhase(opID, "loop terminated, never settled")
+			}
+		}
+
 		go func() {
 			var bodyReader io.Reader
 			if len(reqBody) > 0 {
@@ -127,7 +145,10 @@ func setupFetch(loop *eventloop.EventLoop, vm *goja.Runtime, serverURL string, s
 			}
 			req, err := http.NewRequestWithContext(reqCtx, method, urlStr, bodyReader)
 			if err != nil {
-				loop.RunOnLoop(func(vm *goja.Runtime) { _ = reject(vm.NewGoError(err)) })
+				if tr != nil {
+					tr.fetchFailed.Add(1)
+				}
+				settle("reject queued", func(vm *goja.Runtime) { _ = reject(vm.NewGoError(err)) })
 				return
 			}
 			req.Header = goHeaders
@@ -141,13 +162,22 @@ func setupFetch(loop *eventloop.EventLoop, vm *goja.Runtime, serverURL string, s
 			}
 			resp, err := client.Do(req)
 			if err != nil {
-				loop.RunOnLoop(func(vm *goja.Runtime) { _ = reject(vm.NewGoError(err)) })
+				if tr != nil {
+					tr.fetchFailed.Add(1)
+				}
+				settle("reject queued", func(vm *goja.Runtime) { _ = reject(vm.NewGoError(err)) })
 				return
+			}
+			if tr != nil {
+				tr.fetchDone.Add(1)
+				if f := tr.response(method+" "+urlStr, resp.StatusCode); f != nil {
+					resp.Body = &excerptBody{ReadCloser: resp.Body, done: func(b []byte) { tr.setFailBody(f, b) }}
+				}
 			}
 
 			// Resolve immediately with a streaming response.
-			loop.RunOnLoop(func(vm *goja.Runtime) {
-				_ = resolve(makeStreamingResponse(loop, vm, resp))
+			settle("resolve queued", func(vm *goja.Runtime) {
+				_ = resolve(makeStreamingResponse(loop, vm, resp, tr, method+" "+urlStr))
 			})
 		}()
 
@@ -158,12 +188,15 @@ func setupFetch(loop *eventloop.EventLoop, vm *goja.Runtime, serverURL string, s
 // makeStreamingResponse creates a Response object that streams the body
 // lazily. The body is NOT read eagerly — getReader().read() pulls chunks
 // from the Go http.Response.Body on demand via goroutines.
-func makeStreamingResponse(loop *eventloop.EventLoop, vm *goja.Runtime, resp *http.Response) *goja.Object {
+func makeStreamingResponse(loop *eventloop.EventLoop, vm *goja.Runtime, resp *http.Response, tr *tracer, what string) *goja.Object {
 	obj := vm.NewObject()
 	obj.Set("ok", resp.StatusCode >= 200 && resp.StatusCode < 300)
 	obj.Set("status", resp.StatusCode)
 	obj.Set("statusText", resp.Status)
 	obj.Set("headers", makeHeadersFromGo(vm, resp.Header))
+
+	ct := resp.Header.Get("Content-Type")
+	streaming := strings.HasPrefix(ct, "application/connect+") || strings.HasPrefix(ct, "text/event-stream")
 
 	// Shared body state: we may need the full body for text()/json(),
 	// or stream it via getReader(). Only one path should be used.
@@ -195,10 +228,22 @@ func makeStreamingResponse(loop *eventloop.EventLoop, vm *goja.Runtime, resp *ht
 
 		reader.Set("read", func() goja.Value {
 			p, res, rej := vm.NewPromise()
+			opID := tr.begin(opRead, what, jsStack(vm), "io")
+			tr.update(opID, func(op *traceOp) { op.stream = streaming })
 			go func() {
 				buf := make([]byte, 32*1024)
 				n, err := resp.Body.Read(buf)
-				loop.RunOnLoop(func(vm *goja.Runtime) {
+				// io.Reader may return 0, nil; read again rather than leave
+				// the promise unsettled.
+				for n == 0 && err == nil {
+					if tr != nil {
+						tr.emptyReads.Add(1)
+					}
+					n, err = resp.Body.Read(buf)
+				}
+				tr.setPhase(opID, "settle queued")
+				if !loop.RunOnLoop(func(vm *goja.Runtime) {
+					tr.end(opID)
 					if n > 0 {
 						result := vm.NewObject()
 						result.Set("done", false)
@@ -216,7 +261,9 @@ func makeStreamingResponse(loop *eventloop.EventLoop, vm *goja.Runtime, resp *ht
 							_ = rej(vm.NewGoError(err))
 						}
 					}
-				})
+				}) {
+					tr.setPhase(opID, "loop terminated, never settled")
+				}
 			}()
 			return vm.ToValue(p)
 		})
@@ -242,9 +289,12 @@ func makeStreamingResponse(loop *eventloop.EventLoop, vm *goja.Runtime, resp *ht
 
 	obj.Set("text", func() goja.Value {
 		p, res, rej := vm.NewPromise()
+		opID := tr.begin(opBody, what, jsStack(vm), "io")
 		go func() {
 			data, err := readAll()
+			tr.setPhase(opID, "settle queued")
 			loop.RunOnLoop(func(vm *goja.Runtime) {
+				tr.end(opID)
 				if err != nil {
 					_ = rej(vm.NewGoError(err))
 				} else {
@@ -257,9 +307,12 @@ func makeStreamingResponse(loop *eventloop.EventLoop, vm *goja.Runtime, resp *ht
 
 	obj.Set("json", func() goja.Value {
 		p, res, rej := vm.NewPromise()
+		opID := tr.begin(opBody, what, jsStack(vm), "io")
 		go func() {
 			data, err := readAll()
+			tr.setPhase(opID, "settle queued")
 			loop.RunOnLoop(func(vm *goja.Runtime) {
+				tr.end(opID)
 				if err != nil {
 					_ = rej(vm.NewGoError(err))
 					return
@@ -527,4 +580,24 @@ func makeHeadersFromGo(vm *goja.Runtime, hdr http.Header) goja.Value {
 	result, _ := vm.New(ctor, init)
 	_ = fn
 	return result
+}
+
+// excerptBody hands the start of a failed response's body to done, for the trace.
+type excerptBody struct {
+	io.ReadCloser
+	buf  []byte
+	done func([]byte)
+	sent bool
+}
+
+func (e *excerptBody) Read(p []byte) (int, error) {
+	n, err := e.ReadCloser.Read(p)
+	if room := 300 - len(e.buf); room > 0 && n > 0 {
+		e.buf = append(e.buf, p[:min(n, room)]...)
+	}
+	if (err != nil || len(e.buf) >= 300) && !e.sent {
+		e.sent = true
+		e.done(e.buf)
+	}
+	return n, err
 }

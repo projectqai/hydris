@@ -26,7 +26,7 @@ const meta = {
     dispatch: { control: false },
   },
   args: { source: "sensor", entityId: "gauge-03", onTabChange: fn(), dispatch: fn() },
-  beforeEach: () => seedEntities(nodes, { isConnected: true }),
+  beforeEach: () => seedEntities(nodes, { stream: { kind: "connected" } }),
   decorators: [paletteView({ keyboard: false }), coreProviders()],
 } satisfies Meta<typeof DeviceView>;
 
@@ -122,7 +122,7 @@ export const MetricsAndStatus: Story = {
             }
           : e,
       ),
-      { isConnected: true },
+      { stream: { kind: "connected" } },
     ),
   args: { tab: "metrics" },
   play: async ({ args, canvas, step }) => {
@@ -151,7 +151,7 @@ export const DeviceDisappearsWhileOpen: Story = {
 
     seedEntities(
       nodes.filter((e) => e.id !== "gauge-03"),
-      { isConnected: true },
+      { stream: { kind: "connected" } },
     );
     await expect(await canvas.findByText("Device no longer exists")).toBeVisible();
   },

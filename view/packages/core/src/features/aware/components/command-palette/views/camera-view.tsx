@@ -3,7 +3,6 @@ import { useListNav } from "@hydris/ui/command-palette/use-list-nav";
 import { Empty, EmptyTitle } from "@hydris/ui/empty-state";
 import { useTileMeasure } from "@hydris/ui/lib/tile-layout";
 import { ScrollShadow } from "@hydris/ui/scroll-shadow";
-import type { MediaStream } from "@projectqai/proto/world";
 import { useCallback, useState } from "react";
 import type { ListRenderItemInfo, ViewToken } from "react-native";
 import { FlatList, View } from "react-native";
@@ -14,44 +13,48 @@ import { awaitsSetup } from "../../../../mission/sources";
 import { useEntityStore } from "../../../store/entity-store";
 import { getEntityIcon } from "../../../utils/entity-helpers";
 import { hasSchemaFields } from "../../schema-form";
+import type { CameraFeed } from "../../video-stream/camera-feeds";
+import { useCameraFeeds } from "../../video-stream/use-camera-feeds";
 import { getStreamLabel, VideoFeed, VideoFeedLabel } from "../../video-stream/video-feed";
 import { DeviceHeader } from "./device-header";
 
 const SET_UP_LABEL = "Set up camera";
 
-function CameraStreams({ cameraId, streams }: { cameraId: string; streams: MediaStream[] }) {
-  const [visibleUrls, setVisibleUrls] = useState<ReadonlySet<string>>(new Set());
+function CameraStreams({ cameraId, feeds }: { cameraId: string; feeds: CameraFeed[] }) {
+  const [visibleIndices, setVisibleIndices] = useState<ReadonlySet<number>>(new Set());
   const list = useTileMeasure();
   const entryHeader = useTileMeasure();
   const isMeasured = list.size.height > 0 && entryHeader.size.height > 0;
-  const nextHeaderPeek = streams.length > 1 ? entryHeader.size.height : 0;
+  const nextHeaderPeek = feeds.length > 1 ? entryHeader.size.height : 0;
   const entryHeight = list.size.height - nextHeaderPeek;
 
   const onViewableItemsChanged = useCallback(
-    ({ viewableItems }: { viewableItems: ViewToken<MediaStream>[] }) =>
-      setVisibleUrls(new Set(viewableItems.map((token) => token.item.url))),
+    ({ viewableItems }: { viewableItems: ViewToken<CameraFeed>[] }) =>
+      setVisibleIndices(
+        new Set(viewableItems.flatMap((token) => (token.index == null ? [] : [token.index]))),
+      ),
     [],
   );
 
-  const renderStream = ({ item, index }: ListRenderItemInfo<MediaStream>) => {
+  const renderStream = ({ item, index }: ListRenderItemInfo<CameraFeed>) => {
     const detectionCameraId = index === 0 ? cameraId : undefined;
 
     return (
       <View
         role="group"
-        aria-label={getStreamLabel(item, index)}
+        aria-label={getStreamLabel(item.stream, item.index)}
         className="px-4 pb-4"
         style={isMeasured ? { height: entryHeight } : undefined}
       >
         <View onLayout={index === 0 ? entryHeader.onLayout : undefined} className="pt-4 pb-1">
-          <VideoFeedLabel stream={item} index={index} />
+          <VideoFeedLabel stream={item.stream} index={item.index} />
         </View>
         <VideoFeed
-          entityId={cameraId}
-          stream={item}
-          index={index}
+          entityId={item.entityId ?? cameraId}
+          component={item.entityId ? item.component : undefined}
+          embedUrl={item.embedUrl}
           objectFit="contain"
-          enabled={isMeasured && visibleUrls.has(item.url)}
+          enabled={isMeasured && visibleIndices.has(index)}
           cameraEntityId={detectionCameraId}
           className="flex-1"
         />
@@ -62,9 +65,9 @@ function CameraStreams({ cameraId, streams }: { cameraId: string; streams: Media
   return (
     <ScrollShadow size="sm" className="flex-1">
       <FlatList
-        data={streams}
-        extraData={[visibleUrls, entryHeight]}
-        keyExtractor={(stream) => stream.url}
+        data={feeds}
+        extraData={[visibleIndices, entryHeight]}
+        keyExtractor={(feed) => feed.entityId ?? `stream-${feed.index}`}
         onViewableItemsChanged={onViewableItemsChanged}
         onLayout={list.onLayout}
         className="flex-1"
@@ -82,6 +85,7 @@ export function CameraView({
   dispatch: React.Dispatch<PaletteAction>;
 }) {
   const camera = useEntityStore((s) => s.entities.get(entityId));
+  const feeds = useCameraFeeds(camera);
   const needsSetup = !!camera && awaitsSetup(camera);
 
   const openSetup = () => dispatch({ type: "push", mode: { kind: "setup", entityId } });
@@ -100,8 +104,6 @@ export function CameraView({
       </Empty>
     );
   }
-
-  const streams = camera.camera?.streams ?? [];
 
   return (
     <View className="flex-1">
@@ -124,8 +126,8 @@ export function CameraView({
             highlighted={highlightedIndex === 0}
           />
         </View>
-      ) : streams.length > 0 ? (
-        <CameraStreams cameraId={camera.id} streams={streams} />
+      ) : feeds.length > 0 ? (
+        <CameraStreams cameraId={camera.id} feeds={feeds} />
       ) : (
         <View className="m-4 flex-1 overflow-hidden rounded">
           <NoisePlaceholder />

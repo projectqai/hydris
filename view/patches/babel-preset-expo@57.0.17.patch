@@ -1,0 +1,14 @@
+diff --git a/build/index.js b/build/index.js
+index 9e2a5b52304513d104cab547e4447444f5265a43..be3b48905877771f49df095135ad5d8f1ca617ae 100644
+--- a/build/index.js
++++ b/build/index.js
+@@ -69,7 +69,8 @@ function babelPresetExpo(api, options = {}) {
+     {
+         const presetOpts = { dev: isDev };
+         if (isDomComponent) {
+-            enginePreset = [require('./configs/webview'), presetOpts];
++            lazyDecoratorsOptions.transformClassProperties = true;
++            enginePreset = [require('./configs/web'), presetOpts];
+         }
+         else if (isModernEngine) {
+             // web preset already contains private method/property transforms

@@ -3,6 +3,7 @@ package playground
 import (
 	"math"
 
+	"github.com/projectqai/hydris/pkg/attitude"
 	pb "github.com/projectqai/proto/go"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -27,7 +28,6 @@ func demoShip() []*pb.Entity {
 
 	headingDeg := 30.0
 	headingRad := headingDeg * math.Pi / 180.0
-	halfRad := headingRad / 2.0
 
 	return []*pb.Entity{
 		{
@@ -45,11 +45,7 @@ func demoShip() []*pb.Entity {
 			},
 			Symbol: &pb.SymbolComponent{MilStd2525C: "SFSPXM----*****"},
 			Orientation: &pb.OrientationComponent{
-				Orientation: &pb.Quaternion{
-					X: 0, Y: 0,
-					Z: math.Sin(halfRad),
-					W: math.Cos(halfRad),
-				},
+				Orientation: attitude.FromHeading(headingRad),
 			},
 			Kinematics: &pb.KinematicsComponent{
 				VelocityEnu: &pb.KinematicsEnu{

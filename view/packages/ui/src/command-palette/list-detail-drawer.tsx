@@ -1,5 +1,3 @@
-"use no memo";
-
 import { type ReactNode, useCallback } from "react";
 import { Pressable, View, type ViewStyle } from "react-native";
 import Animated, {

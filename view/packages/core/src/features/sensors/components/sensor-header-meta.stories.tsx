@@ -4,7 +4,7 @@ import { View } from "react-native";
 import { expect, fn, userEvent } from "storybook/test";
 
 import { paneEntity } from "../../../storybook/providers";
-import { SensorHeaderMeta } from "./widget-card";
+import { SensorHeaderMeta } from "./sensor-header-meta";
 
 type Args = ComponentProps<typeof SensorHeaderMeta> & { onPin: () => void };
 
@@ -84,7 +84,6 @@ export const SensorError: Story = {
 };
 
 export const Pinnable: Story = {
-  parameters: { a11y: { test: "todo" } },
   decorators: [paneEntity()],
   play: async ({ args, canvas }) => {
     await userEvent.click(canvas.getByLabelText("Pin an entity"));
@@ -93,7 +92,6 @@ export const Pinnable: Story = {
 };
 
 export const Pinned: Story = {
-  parameters: { a11y: { test: "todo" } },
   decorators: [paneEntity("rad-1")],
   play: async ({ canvas }) => {
     await expect(canvas.getByLabelText("Change pinned entity")).toBeVisible();

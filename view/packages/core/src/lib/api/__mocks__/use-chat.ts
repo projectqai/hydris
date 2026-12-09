@@ -22,6 +22,6 @@ const sendReply = fn<SendChat["sendReply"]>(async () => {}).mockName("sendReply"
 export const useSendChat = fn<typeof real.useSendChat>(() => ({
   sendMessage,
   sendReply,
+  state: { phase: "idle" },
   isPending: false,
-  error: null,
 })).mockName("useSendChat");

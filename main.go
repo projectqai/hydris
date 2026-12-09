@@ -24,6 +24,7 @@ import (
 func init() {
 	cli.CMD.Flags().Bool("view", false, "open builtin webview")
 	cli.CMD.Flags().StringP("world", "w", "", "world state file to load on startup and periodically flush to")
+	cli.CMD.Flags().Duration("world-flush-interval", 10*time.Second, "how often the world file is rewritten. Changes since the last write are lost when the process ends, except a config set by a Push, which its own debounced flush writes regardless of this parameter")
 	cli.CMD.Flags().Bool("disable-local-serial", false, "disable discovery of local serial ports")
 	cli.CMD.Flags().Bool("allow-netscan", false, "allow scanning the local network for devices")
 	cli.CMD.Flags().Bool("no-defaults", false, "do not load builtin default world entities")
@@ -31,6 +32,8 @@ func init() {
 	cli.CMD.Flags().StringSlice("plugin", nil, "plugins to run (local .ts/.js files or OCI image refs)")
 	cli.CMD.Flags().String("server", "", "proxy to remote server (host:port, https://host:port, ssh://user@host, or ssh://host)")
 	cli.CMD.Flags().String("wireguard", "", "path to WireGuard config (use with --server host:port)")
+	cli.CMD.Flags().String("history-limit", "100GB", "storage budget of the recorded history: a size (100GB) or a share of the disk (80%); 0 disables recording. recorder.service's config overrides it")
+	cli.CMD.Flags().String("history-dir", "", "directory of the recorded history (default: history/ next to the world file)")
 	cli.CMD.Flags().String("advertise-url", "", "externally-reachable base URL for this node, shown in the startup banner")
 	cli.CMD.Flags().Bool("disable-all-security-i-know-what-i-am-doing", false, "disable the policy engine entirely")
 
@@ -52,6 +55,7 @@ func init() {
 		}
 
 		worldFile, _ := cmd.Flags().GetString("world")
+		worldFlushInterval, _ := cmd.Flags().GetDuration("world-flush-interval")
 		disableSerial, _ := cmd.Flags().GetBool("disable-local-serial")
 		allowNetscan, _ := cmd.Flags().GetBool("allow-netscan")
 		noDefaults, _ := cmd.Flags().GetBool("no-defaults")
@@ -59,15 +63,21 @@ func init() {
 		plugins, _ := cmd.Flags().GetStringSlice("plugin")
 		disableSecurity, _ := cmd.Flags().GetBool("disable-all-security-i-know-what-i-am-doing")
 		advertiseURL, _ := cmd.Flags().GetString("advertise-url")
+		historyLimit, _ := cmd.Flags().GetString("history-limit")
+		historyDir, _ := cmd.Flags().GetString("history-dir")
 
 		ctx := context.Background()
 
 		serverAddr, err := engine.StartEngine(ctx, engine.EngineConfig{
-			WorldFile:       worldFile,
-			NoDefaults:      noDefaults,
-			DisableSecurity: disableSecurity,
-			LogRing:         logging.Ring,
-			AdvertiseURL:    advertiseURL,
+			WorldFile:          worldFile,
+			WorldFlushInterval: worldFlushInterval,
+			NoDefaults:         noDefaults,
+			DisableSecurity:    disableSecurity,
+			LogRing:            logging.Ring,
+			LogRecords:         logging.Records,
+			AdvertiseURL:       advertiseURL,
+			HistoryDir:         historyDir,
+			HistoryLimit:       historyLimit,
 		})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)

@@ -2,6 +2,7 @@ import { IconLayer } from "@deck.gl/layers";
 
 import type { ActiveSensorSectors, EntityData } from "../types";
 import { DARK_SVG_THEME, getSectorSvgDataUri, LIGHT_SVG_THEME } from "../utils/sensor-svg";
+import { stableRows } from "./stable-rows";
 
 export type SectorRenderData = {
   entity: EntityData;
@@ -17,7 +18,7 @@ type SensorSectorLayerProps = {
 export function createSensorSectorLayer({ data, visible }: SensorSectorLayerProps) {
   return new IconLayer<SectorRenderData>({
     id: "sectors",
-    data,
+    data: stableRows(data),
     visible: visible && data.length > 0,
     getPosition: (d) => [d.entity.position!.lng, d.entity.position!.lat],
     getIcon: (d) => ({ url: d.sectorDataUri, width: 230, height: 230, anchorY: 115 }),

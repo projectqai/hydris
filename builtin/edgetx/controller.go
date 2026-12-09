@@ -12,6 +12,7 @@ import (
 	"github.com/projectqai/hydris/builtin"
 	"github.com/projectqai/hydris/builtin/controller"
 	"github.com/projectqai/hydris/hal"
+	"github.com/projectqai/hydris/pkg/attitude"
 	pb "github.com/projectqai/proto/go"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -361,17 +362,12 @@ func handleAttitude(payload []byte, entityID string) []*pb.Entity {
 		return nil
 	}
 
-	qx, qy, qz, qw := eulerToQuaternion(att.RollRad, att.PitchRad, att.YawRad)
-
+	// CRSF attitude is aerospace Euler angles (yaw = heading), which map
+	// directly onto the ENU convention of pkg/attitude.
 	return []*pb.Entity{{
 		Id: entityID,
 		Orientation: &pb.OrientationComponent{
-			Orientation: &pb.Quaternion{
-				X: qx,
-				Y: qy,
-				Z: qz,
-				W: qw,
-			},
+			Orientation: attitude.FromHeadingPitchRoll(att.YawRad, att.PitchRad, att.RollRad),
 		},
 	}}
 }
@@ -438,7 +434,7 @@ func handleRCChannels(payload []byte, entityID string) []*pb.Entity {
 		return nil
 	}
 
-	now := timestamppb.Now()
+	now := timestamppb.New(time.Now())
 	metrics := make([]*pb.Metric, 16)
 	for i, ch := range channels {
 		us := float64(int(ch)-992)*5.0/8.0 + 1500.0
@@ -469,7 +465,7 @@ func handleBaroAlt(payload []byte, entityID string) []*pb.Entity {
 	vspeed := int8(payload[2])
 
 	alt := float64(int(raw)-10000) / 10.0 // meters
-	now := timestamppb.Now()
+	now := timestamppb.New(time.Now())
 
 	return []*pb.Entity{{
 		Id: entityID,

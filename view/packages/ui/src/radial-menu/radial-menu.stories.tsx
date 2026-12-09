@@ -156,6 +156,21 @@ export const CyclesWithTab: Story = {
   },
 };
 
+export const SelectsWithEnter: Story = {
+  play: async ({ args }) => {
+    const menu = await shownDialog();
+
+    await userEvent.keyboard("{Tab}{Tab}{Tab}");
+    await waitFor(() =>
+      expect(menu.getByRole("option", { selected: true })).toHaveAccessibleName("Confirm"),
+    );
+
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() => expect(args.onSelect).toHaveBeenCalledWith("confirm"));
+    await expect(args.onSelect).toHaveBeenCalledOnce();
+  },
+};
+
 export const SelectsOnDragRelease: Story = {
   play: async ({ args }) => {
     const menu = await shownDialog();

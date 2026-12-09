@@ -5,6 +5,7 @@ import { View } from "react-native";
 import { makeMutable } from "react-native-reanimated";
 import { expect, fn, userEvent } from "storybook/test";
 
+import { nextFrame } from "../../../../storybook/clock";
 import { asset, readyAsset } from "../../../../storybook/entities";
 import { paletteOpener } from "../../../../storybook/providers";
 import { seedEntities } from "../../../../storybook/seed";
@@ -27,6 +28,7 @@ const meta = {
   args: {
     activePresetId: "watch",
     onPresetSelect: fn(),
+    onOpenTimeline: fn(),
     customizeProgress: closed,
     isCustomizing: false,
     onCustomize: fn(),
@@ -56,7 +58,7 @@ const meta = {
   ],
   beforeEach: () =>
     seedEntities([readyAsset("radar-1"), asset("cam-1", DeviceState.DeviceStatePending)], {
-      isConnected: true,
+      stream: { kind: "connected" },
     }),
   parameters: { a11y: { test: "todo" } },
 } satisfies Meta<Args>;
@@ -94,6 +96,16 @@ export const ScreenLocked: Story = {
     await step("Mission still opens the palette", async () => {
       await userEvent.click(canvas.getByRole("button", { name: "Mission" }));
       await expect(args.onOpenPalette).toHaveBeenCalledOnce();
+    });
+
+    await step("Tab from Mission skips the layout menu, so Enter cannot open it", async () => {
+      const layoutMenu = canvas.getByRole("button", { name: /^Layout menu/ });
+
+      await userEvent.tab();
+      await userEvent.keyboard("{Enter}");
+      await nextFrame();
+      await expect(layoutMenu).not.toHaveFocus();
+      await expect(layoutMenu).toHaveAttribute("aria-expanded", "false");
     });
   },
 };

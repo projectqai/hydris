@@ -2,7 +2,13 @@ package transform
 
 import (
 	"context"
+	"fmt"
+	"iter"
+	"math/bits"
+	"reflect"
+	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/projectqai/hydris/engine/meta"
 	"github.com/projectqai/hydris/pkg/tracing"
@@ -116,15 +122,13 @@ func RunTransformers(ctx context.Context, transformers []Transformer, head map[s
 				all.SetAttributes(attribute.Int64("hydris.transform."+name+"_us", time.Since(started).Microseconds()))
 			}
 			// Fields newly populated in place on the source entity.
-			for num := range populatedComponents(head[id]) {
-				if !before[num] {
-					attributeTo(id, num, name)
-				}
+			for num := range populatedComponents(head[id]).minus(before).all() {
+				attributeTo(id, num, name)
 			}
 			for _, e := range upsert {
 				head[e.Id] = e
 				bus.Dirty(tctx, e.Id, e, pb.EntityChange_EntityChangeUpdated)
-				for num := range populatedComponents(e) {
+				for num := range populatedComponents(e).all() {
 					attributeTo(e.Id, num, name)
 				}
 				newIDs = append(newIDs, e.Id)
@@ -145,16 +149,120 @@ func RunTransformers(ctx context.Context, transformers []Transformer, head map[s
 	return upserted, removed, generatedBy
 }
 
-// populatedComponents returns the set of proto field numbers currently set on
-// the entity (lifetime included; the caller skips it when stamping).
-func populatedComponents(e *pb.Entity) map[int32]bool {
-	out := map[int32]bool{}
-	if e == nil {
-		return out
+// fieldSet is a set of Entity field numbers.
+type fieldSet [2]uint64
+
+func (s fieldSet) minus(o fieldSet) fieldSet { return fieldSet{s[0] &^ o[0], s[1] &^ o[1]} }
+
+func (s fieldSet) empty() bool { return s[0] == 0 && s[1] == 0 }
+
+// all yields the field numbers in s, in ascending order.
+func (s fieldSet) all() iter.Seq[int32] {
+	return func(yield func(int32) bool) {
+		for w, word := range s {
+			for word != 0 {
+				b := bits.TrailingZeros64(word)
+				if !yield(int32(w*64 + b)) {
+					return
+				}
+				word &= word - 1
+			}
+		}
 	}
+}
+
+// entityLayout says where each Entity field is in the generated struct, so
+// populatedComponents can test them directly: asking protoreflect walks every
+// field of Entity through its accessors, and it ran several times per
+// transformer per change. Nil when the struct has a shape this does not
+// expect (a field that is not a pointer, other than id), and protoreflect is
+// used instead.
+var entityLayout = layoutEntity()
+
+type entityField struct {
+	num    int32
+	offset uintptr
+}
+
+type layout struct {
+	idNum    int32
+	idOffset uintptr
+	ptrs     []entityField
+}
+
+func layoutEntity() *layout {
+	fields := (&pb.Entity{}).ProtoReflect().Descriptor().Fields()
+	typ := reflect.TypeFor[pb.Entity]()
+	byName := map[string]reflect.StructField{}
+	for i := range typ.NumField() {
+		f := typ.Field(i)
+		if tag := f.Tag.Get("protobuf"); tag != "" {
+			for part := range strings.SplitSeq(tag, ",") {
+				if name, ok := strings.CutPrefix(part, "name="); ok {
+					byName[name] = f
+				}
+			}
+		}
+	}
+	if len(byName) != fields.Len() {
+		return nil
+	}
+	l := &layout{}
+	for i := range fields.Len() {
+		fd := fields.Get(i)
+		f, ok := byName[string(fd.Name())]
+		switch {
+		case !ok || fd.IsList() || fd.IsMap() || (fd.ContainingOneof() != nil && !fd.ContainingOneof().IsSynthetic()):
+			return nil
+		case fd.Name() == "id" && f.Type.Kind() == reflect.String && !fd.HasPresence():
+			l.idNum, l.idOffset = int32(fd.Number()), f.Offset
+		case f.Type.Kind() == reflect.Pointer && fd.HasPresence():
+			l.ptrs = append(l.ptrs, entityField{num: int32(fd.Number()), offset: f.Offset})
+		default:
+			return nil
+		}
+	}
+	return l
+}
+
+func init() {
+	fields := (&pb.Entity{}).ProtoReflect().Descriptor().Fields()
+	for i := range fields.Len() {
+		if n := fields.Get(i).Number(); n >= 128 {
+			panic(fmt.Sprintf("Entity field %d does not fit fieldSet", n))
+		}
+	}
+}
+
+// populatedComponents returns the set of proto field numbers currently set on
+// the entity (lifetime included; the caller skips it when stamping). It runs
+// several times per transformer per change, so it allocates nothing.
+func populatedComponents(e *pb.Entity) fieldSet {
+	var s fieldSet
+	if e == nil {
+		return s
+	}
+	if l := entityLayout; l != nil {
+		base := unsafe.Pointer(e)
+		if *(*string)(unsafe.Add(base, l.idOffset)) != "" {
+			s[l.idNum/64] |= 1 << (l.idNum % 64)
+		}
+		for _, f := range l.ptrs {
+			if *(*unsafe.Pointer)(unsafe.Add(base, f.offset)) != nil {
+				s[f.num/64] |= 1 << (f.num % 64)
+			}
+		}
+		return s
+	}
+	return reflectedComponents(e)
+}
+
+func reflectedComponents(e *pb.Entity) fieldSet {
+	var s fieldSet
 	e.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
-		out[int32(fd.Number())] = true
+		n := fd.Number()
+		s[n/64] |= 1 << (n % 64)
 		return true
 	})
-	return out
+	return s
 }

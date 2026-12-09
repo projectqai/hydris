@@ -1,6 +1,7 @@
 import type { StateSeverity } from "@hydris/ui/lib/severity";
 import { SEVERITY_TEXT } from "@hydris/ui/lib/severity";
 import { AlertLevel } from "@projectqai/proto/metrics";
+import { SoftwareState } from "@projectqai/proto/software";
 import {
   ConfigurableState,
   DeviceState,
@@ -8,6 +9,7 @@ import {
   TaskExecutionState,
 } from "@projectqai/proto/world";
 
+import { secondsLeft } from "../../../lib/use-now-until";
 import { formatCompactDuration } from "./format-metrics";
 
 type StateReading = { label: string; severity: StateSeverity };
@@ -34,6 +36,14 @@ const LINK_STATUSES: Partial<Record<LinkStatus, StateReading>> = {
   [LinkStatus.LinkStatusConnected]: { label: "Connected", severity: "success" },
   [LinkStatus.LinkStatusDegraded]: { label: "Degraded", severity: "pending" },
   [LinkStatus.LinkStatusLost]: { label: "Lost", severity: "alert" },
+};
+
+const SOFTWARE_STATES: Partial<Record<SoftwareState, StateReading>> = {
+  [SoftwareState.SoftwareStateBooted]: { label: "Booted", severity: "success" },
+  [SoftwareState.SoftwareStateNext]: { label: "Next", severity: "pending" },
+  [SoftwareState.SoftwareStateInactive]: { label: "Inactive", severity: "neutral" },
+  [SoftwareState.SoftwareStateBad]: { label: "Bad", severity: "alert" },
+  [SoftwareState.SoftwareStateInstallable]: { label: "Installable", severity: "neutral" },
 };
 
 const TASK_EXECUTION_STATES: Record<TaskExecutionState, StateReading> = {
@@ -69,6 +79,10 @@ export function formatDeviceState(state?: DeviceState) {
   return format(state === undefined ? undefined : DEVICE_STATES[state]);
 }
 
+export function formatSoftwareState(state: SoftwareState) {
+  return format(SOFTWARE_STATES[state]);
+}
+
 export function formatTaskExecutionState(state: TaskExecutionState) {
   return format(TASK_EXECUTION_STATES[state]);
 }
@@ -87,9 +101,7 @@ export function formatDuration(seconds: number): string {
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export function formatUntil(untilMs: number, nowMs: number, clock: () => string): string {
-  const left = untilMs - nowMs;
+  if (untilMs - nowMs >= DAY_MS) return clock();
 
-  if (left >= DAY_MS) return clock();
-
-  return formatCompactDuration(Math.max(0, Math.floor(left / 1000)));
+  return formatCompactDuration(secondsLeft(untilMs, nowMs));
 }

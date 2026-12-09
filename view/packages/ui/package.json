@@ -12,11 +12,14 @@
     "./keyboard": "./src/keyboard/index.ts",
     "./keyboard/keyboard-layer": "./src/keyboard/keyboard-layer.tsx",
     "./hooks/use-confirm-press": "./src/hooks/use-confirm-press.ts",
+    "./hooks/use-dismiss-keyboard-on-unmount": "./src/hooks/use-dismiss-keyboard-on-unmount.ts",
     "./hooks/hold-to-confirm-flag": "./src/hooks/hold-to-confirm-flag.ts",
     "./hooks/use-hold-to-confirm": "./src/hooks/use-hold-to-confirm.ts",
     "./hooks/use-phone-modal-frame": "./src/hooks/use-phone-modal-frame.ts",
+    "./hooks/use-pulse": "./src/hooks/use-pulse.ts",
     "./media/audio-player": "./src/media/audio-player.tsx",
     "./media/media-frame": "./src/media/media-frame.tsx",
+    "./media/overlay-chip": "./src/media/overlay-chip.tsx",
     "./media/video-player": {
       "react-native": "./src/media/video-player.native.tsx",
       "browser": "./src/media/video-player.web.tsx"
@@ -30,15 +33,30 @@
     "./lib/widget-scale": "./src/lib/widget-scale.ts",
     "./lib/tile-layout": "./src/lib/tile-layout.ts",
     "./lib/severity": "./src/lib/severity.ts",
+    "./lib/time-window": "./src/lib/time-window.ts",
+    "./lib/time-ticks": "./src/lib/time-ticks.ts",
+    "./lib/time-format": "./src/lib/time-format.ts",
+    "./lib/latest-per-frame": "./src/lib/latest-per-frame.ts",
+    "./lib/token-color": "./src/lib/token-color.ts",
+    "./lib/toast-tones": "./src/lib/toast-tones.ts",
+    "./lib/sonner": {
+      "react-native": "./src/lib/sonner.ts",
+      "browser": "./src/lib/sonner.web.ts",
+      "default": "./src/lib/sonner.web.ts"
+    },
     "./badge": "./src/badge.tsx",
     "./card": "./src/card.tsx",
     "./tag": "./src/tag.tsx",
     "./status-label": "./src/status-label.tsx",
     "./empty-state": "./src/empty-state.tsx",
-    "./tile-frame": "./src/tile-frame.tsx",
-    "./tile-header": "./src/tile-header.tsx",
+    "./tile": "./src/tile.tsx",
     "./info-row": "./src/info-row.tsx",
     "./field": "./src/field.tsx",
+    "./field-toolbar": {
+      "react-native": "./src/field-toolbar.native.tsx",
+      "browser": "./src/field-toolbar.web.tsx"
+    },
+    "./switch-field": "./src/switch-field.tsx",
     "./hold-fill": {
       "react-native": "./src/hold-fill.native.tsx",
       "browser": "./src/hold-fill.web.tsx"
@@ -49,6 +67,11 @@
       "browser": "./src/press-outside.web.tsx"
     },
     "./progress": "./src/progress.tsx",
+    "./scroll-area": {
+      "react-native": "./src/scroll-area/scroll-area.native.tsx",
+      "browser": "./src/scroll-area/scroll-area.web.tsx",
+      "default": "./src/scroll-area/scroll-area.web.tsx"
+    },
     "./picker": "./src/picker/picker.tsx",
     "./radio-group": "./src/radio-group.tsx",
     "./tabs": "./src/tabs/tabs.tsx",
@@ -59,7 +82,9 @@
     "./command-palette/use-keyed-list-nav": "./src/command-palette/use-keyed-list-nav.ts",
     "./command-palette/list-detail-drawer": "./src/command-palette/list-detail-drawer.tsx",
     "./command-palette/highlight-text": "./src/command-palette/highlight-text.tsx",
+    "./command-palette/palette-footer": "./src/command-palette/palette-footer.tsx",
     "./command-palette/palette-row": "./src/command-palette/palette-row.tsx",
+    "./layout/constants": "./src/layout/constants.ts",
     "./layout/types": "./src/layout/types.ts",
     "./layout/tree-utils": "./src/layout/tree-utils.ts",
     "./layout/contexts": "./src/layout/contexts.ts",
@@ -76,6 +101,7 @@
     "./scroll-shadow": "./src/scroll-shadow.tsx",
     "./radial-menu": "./src/radial-menu/radial-menu.tsx",
     "./radial-menu/types": "./src/radial-menu/types.ts",
+    "./time-track": "./src/time-track/time-track.tsx",
     "./storybook/*": "./src/storybook/*.ts"
   },
   "scripts": {
@@ -97,15 +123,12 @@
   "devDependencies": {
     "@hydris/eslint-config": "workspace:*",
     "@hydris/typescript-config": "workspace:*",
+    "@shopify/react-native-skia": "2.6.2",
     "@storybook/react-native-web-vite": "^10.6.1",
-    "@testing-library/react-native": "^14.0.0",
-    "@types/jest": "^30.0.0",
     "@types/react": "catalog:",
     "babel-preset-expo": "catalog:",
     "eslint": "catalog:",
     "expo": "catalog:",
-    "jest": "^30.3.0",
-    "jest-expo": "catalog:",
     "nativewind": "catalog:",
     "react": "catalog:",
     "react-dom": "catalog:",
@@ -115,6 +138,7 @@
     "vitest": "^3.2.4"
   },
   "peerDependencies": {
+    "@shopify/react-native-skia": "*",
     "expo-audio": "*",
     "expo-image": "*",
     "expo-linear-gradient": "*",
@@ -122,6 +146,7 @@
     "react": "*",
     "react-native": "*",
     "react-native-gesture-handler": "*",
+    "react-native-keyboard-controller": "*",
     "react-native-reanimated": "*",
     "react-native-svg": "*",
     "react-native-video": "*",
@@ -135,8 +160,5 @@
     "react-native-web": {
       "optional": true
     }
-  },
-  "jest": {
-    "preset": "jest-expo"
   }
 }

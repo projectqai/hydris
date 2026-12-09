@@ -15,14 +15,19 @@ import (
 	"time"
 
 	"github.com/projectqai/hydris/builtin/plugins"
+	"github.com/projectqai/hydris/engine/meta"
 	"github.com/projectqai/hydris/pkg/version"
 	pb "github.com/projectqai/proto/go"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // This file owns the node's stable identity: the hardware-derived node ID, the
 // node device entity, and the long-lived TLS keypair used to serve HTTPS and to
 // present a client certificate for federation.
+
+// nodeSymbol is the map symbol of the node entity.
+const nodeSymbol = "SFGPUCI--------"
 
 // HostnameOverride replaces os.Hostname() as the node's reported hostname.
 // Android always returns "localhost", so Kotlin sets the device name instead.
@@ -56,14 +61,35 @@ func (s *WorldServer) StampNodeTLSFingerprint() {
 	}
 	s.l.Lock()
 	defer s.l.Unlock()
-	if s.nodeEntity == nil || s.nodeEntity.Device == nil || s.nodeEntity.Device.Node == nil {
+	s.updateNodeDeviceLocked(func(node *pb.NodeDevice) bool {
+		if node.GetMtlsIdentity() == fp {
+			return false
+		}
+		node.MtlsIdentity = &fp
+		return true
+	})
+}
+
+// updateNodeDeviceLocked changes the node's NodeDevice on a copy of the node
+// in head and swaps it in. Pushes onto the node, such as its position, replace
+// the entity in head, so s.nodeEntity may no longer be the current one.
+// change reports whether it changed anything. Caller holds s.l.
+func (s *WorldServer) updateNodeDeviceLocked(change func(*pb.NodeDevice) bool) {
+	if s.nodeEntity == nil {
 		return
 	}
-	if s.nodeEntity.Device.Node.GetMtlsIdentity() == fp {
+	id := s.nodeEntity.Id
+	es, ok := s.head[id]
+	if !ok || es.entity.GetDevice().GetNode() == nil {
 		return
 	}
-	s.nodeEntity.Device.Node.MtlsIdentity = &fp
-	s.bus.Dirty(context.Background(), s.nodeEntity.Id, s.nodeEntity, pb.EntityChange_EntityChangeUpdated)
+	updated := proto.Clone(es.entity).(*pb.Entity)
+	if !change(updated.Device.Node) {
+		return
+	}
+	es.entity = updated
+	s.headView[id] = updated
+	s.bus.Dirty(context.Background(), id, updated, pb.EntityChange_EntityChangeUpdated)
 }
 
 // hardwareNodeID derives a stable node identifier from hardware characteristics.
@@ -117,6 +143,7 @@ func (s *WorldServer) InitNodeIdentity() {
 			s.nodeID = strings.TrimPrefix(e.Id, "node.")
 			s.nodeEntity = e
 			s.fillNodeDeviceInfo(e.Device.Node)
+			s.keepNodeEntity(es)
 			if s.chatTransformer != nil {
 				s.chatTransformer.SetNodeEntityID(s.nodeEntity.Id)
 			}
@@ -141,7 +168,7 @@ func (s *WorldServer) InitNodeIdentity() {
 	s.nodeEntity = &pb.Entity{
 		Id:     nodeEntityID,
 		Label:  &hostname,
-		Symbol: &pb.SymbolComponent{MilStd2525C: "SFGPUCI--------"},
+		Symbol: &pb.SymbolComponent{MilStd2525C: nodeSymbol},
 		Device: &pb.DeviceComponent{
 			Category: proto.String("Network"),
 			State:    pb.DeviceState_DeviceStateActive,
@@ -151,9 +178,13 @@ func (s *WorldServer) InitNodeIdentity() {
 			Node:   &s.nodeID,
 			Origin: &nodeEntityID,
 		},
+		Lifetime: &pb.Lifetime{From: timestamppb.Now()},
 	}
+	s.nodeEntity.Lifetime.Fresh = s.nodeEntity.Lifetime.From
 
-	s.setEntity(s.nodeEntity.Id, s.nodeEntity, nil)
+	// Every component needs its lifetime recorded: the first push onto the node
+	// would otherwise take them for generated ones, which are not persisted.
+	s.initEntityFrom(s.nodeEntity, meta.Component{})
 	s.bus.Dirty(context.Background(), s.nodeEntity.Id, s.nodeEntity, pb.EntityChange_EntityChangeUpdated)
 
 	slog.Info("created new node identity", "nodeID", s.nodeID, "entityID", s.nodeEntity.Id)
@@ -163,6 +194,27 @@ func (s *WorldServer) InitNodeIdentity() {
 	}
 
 	s.checkForUpdate()
+}
+
+// keepNodeEntity repairs a node loaded from the world file: its device and
+// symbol are permanent, so that the node outlives expiring components pushed
+// onto it, such as its position, and stays an asset. An entity goes when all
+// its components with a lifetime have lapsed. Caller holds s.l.
+func (s *WorldServer) keepNodeEntity(es *entityState) {
+	if es.entity.Symbol == nil {
+		es.entity.Symbol = &pb.SymbolComponent{MilStd2525C: nodeSymbol}
+	}
+	if es.lifetimes == nil {
+		es.lifetimes = make(map[int32]meta.Component)
+	}
+	now := time.Now()
+	for _, component := range []pb.EntityComponent{pb.EntityComponent_EntityComponentDevice, pb.EntityComponent_EntityComponentSymbol} {
+		protoNum := int32(component)
+		if cm, ok := es.lifetimes[protoNum]; ok && !cm.NoLifetime && !cm.Generated && cm.Until.IsZero() {
+			continue
+		}
+		es.lifetimes[protoNum] = meta.Component{Fresh: now, WrittenAt: now}
+	}
 }
 
 // SetNodeID overrides the node identity. Used in tests to simulate distinct
@@ -217,10 +269,10 @@ func (s *WorldServer) checkForUpdate() {
 		}
 		if version.IsNewerVersion(idx.HydrisVersion) {
 			s.l.Lock()
-			if s.nodeEntity != nil && s.nodeEntity.Device != nil && s.nodeEntity.Device.Node != nil {
-				s.nodeEntity.Device.Node.HydrisUpdateAvailable = &idx.HydrisVersion
-				s.bus.Dirty(context.Background(), s.nodeEntity.Id, s.nodeEntity, pb.EntityChange_EntityChangeUpdated)
-			}
+			s.updateNodeDeviceLocked(func(node *pb.NodeDevice) bool {
+				node.HydrisUpdateAvailable = &idx.HydrisVersion
+				return true
+			})
 			s.l.Unlock()
 			slog.Info("hydris update available", "current", version.Version, "latest", idx.HydrisVersion)
 		}

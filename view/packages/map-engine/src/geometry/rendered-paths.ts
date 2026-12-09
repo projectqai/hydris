@@ -1,5 +1,5 @@
 import { isCentreAndRadius, moveEditPoint } from "../geometry/path-geometry";
-import type { EditKind, EntityData, GeoPosition, PathPoint } from "../types";
+import type { EditKind, EntityLookup, GeoPosition, PathPoint } from "../types";
 import { geodesicDistance } from "../utils/geodesy";
 
 // Anything the map draws as points joined by lines: a range and bearing, a
@@ -11,8 +11,8 @@ export type MapPath = {
   // set only on a path already pushed, whose entity has not streamed back yet
   savedAs?: string;
   rings?: number;
-  // authoritative once a centre-and-radius shape has been placed or read;
-  // absent while its edge handle defines a new radius
+  // authoritative once a centre-and-radius shape has been placed or read, and absent while its edge
+  // handle defines a new radius
   radiusM?: number;
 };
 
@@ -105,10 +105,7 @@ export function vertexMatches(
 
 // the entity map arrives on a throttled bridge, so a drag preview has to outlive
 // the push. landed means the stored vertex agrees with what was sent
-export function hasDragLanded(
-  entities: ReadonlyMap<string, EntityData>,
-  override: DragOverride | null,
-): boolean {
+export function hasDragLanded(entities: EntityLookup, override: DragOverride | null): boolean {
   if (!override) return false;
   return vertexMatches(
     entities.get(override.pathId)?.pathPoints?.[override.sourceIndex],
@@ -138,7 +135,7 @@ export function collectRenderedPaths({
   editingId,
   dragOverride,
 }: {
-  entities: ReadonlyMap<string, EntityData>;
+  entities: EntityLookup;
   local: readonly MapPath[];
   editingId: string | null;
   dragOverride: DragOverride | null;
@@ -172,7 +169,7 @@ export function collectRenderedPaths({
 }
 
 export function livePositions(
-  entities: ReadonlyMap<string, EntityData>,
+  entities: EntityLookup,
   points: readonly PathPoint[],
 ): ReadonlyMap<string, GeoPosition> {
   const positions = new Map<string, GeoPosition>();

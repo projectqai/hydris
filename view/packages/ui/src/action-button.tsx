@@ -1,5 +1,3 @@
-"use no memo";
-
 import { useState } from "react";
 import { Pressable, View } from "react-native";
 

@@ -3,6 +3,7 @@ import type { Meta, StoryObj } from "@storybook/react-native-web-vite";
 import { View } from "react-native";
 import { expect, fn, userEvent, waitFor, within } from "storybook/test";
 
+import { coreProviders, screenEscape } from "../../../../storybook/providers";
 import { LayoutMenu } from "./layout-menu";
 
 function trigger(canvas: Canvas) {
@@ -33,6 +34,8 @@ const meta = {
         <Story />
       </View>
     ),
+    screenEscape(),
+    coreProviders(),
   ],
 } satisfies Meta<typeof LayoutMenu>;
 
@@ -69,7 +72,7 @@ export const Open: Story = {
     await expect(canvas.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
       "InspectF1",
       "WatchF2",
-      "OverviewF3",
+      "ReviewF3",
       "SurveyF4",
     ]);
   },
@@ -79,9 +82,9 @@ export const SelectsPreset: Story = {
   play: async ({ args, canvas }) => {
     await open(canvas);
 
-    await userEvent.click(canvas.getByRole("menuitem", { name: /Overview/ }));
+    await userEvent.click(canvas.getByRole("menuitem", { name: /Review/ }));
     await expect(args.onSelect).toHaveBeenCalledOnce();
-    await expect(args.onSelect).toHaveBeenCalledWith("overview");
+    await expect(args.onSelect).toHaveBeenCalledWith("review");
     await waitFor(() => expect(canvas.queryByRole("menu")).toBeNull());
   },
 };

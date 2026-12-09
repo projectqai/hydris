@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"math"
 	"strings"
 )
 
@@ -304,21 +303,4 @@ func decodeDeviceInfo(p []byte) *crsfDeviceInfo {
 		ParamCount:   rest[10],
 		ParamVersion: rest[11],
 	}
-}
-
-// eulerToQuaternion converts roll, pitch, yaw (radians) to a quaternion.
-// Uses ZYX (yaw-pitch-roll) convention.
-func eulerToQuaternion(roll, pitch, yaw float64) (x, y, z, w float64) {
-	cr := math.Cos(roll / 2)
-	sr := math.Sin(roll / 2)
-	cp := math.Cos(pitch / 2)
-	sp := math.Sin(pitch / 2)
-	cy := math.Cos(yaw / 2)
-	sy := math.Sin(yaw / 2)
-
-	w = cr*cp*cy + sr*sp*sy
-	x = sr*cp*cy - cr*sp*sy
-	y = cr*sp*cy + sr*cp*sy
-	z = cr*cp*sy - sr*sp*cy
-	return
 }

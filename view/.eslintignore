@@ -20,7 +20,7 @@ bun.lock
 # Generated files
 *.generated.*
 generated
-packages/map-engine/src/layers/cluster-worker-code.ts
+packages/map-engine/src/engine/cluster-worker-code.ts
 
 # Coverage
 coverage

@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"google.golang.org/protobuf/types/known/structpb"
 	"strings"
 	"testing"
 	"time"
@@ -42,7 +43,7 @@ func TestMergeEntityComponents(t *testing.T) {
 		Lifetime: &pb.Lifetime{From: timestamppb.New(time.Date(2025, 1, 2, 0, 0, 0, 0, time.UTC))},
 	}
 
-	merged, accepted, _ := w.mergeEntityComponents("e1", w.head["e1"], src, meta.Component{Builtin: "test"})
+	merged, accepted, _ := mergeEntityComponents("e1", w.head["e1"], src, meta.Component{Builtin: "test"})
 	if !accepted {
 		t.Fatal("expected merge to accept components")
 	}
@@ -77,7 +78,7 @@ func TestMergeEntityComponents_EmptySrc(t *testing.T) {
 		Lifetime: &pb.Lifetime{From: timestamppb.New(time.Date(2025, 1, 2, 0, 0, 0, 0, time.UTC))},
 	}
 
-	_, accepted, _ := w.mergeEntityComponents("e1", w.head["e1"], src, meta.Component{Builtin: "test"})
+	_, accepted, _ := mergeEntityComponents("e1", w.head["e1"], src, meta.Component{Builtin: "test"})
 	if accepted {
 		t.Error("merge with no components should not accept anything")
 	}
@@ -466,6 +467,33 @@ func TestPush_RejectsForeignNodeFromNonFederation(t *testing.T) {
 	}
 }
 
+// An entity names its own blob or none: a push that names another entity's
+// blob is refused, and none of it applies.
+func TestPush_RejectsForeignArtifactID(t *testing.T) {
+	w := testWorld(map[string]*pb.Entity{})
+	ctx := context.Background()
+	foreign := &pb.Entity{Id: "evil", Artifact: &pb.ArtifactComponent{Id: "my.plugin"}} //nolint:staticcheck // SA1019
+	for name, req := range map[string]*pb.EntityChangeRequest{
+		"change":      {Changes: []*pb.Entity{{Id: "ok"}, foreign}},
+		"replacement": {Changes: []*pb.Entity{{Id: "ok"}}, Replacements: []*pb.Entity{foreign}},
+	} {
+		if _, err := w.Push(ctx, peerRequest(req)); connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Errorf("%s: expected CodeInvalidArgument, got %v", name, err)
+		}
+		if w.GetHead("ok") != nil {
+			t.Errorf("%s: a refused push applied in part", name)
+		}
+	}
+	for _, e := range []*pb.Entity{
+		{Id: "own", Artifact: &pb.ArtifactComponent{Id: "own"}}, //nolint:staticcheck // SA1019
+		{Id: "none", Artifact: &pb.ArtifactComponent{ContentType: "image/png"}},
+	} {
+		if _, err := w.Push(ctx, peerRequest(&pb.EntityChangeRequest{Changes: []*pb.Entity{e}})); err != nil {
+			t.Errorf("%s: %v", e.Id, err)
+		}
+	}
+}
+
 func TestExpireEntity(t *testing.T) {
 	w := testWorld(map[string]*pb.Entity{
 		"e1": {Id: "e1", Label: ptr("alive")},
@@ -483,6 +511,66 @@ func TestExpireEntity(t *testing.T) {
 	}
 	if e.Lifetime.Until.AsTime().After(time.Now().Add(time.Second)) {
 		t.Error("Until should be approximately now")
+	}
+}
+
+func TestExpireEntity_Filter(t *testing.T) {
+	w := testWorld(map[string]*pb.Entity{
+		"d1": {Id: "d1", Detection: &pb.DetectionComponent{}},
+		"d2": {Id: "d2", Detection: &pb.DetectionComponent{}},
+		"t1": {Id: "t1", Track: &pb.TrackComponent{}},
+		"x":  {Id: "x", Label: ptr("keep")},
+	})
+
+	ctx := context.Background()
+	resp, err := w.ExpireEntity(ctx, peerRequest(&pb.ExpireEntityRequest{
+		Filter: &pb.EntityFilter{Or: []*pb.EntityFilter{
+			{Component: []uint32{uint32(pb.EntityComponent_EntityComponentDetection)}},
+			{Component: []uint32{uint32(pb.EntityComponent_EntityComponentTrack)}},
+		}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Msg.Expired != 3 {
+		t.Errorf("expired = %d, want 3", resp.Msg.Expired)
+	}
+	for _, id := range []string{"d1", "d2", "t1"} {
+		if e := w.GetHead(id); e.Lifetime == nil || e.Lifetime.Until == nil {
+			t.Errorf("%s should be expired", id)
+		}
+	}
+	if e := w.GetHead("x"); e.Lifetime != nil && e.Lifetime.Until != nil {
+		t.Error("x should not be expired")
+	}
+
+	// already hard-expired entities are not counted again
+	resp, err = w.ExpireEntity(ctx, peerRequest(&pb.ExpireEntityRequest{
+		Filter: &pb.EntityFilter{Component: []uint32{uint32(pb.EntityComponent_EntityComponentDetection)}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Msg.Expired != 0 {
+		t.Errorf("second expire = %d, want 0", resp.Msg.Expired)
+	}
+}
+
+func TestExpireEntity_InvalidArgument(t *testing.T) {
+	w := testWorld(map[string]*pb.Entity{"e1": {Id: "e1"}})
+	ctx := context.Background()
+	for name, req := range map[string]*pb.ExpireEntityRequest{
+		"empty":        {},
+		"empty filter": {Filter: &pb.EntityFilter{}},
+		"both":         {Id: "e1", Filter: &pb.EntityFilter{Id: ptr("e1")}},
+	} {
+		_, err := w.ExpireEntity(ctx, peerRequest(req))
+		if connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Errorf("%s: expected CodeInvalidArgument, got %v", name, err)
+		}
+	}
+	if e := w.GetHead("e1"); e.Lifetime != nil && e.Lifetime.Until != nil {
+		t.Error("e1 should not be expired")
 	}
 }
 
@@ -838,5 +926,27 @@ func TestMergeLifetime_NoLifetimeFirstPushDoesNotMakePermanent(t *testing.T) {
 	}
 	if !e.Lifetime.Until.AsTime().Equal(until) {
 		t.Errorf("Until should be %v, got %v", until, e.Lifetime.Until.AsTime())
+	}
+}
+
+// TestHardReset_TurnsExperimentalOff: a hard reset brings experimental.service
+// back from defaults.yaml with the mode off.
+func TestHardReset_TurnsExperimentalOff(t *testing.T) {
+	initBuiltins(t)
+	on, _ := structpb.NewStruct(map[string]any{"enabled": true})
+	w := testWorld(map[string]*pb.Entity{
+		builtin.ExperimentalEntity: {Id: builtin.ExperimentalEntity, Config: &pb.ConfigurationComponent{Value: on}},
+	})
+
+	if _, err := w.HardReset(context.Background(), peerRequest(&pb.HardResetRequest{})); err != nil {
+		t.Fatal(err)
+	}
+
+	e := w.GetHead(builtin.ExperimentalEntity)
+	if e == nil {
+		t.Fatal("experimental.service missing after reset")
+	}
+	if v, ok := e.GetConfig().GetValue().GetFields()["enabled"]; !ok || v.GetBoolValue() {
+		t.Errorf("mode after reset: %v, want enabled: false", e.GetConfig().GetValue())
 	}
 }

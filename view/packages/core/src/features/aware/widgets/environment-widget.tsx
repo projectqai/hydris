@@ -1,7 +1,8 @@
-import { TileFrame } from "@hydris/ui/tile-frame";
+import { Tile, TileContent } from "@hydris/ui/tile";
 import { MetricKind } from "@projectqai/proto/metrics";
 import { Leaf } from "lucide-react-native";
 
+import { RecordedFooter } from "../components/recorded-footer";
 import { MetricTile, type MetricTileConfig } from "./metric-tile";
 
 export const ENVIRONMENT_CONFIG: MetricTileConfig = {
@@ -20,8 +21,11 @@ export const ENVIRONMENT_CONFIG: MetricTileConfig = {
 
 export function EnvironmentWidget() {
   return (
-    <TileFrame>
-      <MetricTile config={ENVIRONMENT_CONFIG} />
-    </TileFrame>
+    <Tile>
+      <TileContent>
+        <MetricTile config={ENVIRONMENT_CONFIG} />
+      </TileContent>
+      <RecordedFooter />
+    </Tile>
   );
 }

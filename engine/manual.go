@@ -3,26 +3,29 @@ package engine
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"sync"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/projectqai/hydris/engine/behavior"
 	pb "github.com/projectqai/proto/go"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// Manual control frames are commands, not state. They are stored on the entity
-// like any component, but with a lifetime of a fraction of a second that the
-// node sets itself, so a dead operator's last command lapses instead of lingering
-// and a sender's clock doesn't matter. The frame is pushed as a stub of its own,
-// so that lifetime never applies to anything else in the same push.
+// Manual control frames are commands, not state: samples of
+// target_manual_control. Arbitration between operators runs on them as
+// they are written (manual.admit), and the node gives each its own receive
+// time and a lifetime (Lifetime.until) of a fraction of a second, so a dead
+// operator's last command lapses instead of lingering and a sender's clock
+// doesn't matter. Frames do not reach head: the vehicle's controller and
+// federation read them through sessions.
 
 const (
 	// how long a silent holder keeps others out. Longer than a driver's
 	// link-loss timeout, so the vehicle fails safe before anyone can take over.
 	manualHoldTimeout = time.Second
-	// how long a frame stays on the entity
+	// how long a frame lives
 	manualFrameTTL = 500 * time.Millisecond
 )
 
@@ -37,65 +40,86 @@ type manualHolders struct {
 	by map[string]manualHolder
 }
 
-// stampManualFrames checks the control frames in a push, arbitrates between
-// operators, and gives each frame its receive time and lifetime. An error
-// rejects the whole push.
-func (s *WorldServer) stampManualFrames(ctx context.Context, msg *pb.EntityChangeRequest) error {
-	var frames []*pb.Entity
-	kept := msg.Changes[:0]
-	for _, e := range msg.Changes {
-		tmc := e.TargetManualControl
-		if tmc == nil {
-			kept = append(kept, e)
-			continue
-		}
-		s.l.RLock()
-		es := s.head[e.Id]
-		found := es != nil
-		drivable := found && es.entity.ManualControl != nil
-		s.l.RUnlock()
-
-		switch {
-		case !found:
-			return connect.NewError(connect.CodeNotFound, fmt.Errorf("entity %s not found", e.Id))
-		case !drivable:
-			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("entity %s cannot be driven", e.Id))
-		}
-		accepted, err := s.manual.admit(ctx, e.Id, tmc)
-		if err != nil {
-			return err
-		}
-		e.TargetManualControl = nil
-		if hasOtherComponents(e) {
-			kept = append(kept, e)
-		}
-		if !accepted {
-			continue
-		}
-		now := time.Now()
-		frames = append(frames, &pb.Entity{
-			Id: e.Id,
-			TargetManualControl: &pb.TargetManualControlComponent{
-				Input: tmc.Input, Session: tmc.Session, At: timestamppb.New(now),
-			},
-			Lifetime: &pb.Lifetime{From: timestamppb.New(now), Until: timestamppb.New(now.Add(manualFrameTTL))},
-		})
-	}
-	msg.Changes = append(kept, frames...)
-	return nil
+// sbSample is a sample split off a written entity: the entity carrying one
+// sampled component n.
+type sbSample struct {
+	e *pb.Entity
+	n int32
 }
 
-func hasOtherComponents(e *pb.Entity) bool {
-	v := reflect.ValueOf(e).Elem()
-	for protoNum, fieldIdx := range protoNumToFieldIdx {
-		if protoNum == lifetimeProtoNum {
+// splitSamples takes the samples off each entity of list: one entity per
+// sampled component, with the entity's id and a copy of its lifetime.
+// out[i] is nil for an entity that carried none. Manual control frames are
+// arbitrated here: one not admitted is dropped, and an error rejects the
+// whole write.
+func (s *WorldServer) splitSamples(ctx context.Context, list []*pb.Entity) ([][]sbSample, error) {
+	out := make([][]sbSample, len(list))
+	actor := actorFromContext(ctx)
+	for i, e := range list {
+		var found []sbSample
+		m := e.ProtoReflect()
+		for _, fd := range componentFields(e) {
+			n := int32(fd.Number())
+			if !behavior.IsSampled(n) {
+				continue
+			}
+			v := valueOf(e, fd)
+			m.Clear(fd)
+			if actor != "" {
+				v.Controller = &pb.Controller{Origin: proto.String(actor)}
+			}
+			found = append(found, sbSample{e: v, n: n})
+		}
+		if found == nil {
 			continue
 		}
-		if f := v.Field(fieldIdx); f.Kind() == reflect.Pointer && !f.IsNil() {
-			return true
+		if !isURLSafeID(e.Id) {
+			return nil, connect.NewError(connect.CodeInvalidArgument,
+				fmt.Errorf("entity id %q must be url safe and at most 250 bytes", e.Id))
+		}
+		out[i] = []sbSample{}
+		for _, sm := range found {
+			if sm.n == manualFrameProtoNum {
+				ok, err := s.admitManual(ctx, sm.e)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					continue
+				}
+			}
+			out[i] = append(out[i], sm)
 		}
 	}
-	return false
+	return out, nil
+}
+
+// admitManual checks a manual control frame, arbitrates between operators,
+// and gives an admitted frame its receive time and lifetime.
+func (s *WorldServer) admitManual(ctx context.Context, e *pb.Entity) (bool, error) {
+	s.l.RLock()
+	es := s.head[e.Id]
+	found := es != nil
+	drivable := found && es.entity.ManualControl != nil
+	s.l.RUnlock()
+	switch {
+	case !found:
+		return false, connect.NewError(connect.CodeNotFound, fmt.Errorf("entity %s not found", e.Id))
+	case !drivable:
+		return false, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("entity %s cannot be driven", e.Id))
+	}
+	tmc := e.TargetManualControl
+	accepted, err := s.manual.admit(ctx, e.Id, tmc)
+	if err != nil || !accepted {
+		return false, err
+	}
+	now := time.Now()
+	e.TargetManualControl = &pb.TargetManualControlComponent{Input: tmc.Input, Session: tmc.Session, At: timestamppb.New(now)}
+	// a frame keeps the fresh it has (one relayed by federation is the
+	// same sample on every node), else the hub stamps it
+	fresh := e.GetLifetime().GetFresh()
+	e.Lifetime = &pb.Lifetime{From: timestamppb.New(now), Fresh: fresh, Until: timestamppb.New(now.Add(manualFrameTTL))}
+	return true, nil
 }
 
 // admit decides whether a frame goes through: the first session to send holds

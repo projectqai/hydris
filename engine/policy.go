@@ -15,6 +15,7 @@ import (
 	"github.com/google/cel-go/cel"
 	"github.com/google/cel-go/common/types"
 	"github.com/google/cel-go/common/types/ref"
+	"github.com/projectqai/hydris/engine/history"
 	"github.com/projectqai/hydris/pkg/tracing"
 	pb "github.com/projectqai/proto/go"
 	"github.com/projectqai/proto/go/_goconnect"
@@ -77,6 +78,9 @@ func newCELEnv(world *WorldServer) (*cel.Env, error) {
 		cel.Variable("is", cel.MapType(cel.StringType, cel.BoolType)),
 		cel.Variable("method", cel.StringType),
 		cel.Variable("path", cel.StringType),
+		// the component of a stream a request is about (its field name, e.g.
+		// "video_frame"), "" otherwise
+		cel.Variable("component", cel.StringType),
 		cel.Variable("change", cel.ObjectType("world.Entity")),
 		cel.Function("head",
 			cel.Overload("head_string",
@@ -182,6 +186,8 @@ func (pe *PolicyEvaluator) Rebuild() {
 	pe.authnRules = authnRules
 	pe.anchors = anchors
 	pe.mu.Unlock()
+
+	pe.world.recheckStreams()
 
 	if len(rules) > 0 {
 		slog.Info("policy rebuilt", "rules", len(rules), "authn", len(authnRules), "anchors", len(anchors.ids))
@@ -438,8 +444,9 @@ func (i *policyInterceptor) WrapStreamingClient(next connect.StreamingClientFunc
 	return next
 }
 
-// WrapStreamingHandler authenticates the stream and, for uploads, authorizes the
-// target entity on the first received message (before any blob is stored).
+// WrapStreamingHandler authenticates the stream and authorizes it on the first
+// received message: uploads and downloads by their target entity (before any
+// blob is stored), everything else as check does a unary request.
 func (i *policyInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
 	if i.pe == nil {
 		return next
@@ -479,8 +486,11 @@ func (c *policyStreamConn) Receive(m any) error {
 			entityID, _, _ := strings.Cut(idRef, "/")
 			return c.pe.checkArtifactStream(c.ctx, c.Spec().Procedure, c.Peer().Addr, entityID, false)
 		}
+		return nil
 	}
-	return nil
+	// every other stream is authorized on its first message as a unary
+	// call of it would be: WatchEntities and the like
+	return c.pe.checkMsg(c.ctx, c.Spec().Procedure, c.Peer().Addr, m)
 }
 
 // checkArtifactStream authorizes a streaming artifact transfer for entityID
@@ -511,6 +521,89 @@ func (pe *PolicyEvaluator) checkArtifactStream(ctx context.Context, proc, peerAd
 	activation := buildGRPCActivation(ec, f, &pb.Entity{Id: entityID})
 	v := pe.evalChain(rules, activation, 0)
 	return verdictToError(v, proc, ec.peer)
+}
+
+// streamCtx is who calls a stream RPC, for checkStreamAs.
+func (pe *PolicyEvaluator) streamCtx(ctx context.Context, peerAddr string) evalCtx {
+	isBuiltin, _ := ctx.Value(builtinConnKey).(bool)
+	builtinName, _ := ctx.Value(builtinNameKey).(string)
+	federationNode, _ := ctx.Value(federationNodeKey).(string)
+	peer := parsePeer(peerAddr)
+	ec := pe.evalCtxFor(peer, peer.local, isBuiltin, builtinName, federationNode, actorFromContext(ctx))
+	ec.claimedActors, _ = ctx.Value(claimedActorsKey).([]string)
+	return ec
+}
+
+// scopeChange is what a rule sees as change for a stream scope: the
+// entity's id and the component, set but empty, so that a rule testing
+// has(change.<component>) applies to streams of it as to pushes.
+func scopeChange(entityID, component string) *pb.Entity {
+	change := &pb.Entity{Id: entityID}
+	m := change.ProtoReflect()
+	if fd := m.Descriptor().Fields().ByName(protoreflect.Name(component)); fd != nil &&
+		fd.Message() != nil && !fd.IsList() && !fd.IsMap() {
+		m.Mutable(fd)
+	}
+	return change
+}
+
+// checkStreamAs authorizes reading or writing one component of an entity
+// through a stream, as ec. The rules see is.stream with is.read or
+// is.write, the entity with that component (scopeChange) as change, and
+// the component's field name as component.
+func (pe *PolicyEvaluator) checkStreamAs(ec evalCtx, proc, entityID, component string, write bool) error {
+	pe.mu.RLock()
+	rules := pe.rules
+	pe.mu.RUnlock()
+	if len(rules) == 0 {
+		return nil
+	}
+	f := newIsFlags()
+	f["grpc"] = true
+	f["stream"] = true
+	if write {
+		f["write"] = true
+	} else {
+		f["read"] = true
+	}
+	activation := buildGRPCActivation(ec, f, scopeChange(entityID, component))
+	activation["component"] = component
+	if pe.evalChain(rules, activation, 0) == verdictDeny {
+		slog.Warn("policy denied", "source", ec.peer.address, "actor", ec.actor, "procedure", proc, "entity", entityID, "component", component)
+		return connect.NewError(connect.CodePermissionDenied,
+			fmt.Errorf("policy denied %s on entity %s component %s", proc, entityID, component))
+	}
+	return nil
+}
+
+// CheckStreamRead applies the stream read rule (checkStreamAs) to the
+// caller of a Connect handler: ctx and peerAddr are its request's. For
+// services that read streams on a caller's behalf, like the media
+// service's GrabFrame and the history's ReadStream.
+func (pe *PolicyEvaluator) CheckStreamRead(ctx context.Context, proc, peerAddr, entityID string, component pb.EntityComponent) error {
+	if pe == nil {
+		return nil
+	}
+	return pe.checkStreamAs(pe.streamCtx(ctx, peerAddr), proc, entityID, history.ComponentName(int32(component)), false)
+}
+
+// StreamReadAuthorizer resolves who opened a media session and returns what
+// checks each of its subscriptions: the same stream read rule
+// (checkStreamAs), as that identity.
+func (pe *PolicyEvaluator) StreamReadAuthorizer(r *http.Request) (func(ctx context.Context, entityID string, component pb.EntityComponent) error, error) {
+	if pe == nil {
+		return nil, nil
+	}
+	peer := parsePeer(r.RemoteAddr)
+	pc, _ := r.Context().Value(peerEntityKey).(*peerConn)
+	actor, err := pe.resolveActor(pc, peer, false)
+	if err != nil {
+		return nil, err
+	}
+	return func(_ context.Context, entityID string, component pb.EntityComponent) error {
+		ec := pe.evalCtxFor(peer, peer.local, false, "", "", actor)
+		return pe.checkStreamAs(ec, "media session", entityID, history.ComponentName(int32(component)), false)
+	}, nil
 }
 
 // AllowMedia reports whether a media client from remoteAddr may access camera
@@ -571,10 +664,10 @@ func (pe *PolicyEvaluator) Middleware(next http.Handler) http.Handler {
 		}
 		ec := pe.evalCtxFor(peer, peer.local, false, "", "", actor)
 		activation := buildHTTPActivation(ec, r.Method, r.URL.Path)
-		// WHEP negotiates over POST but only consumes a stream, so gate it on
-		// the read entitlement rather than cop_write. Other media routes (e.g.
-		// /media/webcam/) keep method-based semantics: a POST there is a write.
-		if strings.HasPrefix(r.URL.Path, "/media/whep/") {
+		// A media session negotiates over POST but only consumes streams, so
+		// gate it on the read entitlement rather than cop_write; each
+		// subscription is checked on its own (StreamReadAuthorizer).
+		if r.URL.Path == "/media/session" {
 			if f, ok := activation["is"].(map[string]bool); ok {
 				f["read"] = true
 				f["write"] = false
@@ -650,6 +743,12 @@ func (pe *PolicyEvaluator) evalCtxFor(peer peerContext, local, builtin bool, bui
 }
 
 func (pe *PolicyEvaluator) check(ctx context.Context, req connect.AnyRequest) error {
+	return pe.checkMsg(ctx, req.Spec().Procedure, req.Peer().Addr, req.Any())
+}
+
+// checkMsg authorizes one request message of proc, unary or the first of a
+// stream.
+func (pe *PolicyEvaluator) checkMsg(ctx context.Context, proc, peerAddr string, msg any) error {
 	pe.mu.RLock()
 	rules := pe.rules
 	pe.mu.RUnlock()
@@ -658,27 +757,57 @@ func (pe *PolicyEvaluator) check(ctx context.Context, req connect.AnyRequest) er
 		return nil
 	}
 
-	peerInfo := parsePeer(req.Peer().Addr)
+	peerInfo := parsePeer(peerAddr)
 	isBuiltin, _ := ctx.Value(builtinConnKey).(bool)
 	builtinName, _ := ctx.Value(builtinNameKey).(string)
 	federationNode, _ := ctx.Value(federationNodeKey).(string)
 	ec := pe.evalCtxFor(peerInfo, peerInfo.local, isBuiltin, builtinName, federationNode, actorFromContext(ctx))
 	ec.claimedActors, _ = ctx.Value(claimedActorsKey).([]string)
 
-	proc := req.Spec().Procedure
-
-	switch m := req.Any().(type) {
+	switch m := msg.(type) {
 	case *pb.EntityChangeRequest:
 		return pe.checkEntityChange(ec, proc, rules, m)
 
 	case *pb.ExpireEntityRequest:
-		return pe.checkSingleEntity(ec, proc, rules, m.Id, isFlags("expire"))
+		if m.Filter == nil {
+			return pe.checkSingleEntity(ec, proc, rules, m.Id, isFlags("expire"))
+		}
+		// every entity the filter selects must be expirable by the caller,
+		// otherwise the whole request is denied, as with a multi-entity Push
+		pe.world.l.RLock()
+		matched := pe.world.expireMatchesLocked(m.Filter)
+		ids := make([]string, len(matched))
+		for i, es := range matched {
+			ids[i] = es.entity.Id
+		}
+		pe.world.l.RUnlock()
+		for _, id := range ids {
+			if err := pe.checkSingleEntity(ec, proc, rules, id, isFlags("expire")); err != nil {
+				return err
+			}
+		}
+		return nil
 
 	case *pb.RunTaskRequest:
 		return pe.checkSingleEntity(ec, proc, rules, m.EntityId, isFlags("task"))
 
 	case *pb.CancelTaskRequest:
 		return pe.checkSingleEntity(ec, proc, rules, m.ExecutionId, isFlags("task"))
+
+	case *pb.StreamWriteRequest, *pb.StreamRequest, *pb.OpenStream:
+		// authorized by the stream handlers, per entity and component
+		// (checkStreamAs): one request can name several of them
+		return nil
+
+	case *pb.HistoryReadStreamRequest:
+		// authorized by the history service as a read of the component
+		// (CheckStreamRead)
+		return nil
+
+	case *pb.GrabFrameRequest:
+		// authorized by the media service as a read of the component
+		// (CheckStreamRead)
+		return nil
 
 	default:
 		flags := isReadFlags(proc)
@@ -689,6 +818,40 @@ func (pe *PolicyEvaluator) check(ctx context.Context, req connect.AnyRequest) er
 }
 
 func (pe *PolicyEvaluator) checkEntityChange(ec evalCtx, proc string, rules []compiledRule, m *pb.EntityChangeRequest) error {
+	return pe.checkChanges(ec, proc, rules, m.Changes, m.Replacements, false)
+}
+
+// checkStreamValues authorizes the values written through a stream (Write
+// or a session) that carry components which are reconciled into head: each
+// as a push of that entity, so that a stream write can do nothing a push of
+// it could not. The rules see is.push and is.stream, and the whole value as
+// change. Values of only sampled components are authorized by their scopes
+// (checkStreamAs).
+func (pe *PolicyEvaluator) checkStreamValues(ec evalCtx, proc string, values []*pb.Entity) error {
+	if pe == nil {
+		return nil
+	}
+	pe.mu.RLock()
+	rules := pe.rules
+	pe.mu.RUnlock()
+	if len(rules) == 0 {
+		return nil
+	}
+	var reconciled []*pb.Entity
+	for _, e := range values {
+		if len(reconciledFields(e)) > 0 {
+			reconciled = append(reconciled, e)
+		}
+	}
+	if len(reconciled) == 0 {
+		return nil
+	}
+	return pe.checkChanges(ec, proc, rules, reconciled, nil, true)
+}
+
+// checkChanges authorizes changes and replacements as a push; stream says
+// they were written through a stream.
+func (pe *PolicyEvaluator) checkChanges(ec evalCtx, proc string, rules []compiledRule, changes, replacements []*pb.Entity, stream bool) error {
 	type evalItem struct {
 		flags    map[string]bool
 		entityID string
@@ -697,11 +860,12 @@ func (pe *PolicyEvaluator) checkEntityChange(ec evalCtx, proc string, rules []co
 	var items []evalItem
 
 	pe.world.l.RLock()
-	for _, e := range m.Changes {
+	for _, e := range changes {
 		f := newIsFlags()
 		f["grpc"] = true
 		f["write"] = true
 		f["push"] = true
+		f["stream"] = stream
 		if _, ok := pe.world.head[e.Id]; ok {
 			f["update"] = true
 		} else {
@@ -709,11 +873,12 @@ func (pe *PolicyEvaluator) checkEntityChange(ec evalCtx, proc string, rules []co
 		}
 		items = append(items, evalItem{flags: f, entityID: e.Id, change: e})
 	}
-	for _, e := range m.Replacements {
+	for _, e := range replacements {
 		f := newIsFlags()
 		f["grpc"] = true
 		f["write"] = true
 		f["push"] = true
+		f["stream"] = stream
 		f["replace"] = true
 		items = append(items, evalItem{flags: f, entityID: e.Id, change: e})
 	}
@@ -748,6 +913,8 @@ func newIsFlags() map[string]bool {
 		"get": false, "list": false, "watch": false,
 		"push": false, "create": false, "update": false, "replace": false,
 		"expire": false, "task": false, "reset": false, "upload": false,
+		"changehistory": false, "load": false,
+		"stream": false,
 	}
 }
 
@@ -766,7 +933,13 @@ func isReadFlags(proc string) map[string]bool {
 	f["grpc"] = true
 	f["read"] = true
 	switch proc {
-	case _goconnect.WorldServiceListEntitiesProcedure:
+	case _goconnect.WorldServiceListEntitiesProcedure,
+		// recorded history lists entities too, including expired ones: a
+		// policy that restricts listing must cover it
+		_goconnect.HistoryServiceReplayProcedure,
+		_goconnect.HistoryServiceLanesProcedure,
+		_goconnect.HistoryServiceRangeProcedure,
+		_goconnect.HistoryServiceHistogramProcedure:
 		f["list"] = true
 	case _goconnect.WorldServiceWatchEntitiesProcedure:
 		f["watch"] = true
@@ -774,10 +947,14 @@ func isReadFlags(proc string) map[string]bool {
 		_goconnect.WorldServiceGetLocalNodeProcedure:
 		f["get"] = true
 	case _goconnect.WorldServiceHardResetProcedure,
-		_goconnect.WorldServiceLoadMissionProcedure:
+		_goconnect.WorldServiceLoadMissionProcedure,
+		_goconnect.HistoryServiceClearProcedure:
 		f["read"] = false
 		f["write"] = true
 		f["reset"] = true
+		f["load"] = proc == _goconnect.WorldServiceLoadMissionProcedure
+		// deleting the recorded history changes it, as an import does
+		f["changehistory"] = proc == _goconnect.HistoryServiceClearProcedure
 	case _goconnect.ArtifactServiceUploadArtifactProcedure:
 		f["read"] = false
 		f["write"] = true
@@ -793,6 +970,17 @@ func buildHTTPActivation(ec evalCtx, method, path string) map[string]any {
 	f["read"] = isRead
 	f["write"] = !isRead
 	f["get"] = method == http.MethodGet
+	// merging an upload into the recorded history rewrites it: gated like
+	// LoadMission (reset), and nameable on its own, with deleting the
+	// history (HistoryService.Clear)
+	if method == http.MethodPost && path == historyImportPath {
+		f["reset"], f["changehistory"] = true, true
+	}
+	// the recorded history lists entities, expired ones included: as the
+	// HistoryService reads
+	if path == historyExportPath {
+		f["list"] = true
+	}
 	a := buildActivation(ec, f, &pb.Entity{})
 	a["method"] = method
 	a["path"] = path
@@ -830,10 +1018,11 @@ func buildActivation(ec evalCtx, flags map[string]bool, change *pb.Entity) map[s
 			"id":     ec.actor,
 			"plugin": map[string]any{"actors": actors},
 		},
-		"is":     flags,
-		"method": "",
-		"path":   "",
-		"change": change,
+		"is":        flags,
+		"method":    "",
+		"path":      "",
+		"component": "",
+		"change":    change,
 	}
 }
 

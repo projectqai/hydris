@@ -191,10 +191,9 @@ func watchManualControl(ctx context.Context, logger *slog.Logger, ip string, cfg
 		return
 	}
 	defer func() { _ = grpcConn.Close() }()
-	client := pb.NewWorldServiceClient(grpcConn)
 
 	wake := make(chan struct{}, 1)
-	input := controller.WatchManualControl(ctx, logger, client, camID, func(*pb.ManualControlAxes) {
+	input := controller.WatchManualControl(ctx, logger, grpcConn, camID, func(*pb.ManualControlAxes) {
 		select {
 		case wake <- struct{}{}:
 		default:

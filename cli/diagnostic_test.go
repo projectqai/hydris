@@ -32,7 +32,7 @@ func TestRunDiagnosticInspect_DiagnosticPack(t *testing.T) {
 		ViewState:  json.RawMessage(`{"tab":"map"}`),
 	})
 	p.WriteLogs(bytes.NewBufferString("2026-05-20T12:00:00Z INFO startup\n"))
-	p.WriteArtifact("tile-1", strings.NewReader("twelve bytes"))
+	p.WriteArtifact("tile-1", "", strings.NewReader("twelve bytes"))
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}

@@ -31,6 +31,10 @@ declare global {
 			handler: (evt: { type: string }) => void,
 			options?: { once?: boolean },
 		): void;
+		removeEventListener(
+			event: "gattserverdisconnected",
+			handler: (evt: { type: string }) => void,
+		): void;
 	}
 
 	interface BluetoothRemoteGATTServer {
@@ -55,6 +59,10 @@ declare global {
 			event: string,
 			handler: (evt: { target: { uuid: string; value: ArrayBuffer } }) => void,
 			options?: { once?: boolean },
+		): void;
+		removeEventListener(
+			event: string,
+			handler: (evt: { target: { uuid: string; value: ArrayBuffer } }) => void,
 		): void;
 	}
 

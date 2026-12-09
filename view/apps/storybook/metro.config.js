@@ -26,7 +26,7 @@ const MOCK_BY_FILE = new Map(
     "core/src/lib/download.ts",
     "core/src/lib/location-search.ts",
     "core/src/features/sensors/use-alarm-audio.ts",
-    "core/src/features/aware/components/video-stream/use-whep-connection.ts",
+    "core/src/features/aware/components/video-stream/use-media-subscription.ts",
     "ui/src/hooks/hold-to-confirm-flag.ts",
   ].map((file) => {
     const real = path.resolve(__dirname, "../../packages", file);

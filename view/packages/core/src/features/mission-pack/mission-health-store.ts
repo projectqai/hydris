@@ -3,21 +3,29 @@ import { create } from "zustand";
 
 import { worldClient } from "../../lib/api/world-client";
 
+export type MissionStatus =
+  | { kind: "loading" }
+  | { kind: "unreachable" }
+  | { kind: "none" }
+  | { kind: "loaded"; mission: MissionPack };
+
 type MissionHealthState = {
-  mission: MissionPack | null;
-  fetch: () => Promise<void>;
+  status: MissionStatus;
+  refresh: () => Promise<void>;
   clear: () => void;
 };
 
 export const useMissionHealthStore = create<MissionHealthState>((set) => ({
-  mission: null,
-  fetch: async () => {
+  status: { kind: "loading" },
+  refresh: async () => {
     try {
       const res = await worldClient.getLocalNode({});
-      set({ mission: res.entity?.device?.node?.mission ?? null });
+      const mission = res.entity?.device?.node?.mission;
+
+      set({ status: mission ? { kind: "loaded", mission } : { kind: "none" } });
     } catch {
-      // engine not reachable
+      set({ status: { kind: "unreachable" } });
     }
   },
-  clear: () => set({ mission: null }),
+  clear: () => set({ status: { kind: "none" } }),
 }));

@@ -2,9 +2,9 @@ package engine
 
 import (
 	"context"
-
 	pb "github.com/projectqai/proto/go"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"time"
 
 	"connectrpc.com/connect"
 )
@@ -23,7 +23,7 @@ func (s *WorldServer) WatchEntities(ctx context.Context, req *connect.Request[pb
 	// stamp every event with our wall clock so consumers without a synced
 	// clock can estimate the offset
 	send := func(ev *pb.EntityChangeEvent) error {
-		ev.Now = timestamppb.Now()
+		ev.Now = timestamppb.New(time.Now())
 		return stream.Send(ev)
 	}
 
@@ -34,7 +34,18 @@ func (s *WorldServer) WatchEntities(ctx context.Context, req *connect.Request[pb
 		return err
 	}
 
-	// Send initial snapshot sorted by Lifetime.From
+	// Send initial snapshot sorted by Lifetime.From. It is sent here, not
+	// through the consumer's queue, which has no order; so it does what
+	// SenderLoop does for each entity: a diff consumer gets it as its first
+	// send (EntityChangeReplaced) and remembers it, and the entity is
+	// observed, so that it becomes Unobserved when it stops matching. The
+	// versions are read before head, as in SenderLoop: a change is at
+	// worst sent twice, never missed. This runs before SenderLoop, on its
+	// goroutine.
+	var vers changes
+	if consumer.sent != nil {
+		vers = s.bus.versions.since("", 0)
+	}
 	s.l.RLock()
 	var snapshot []*pb.Entity
 	for _, es := range s.head {
@@ -52,9 +63,11 @@ func (s *WorldServer) WatchEntities(ctx context.Context, req *connect.Request[pb
 	}
 
 	for _, e := range snapshot {
+		consumer.observed[e.Id] = struct{}{}
+		entity, change := consumer.diffFor(e, pb.EntityChange_EntityChangeUpdated, true, vers)
 		if err := send(&pb.EntityChangeEvent{
-			Entity: e,
-			T:      pb.EntityChange_EntityChangeUpdated,
+			Entity: entity,
+			T:      change,
 		}); err != nil {
 			return err
 		}

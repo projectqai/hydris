@@ -82,8 +82,10 @@ export function groupByAssetCategory(entities: Entity[]): DimensionGroup[] {
     const cat = getAssetCategory(entity);
     const dim = getBattleDimension(entity);
     const existing = counts.get(cat);
+
     if (existing) {
       existing.count++;
+
       // a bucket spanning multiple dimensions has no single icon
       if (existing.battleDimension !== dim) existing.battleDimension = undefined;
     } else {
@@ -91,9 +93,11 @@ export function groupByAssetCategory(entities: Entity[]): DimensionGroup[] {
     }
   }
   const result: DimensionGroup[] = [];
+
   for (const [dimension, { count, battleDimension }] of counts) {
     result.push({ dimension, label: dimension, count, battleDimension });
   }
   result.sort((a, b) => a.label.localeCompare(b.label));
+
   return result;
 }

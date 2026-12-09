@@ -46,6 +46,8 @@ export const BASE_LAYER_SOURCES: Record<
   },
 };
 
+export const isBaseLayer = (s: string): s is BaseLayer => Object.hasOwn(BASE_LAYER_SOURCES, s);
+
 export const ATTRIBUTIONS: Record<BaseLayer, string> = {
   dark: `MapLibre | ${BASE_LAYER_SOURCES.dark.attribution}`,
   satellite: `MapLibre | ${BASE_LAYER_SOURCES.satellite.attribution}`,

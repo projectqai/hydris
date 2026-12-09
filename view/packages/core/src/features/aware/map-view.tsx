@@ -1,7 +1,9 @@
 "use dom";
 
-import type { ActiveTool, MapActions } from "@hydris/map-engine/adapters/maplibre";
+import type { ActiveTool, MapActions, MapEngine } from "@hydris/map-engine/adapters/maplibre";
 import { MapView as MapAdapter } from "@hydris/map-engine/adapters/maplibre";
+import { decodeJson, encodeJson, type Json } from "@hydris/map-engine/engine/json";
+import type { WireDelta } from "@hydris/map-engine/engine/map-delta";
 import {
   collectRenderedPaths,
   hasDragLanded,
@@ -10,7 +12,13 @@ import {
   movePathVertex,
   reconcileEditDragOverride,
 } from "@hydris/map-engine/geometry/rendered-paths";
-import type { EntityData, EntityFilter, GeoPosition, PathPoint } from "@hydris/map-engine/types";
+import type {
+  EntityFilter,
+  EntityLookup,
+  GeoPosition,
+  MapInset,
+  PathPoint,
+} from "@hydris/map-engine/types";
 import { geodesicDistance, slantRangeAndElevation } from "@hydris/map-engine/utils/geodesy";
 import type { DOMProps } from "expo/dom";
 import { type DOMImperativeFactory, useDOMImperativeHandle } from "expo/dom";
@@ -19,36 +27,30 @@ import { type Ref, useEffect, useRef, useState } from "react";
 import { calculateVerticalRate, formatRangeReadout } from "./utils/format-kinematics";
 import { arrivedPathIds } from "./utils/map-paths";
 import { buildPathLayerData } from "./utils/path-layer-data";
-import {
-  deserializeEntity,
-  type SerializedDelta,
-  type SerializedEntityData,
-} from "./utils/transform-entities";
 
 export interface MapViewRef {
   zoomIn: () => void;
   zoomOut: () => void;
   flyTo: (lat: number, lng: number, alt?: number, duration?: number, zoom?: number) => void;
-  pushDelta: (deltaJson: string) => void;
-  pushSelection: (selectedId: string | null, trackedId: string | null) => void;
+  pushDelta: (deltaJson: Json<WireDelta>, seq: number) => void;
   pushSettings: (
     baseLayer: string,
-    filterJson: string,
+    filterJson: Json<EntityFilter>,
     coverageVisible: boolean,
     shapesVisible: boolean,
-    detectionsVisible: boolean,
     trackHistoryVisible: boolean,
     clusteringEnabled: boolean,
+    gridVisible: boolean,
   ) => void;
-  pushBullseye: (centerJson: string | null) => void;
+  pushBullseye: (centerJson: Json<GeoPosition> | null) => void;
   pushPaths: (
-    pathsJson: string,
+    pathsJson: Json<readonly MapPath[]>,
     drawingId: string | null,
     activeTool: ActiveTool,
     editablePathId: string | null,
   ) => void;
-  pushHiddenLayers: (idsJson: string) => void;
-  pushLayerOpacity: (json: string) => void;
+  pushHiddenLayers: (idsJson: Json<string[]>) => void;
+  pushLayerOpacity: (json: Json<Record<string, number>>) => void;
 }
 
 type FlyToTarget = {
@@ -59,7 +61,12 @@ type FlyToTarget = {
   zoom?: number;
   commandId: number;
 } | null;
-type ZoomCommand = string | null;
+
+const NO_ENTITIES: EntityLookup = {
+  get: () => undefined,
+  has: () => false,
+  values: () => [],
+};
 
 function getRangePreviewLabel(source: GeoPosition, target: GeoPosition): string {
   const sourceGeo = { latitude: source.lat, longitude: source.lng };
@@ -76,10 +83,10 @@ function getRangePreviewLabel(source: GeoPosition, target: GeoPosition): string 
 
 type MapViewProps = {
   ref: Ref<MapViewRef>;
-  filterJson?: string;
+  filterJson?: Json<EntityFilter>;
   flyToTarget?: FlyToTarget;
-  zoomCommand?: ZoomCommand;
   baseLayer?: string;
+  apiBase: string;
   colorScheme?: "dark" | "light";
   bgColor?: string;
   initialLat?: number;
@@ -87,18 +94,18 @@ type MapViewProps = {
   initialZoom?: number;
   coverageVisible?: boolean;
   shapesVisible?: boolean;
-  detectionsVisible?: boolean;
   trackHistoryVisible?: boolean;
   clusteringEnabled?: boolean;
+  gridVisible?: boolean;
+  mapInsets?: MapInset[];
   isPlacing?: boolean;
   placementCoordColors?: { bg: string; border: string; text: string };
-  onReady?: () => Promise<void>;
   onEntityClick?: (id: string | null) => Promise<void>;
-  onMapClick?: (pointJson: string) => Promise<void>;
-  onPathCommit?: (pathId: string, sourceIndex: number, pointJson: string) => Promise<void>;
-  onPathInsert?: (pathId: string, sourceIndex: number, pointJson: string) => Promise<void>;
+  onMapClick?: (pointJson: Json<PathPoint>) => Promise<void>;
+  onPathCommit?: (pathId: string, sourceIndex: number, pointJson: Json<PathPoint>) => Promise<void>;
+  onPathInsert?: (pathId: string, sourceIndex: number, pointJson: Json<PathPoint>) => Promise<void>;
   onDoubleClickFinish?: () => Promise<void>;
-  onSavedPathsArrived?: (pathIdsJson: string) => Promise<void>;
+  onSavedPathsArrived?: (pathIdsJson: Json<string[]>) => Promise<void>;
   onRadialRequest?: (
     entityId: string | null,
     screenX: number,
@@ -109,6 +116,10 @@ type MapViewProps = {
   onTrackingLost?: () => Promise<void>;
   onViewChange?: (lat: number, lng: number, zoom: number) => Promise<void>;
   onPointerTypeChange?: (pointerType: string) => Promise<void>;
+  onHandleReady?: () => Promise<void>;
+  onDeltaDrawn?: (seq: number) => Promise<void>;
+  onDeltaFailed?: (seq: number) => Promise<void>;
+  onFlyToDone?: (commandId: number) => Promise<void>;
   dom?: DOMProps;
 };
 
@@ -116,8 +127,8 @@ export default function MapView({
   ref,
   filterJson,
   flyToTarget,
-  zoomCommand,
   baseLayer = "satellite",
+  apiBase,
   colorScheme = "dark",
   bgColor = "rgb(22, 22, 22)",
   initialLat,
@@ -125,12 +136,12 @@ export default function MapView({
   initialZoom,
   coverageVisible = false,
   shapesVisible = true,
-  detectionsVisible = false,
   trackHistoryVisible = false,
   clusteringEnabled = true,
+  gridVisible = false,
+  mapInsets,
   isPlacing = false,
   placementCoordColors,
-  onReady,
   onEntityClick,
   onMapClick,
   onPathCommit,
@@ -141,6 +152,10 @@ export default function MapView({
   onTrackingLost,
   onViewChange,
   onPointerTypeChange,
+  onHandleReady,
+  onDeltaDrawn,
+  onDeltaFailed,
+  onFlyToDone,
 }: MapViewProps) {
   const initialView =
     initialLat != null && initialLng != null && initialZoom != null
@@ -149,7 +164,6 @@ export default function MapView({
   const mapActionsRef = useRef<MapActions | null>(null);
   const [actionsReady, setActionsReady] = useState(false);
   const lastFlyToCommandIdRef = useRef(-1);
-  const lastZoomCommandRef = useRef<string | null>(null);
   const pendingFlyToRef = useRef<{
     lat: number;
     lng: number;
@@ -158,28 +172,27 @@ export default function MapView({
     zoom?: number;
   } | null>(null);
 
-  const entityMapRef = useRef(new Map<string, EntityData>());
+  // the map engine holds the entities, and no delta can arrive until it is ready
+  const engineRef = useRef<MapEngine | null>(null);
+  // what the map draws now, read at event time
+  const drawnRef = useRef<EntityLookup>(NO_ENTITIES);
 
+  const onDeltaDrawnRef = useRef(onDeltaDrawn);
+  const onDeltaFailedRef = useRef(onDeltaFailed);
   useEffect(() => {
-    return () => {
-      if (renderTimerRef.current !== null) clearTimeout(renderTimerRef.current);
-    };
-  }, []);
+    onDeltaDrawnRef.current = onDeltaDrawn;
+    onDeltaFailedRef.current = onDeltaFailed;
+  });
 
-  const [entityVersion, setEntityVersion] = useState(0);
-  const [geoChanged, setGeoChanged] = useState(true);
-  const [updatedIds, setUpdatedIds] = useState<Set<string>>(new Set());
-  const [pushedSelectedId, setPushedSelectedId] = useState<string | null>(null);
-  const [pushedTrackedId, setPushedTrackedId] = useState<string | null>(null);
   const [pushedBaseLayer, setPushedBaseLayer] = useState<string>(baseLayer);
-  const [pushedFilterJson, setPushedFilterJson] = useState<string>(filterJson ?? "");
+  const [pushedFilterJson, setPushedFilterJson] = useState(filterJson);
   const [pushedCoverageVisible, setPushedCoverageVisible] = useState(coverageVisible);
   const [pushedShapesVisible, setPushedShapesVisible] = useState(shapesVisible);
-  const [pushedDetectionsVisible, setPushedDetectionsVisible] = useState(detectionsVisible);
   const [pushedTrackHistoryVisible, setPushedTrackHistoryVisible] = useState(trackHistoryVisible);
   const [pushedClusteringEnabled, setPushedClusteringEnabled] = useState(clusteringEnabled);
+  const [pushedGridVisible, setPushedGridVisible] = useState(gridVisible);
   const [pushedBullseyeCenter, setPushedBullseyeCenter] = useState<GeoPosition | null>(null);
-  const [pushedPaths, setPushedPaths] = useState<MapPath[]>([]);
+  const [pushedPaths, setPushedPaths] = useState<readonly MapPath[]>([]);
   const [pushedDrawingId, setPushedDrawingId] = useState<string | null>(null);
   const [pushedEditablePathId, setPushedEditablePathId] = useState<string | null>(null);
   const editablePathIdRef = useRef<string | null>(null);
@@ -192,164 +205,58 @@ export default function MapView({
   const [pushedHiddenLayerIds, setPushedHiddenLayerIds] = useState<Set<string>>(new Set());
   const [pushedLayerOpacity, setPushedLayerOpacity] = useState<Record<string, number>>({});
 
-  const awaitedIdsRef = useRef(new Set<string>());
-  const pendingLocalRef = useRef(false);
-  const pendingGeoRef = useRef(false);
-  const pendingIdsRef = useRef(new Set<string>());
-  const pendingVersionRef = useRef(0);
-  const renderTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const deltaQueueRef = useRef<SerializedDelta[]>([]);
-  const processingRef = useRef(false);
-
-  const CHUNK_SIZE = 2000;
-
-  const filter: EntityFilter | undefined = pushedFilterJson
-    ? JSON.parse(pushedFilterJson)
-    : undefined;
+  const filter = pushedFilterJson ? decodeJson(pushedFilterJson) : undefined;
   const resolvedFilter = filter ?? {
     tracks: { blue: true, red: true, neutral: true, unknown: true, unclassified: true },
     sensors: {},
   };
 
-  const flushRender = () => {
-    if (renderTimerRef.current !== null) clearTimeout(renderTimerRef.current);
-    renderTimerRef.current = null;
-    const ids = pendingIdsRef.current;
-    const geo = pendingGeoRef.current;
-    const ver = pendingVersionRef.current;
-    pendingIdsRef.current = new Set();
-    pendingGeoRef.current = false;
-    setUpdatedIds(ids);
-    setGeoChanged(geo);
-    setEntityVersion(ver);
-  };
+  // The map calls this with the entities it draws, so a path end moves in the same frame as its marker.
+  const buildPathData = (entities: EntityLookup) => {
+    const renderedPaths = collectRenderedPaths({
+      entities,
+      local: pushedPaths,
+      editingId: pushedEditablePathId,
+      dragOverride: pathDragOverride,
+    });
 
-  const scheduleRender = () => {
-    if (pendingLocalRef.current) {
-      pendingLocalRef.current = false;
-      flushRender();
-      return;
-    }
-    for (const id of awaitedIdsRef.current) {
-      if (pendingIdsRef.current.has(id)) {
-        flushRender();
-        return;
+    const pathAnchorPositions = new Map<string, GeoPosition>();
+    const pathAnchorVerticalRates = new Map<string, number>();
+
+    for (const path of renderedPaths) {
+      for (const point of path.points) {
+        if (point.type !== "entity") continue;
+
+        const entity = entities.get(point.entityId);
+
+        if (entity?.position) pathAnchorPositions.set(point.entityId, entity.position);
+
+        const verticalRate = calculateVerticalRate(entity?.velocityEnu);
+
+        if (verticalRate !== undefined) pathAnchorVerticalRates.set(point.entityId, verticalRate);
       }
     }
-    if (renderTimerRef.current !== null) return;
-    renderTimerRef.current = setTimeout(flushRender, 300);
-  };
 
-  const processEntities = (
-    map: Map<string, EntityData>,
-    entities: SerializedEntityData[],
-    start: number,
-    end: number,
-  ) => {
-    for (let i = start; i < end; i++) {
-      const e = entities[i]!;
-      if (!pendingGeoRef.current && e.position && !map.has(e.id)) {
-        pendingGeoRef.current = true;
-      }
-      map.set(e.id, deserializeEntity(e));
-      pendingIdsRef.current.add(e.id);
-    }
-  };
-
-  const processQueue = () => {
-    const delta = deltaQueueRef.current[0];
-    if (!delta) {
-      processingRef.current = false;
-      return;
-    }
-
-    const map = entityMapRef.current;
-
-    if (delta.fullRebuild) {
-      map.clear();
-    } else {
-      for (const id of delta.removed) {
-        map.delete(id);
-      }
-    }
-    if (delta.geoChanged) pendingGeoRef.current = true;
-    if (delta.local) pendingLocalRef.current = true;
-    pendingVersionRef.current = delta.version;
-
-    const entities = delta.entities;
-
-    if (entities.length <= CHUNK_SIZE) {
-      processEntities(map, entities, 0, entities.length);
-      deltaQueueRef.current.shift();
-      scheduleRender();
-      processQueue();
-      return;
-    }
-
-    let offset = 0;
-    const processChunk = () => {
-      const end = Math.min(offset + CHUNK_SIZE, entities.length);
-      processEntities(map, entities, offset, end);
-      offset = end;
-      scheduleRender();
-
-      if (offset < entities.length) {
-        setTimeout(processChunk, 0);
-      } else {
-        deltaQueueRef.current.shift();
-        processQueue();
-      }
+    return {
+      paths: renderedPaths.map((path) =>
+        buildPathLayerData(path, pathAnchorPositions, pathAnchorVerticalRates),
+      ),
+      drawingId: pushedDrawingId,
     };
-    processChunk();
   };
 
-  const enqueueDelta = (delta: SerializedDelta) => {
-    deltaQueueRef.current.push(delta);
-    if (!processingRef.current) {
-      processingRef.current = true;
-      processQueue();
-    }
+  const handleDrawnChange = (entities: EntityLookup) => {
+    drawnRef.current = entities;
+
+    const arrived = arrivedPathIds(pushedPaths, (id) => entities.has(id));
+
+    if (arrived.length > 0) void onSavedPathsArrived?.(encodeJson(arrived));
+
+    if (hasDragLanded(entities, pathDragOverride)) setPathDragOverride(null);
   };
 
-  useEffect(() => {
-    awaitedIdsRef.current = new Set(
-      pushedPaths.flatMap((path) => (path.savedAs ? [path.savedAs] : [])),
-    );
-  }, [pushedPaths]);
-
-  useEffect(() => {
-    const arrived = arrivedPathIds(pushedPaths, (id) => entityMapRef.current.has(id));
-    if (arrived.length > 0) void onSavedPathsArrived?.(JSON.stringify(arrived));
-  }, [entityVersion, pushedPaths, onSavedPathsArrived]);
-
-  const lastChange = { version: entityVersion, geoChanged, updatedIds };
-  const dragOverrideLanded = hasDragLanded(entityMapRef.current, pathDragOverride);
-  const renderedPaths = collectRenderedPaths({
-    entities: entityMapRef.current,
-    local: pushedPaths,
-    editingId: pushedEditablePathId,
-    dragOverride: pathDragOverride,
-  });
-
-  const pathAnchorPositions = new Map<string, GeoPosition>();
-  const pathAnchorVerticalRates = new Map<string, number>();
-  for (const path of renderedPaths) {
-    for (const point of path.points) {
-      if (point.type !== "entity") continue;
-      const entity = entityMapRef.current.get(point.entityId);
-      if (entity?.position) pathAnchorPositions.set(point.entityId, entity.position);
-      const verticalRate = calculateVerticalRate(entity?.velocityEnu);
-      if (verticalRate !== undefined) pathAnchorVerticalRates.set(point.entityId, verticalRate);
-    }
-  }
-
-  const pathData = {
-    paths: renderedPaths.map((path) =>
-      buildPathLayerData(path, pathAnchorPositions, pathAnchorVerticalRates),
-    ),
-    drawingId: pushedDrawingId,
-  };
-
+  // SAFETY: Expo types each handle method as taking any JSONValue, which no typed method matches. Every
+  // argument here is a string, number, boolean, null or left out, which the bridge carries.
   useDOMImperativeHandle(
     ref as Ref<DOMImperativeFactory>,
     () =>
@@ -363,41 +270,36 @@ export default function MapView({
             pendingFlyToRef.current = { lat, lng, alt: _alt, duration, zoom };
           }
         },
-        pushDelta: (deltaJson: string) => {
-          const delta: SerializedDelta = JSON.parse(deltaJson);
-          enqueueDelta(delta);
-        },
-        pushSelection: (selectedId: string | null, trackedId: string | null) => {
-          setPushedSelectedId(selectedId);
-          setPushedTrackedId(trackedId);
+        pushDelta: (deltaJson: Json<WireDelta>, seq: number) => {
+          engineRef.current?.applyDelta(deltaJson, seq);
         },
         pushSettings: (
           baseLayer: string,
-          filterJson: string,
+          filterJson: Json<EntityFilter>,
           coverageVisible: boolean,
           shapesVisible: boolean,
-          detectionsVisible: boolean,
           trackHistoryVisible: boolean,
           clusteringEnabled: boolean,
+          gridVisible: boolean,
         ) => {
           setPushedBaseLayer(baseLayer);
           setPushedFilterJson(filterJson);
           setPushedCoverageVisible(coverageVisible);
           setPushedShapesVisible(shapesVisible);
-          setPushedDetectionsVisible(detectionsVisible);
           setPushedTrackHistoryVisible(trackHistoryVisible);
           setPushedClusteringEnabled(clusteringEnabled);
+          setPushedGridVisible(gridVisible);
         },
-        pushBullseye: (centerJson: string | null) => {
-          setPushedBullseyeCenter(centerJson ? JSON.parse(centerJson) : null);
+        pushBullseye: (centerJson: Json<GeoPosition> | null) => {
+          setPushedBullseyeCenter(centerJson ? decodeJson(centerJson) : null);
         },
         pushPaths: (
-          pathsJson: string,
+          pathsJson: Json<readonly MapPath[]>,
           drawingId: string | null,
           activeTool: ActiveTool,
           editablePathId: string | null,
         ) => {
-          const paths: MapPath[] = JSON.parse(pathsJson);
+          const paths = decodeJson(pathsJson);
           const previousEditingId = editablePathIdRef.current;
           editablePathIdRef.current = editablePathId;
           setPushedPaths(paths);
@@ -408,16 +310,18 @@ export default function MapView({
             reconcileEditDragOverride(paths, editablePathId, override, previousEditingId),
           );
         },
-        pushHiddenLayers: (idsJson: string) => {
-          const ids: string[] = JSON.parse(idsJson);
-          setPushedHiddenLayerIds(new Set(ids));
+        pushHiddenLayers: (idsJson: Json<string[]>) => {
+          setPushedHiddenLayerIds(new Set(decodeJson(idsJson)));
         },
-        pushLayerOpacity: (json: string) => {
-          setPushedLayerOpacity(JSON.parse(json));
+        pushLayerOpacity: (json: Json<Record<string, number>>) => {
+          setPushedLayerOpacity(decodeJson(json));
         },
-      }) as DOMImperativeFactory,
+      }) satisfies MapViewRef as unknown as DOMImperativeFactory,
     [],
   );
+
+  // after the handle hook, whose effect registers the handle with the native side first
+  useEffect(() => void onHandleReady?.(), []);
 
   useEffect(() => {
     if (!flyToTarget || !actionsReady || !mapActionsRef.current) return;
@@ -428,21 +332,8 @@ export default function MapView({
       { lat: flyToTarget.lat, lng: flyToTarget.lng },
       { duration: flyToTarget.duration ?? 1.5, zoom: flyToTarget.zoom },
     );
+    void onFlyToDone?.(flyToTarget.commandId);
   }, [flyToTarget, actionsReady]);
-
-  useEffect(() => {
-    if (!zoomCommand || !actionsReady || !mapActionsRef.current) return;
-    if (zoomCommand === lastZoomCommandRef.current) return;
-
-    lastZoomCommandRef.current = zoomCommand;
-
-    const [direction] = zoomCommand.split("-");
-    if (direction === "in") {
-      mapActionsRef.current.zoomIn();
-    } else {
-      mapActionsRef.current.zoomOut();
-    }
-  }, [zoomCommand, actionsReady]);
 
   const handleActionsReady = (actions: MapActions) => {
     mapActionsRef.current = actions;
@@ -454,10 +345,6 @@ export default function MapView({
       pendingFlyToRef.current = null;
     }
   };
-
-  useEffect(() => {
-    if (dragOverrideLanded) setPathDragOverride(null);
-  }, [dragOverrideLanded]);
 
   const handlePathDrag = (
     pathId: string,
@@ -475,13 +362,15 @@ export default function MapView({
               path,
               sourceIndex,
               point,
-              livePositions(entityMapRef.current, [...path.points, point]),
+              livePositions(drawnRef.current, [...path.points, point]),
             )
           : path,
       ),
     );
-    if (!entityMapRef.current.has(pathId)) setPathDragOverride(null);
-    return onPathCommit?.(pathId, sourceIndex, JSON.stringify(point))?.catch(() => {
+
+    if (!drawnRef.current.has(pathId)) setPathDragOverride(null);
+
+    return onPathCommit?.(pathId, sourceIndex, encodeJson(point))?.catch(() => {
       setPathDragOverride(null);
     });
   };
@@ -508,39 +397,42 @@ export default function MapView({
     >
       <style>{baseStyles}</style>
       <MapAdapter
-        entityMap={entityMapRef.current}
-        lastChange={lastChange}
+        onEngineReady={(engine) => {
+          engineRef.current = engine;
+        }}
+        onDeltaDrawn={(seq) => void onDeltaDrawnRef.current?.(seq)}
+        onDeltaFailed={(seq) => void onDeltaFailedRef.current?.(seq)}
+        onDrawnChange={handleDrawnChange}
+        buildPathData={buildPathData}
         filter={resolvedFilter}
-        selectedId={pushedSelectedId}
-        trackedId={pushedTrackedId}
         baseLayer={pushedBaseLayer}
+        apiBase={apiBase}
         colorScheme={colorScheme}
         initialView={initialView}
         coverageVisible={pushedCoverageVisible}
         shapesVisible={pushedShapesVisible}
-        detectionsVisible={pushedDetectionsVisible}
         trackHistoryVisible={pushedTrackHistoryVisible}
         clusteringEnabled={pushedClusteringEnabled}
+        gridVisible={pushedGridVisible}
+        mapInsets={mapInsets}
         isPlacing={isPlacing}
         placementCoordColors={placementCoordColors}
         bullseyeCenter={pushedBullseyeCenter}
-        pathData={pathData}
         activeTool={pushedActiveTool}
         editablePathId={pushedEditablePathId}
         getRangePreviewLabel={getRangePreviewLabel}
         hiddenMapLayerIds={pushedHiddenLayerIds}
         mapLayerOpacityOverrides={pushedLayerOpacity}
         onEntityClick={async (id) => await onEntityClick?.(id)}
-        onMapClick={async (point) => await onMapClick?.(JSON.stringify(point))}
+        onMapClick={async (point) => await onMapClick?.(encodeJson(point))}
         onPathDrag={handlePathDrag}
         onPathInsert={async (pathId, sourceIndex, point) =>
-          await onPathInsert?.(pathId, sourceIndex, JSON.stringify(point))
+          await onPathInsert?.(pathId, sourceIndex, encodeJson(point))
         }
         onDoubleClickFinish={() => void onDoubleClickFinish?.()}
         onRadialRequest={async (entityId, screenX, screenY, lat, lng) =>
           await onRadialRequest?.(entityId, screenX, screenY, lat, lng)
         }
-        onReady={async () => await onReady?.()}
         onTrackingLost={async () => await onTrackingLost?.()}
         onViewChange={async (lat, lng, zoom) => await onViewChange?.(lat, lng, zoom)}
         onPointerTypeChange={async (pointerType) => await onPointerTypeChange?.(pointerType)}

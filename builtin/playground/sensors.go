@@ -240,7 +240,7 @@ func chemicalReadings(sensorIdx, tick int) []chemHazard {
 // --- Entity builder ---
 
 func buildSensorEntity(s *weatherSensor, sensorIdx, tick int, networkEntityID string, ttl *timestamppb.Timestamp) *pb.Entity {
-	now := timestamppb.Now()
+	now := timestamppb.New(time.Now())
 
 	metrics := []*pb.Metric{
 		{

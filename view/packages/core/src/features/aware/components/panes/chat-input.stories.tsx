@@ -5,6 +5,8 @@ import { expect, fn, mocked, userEvent, waitFor } from "storybook/test";
 import { useSendChat } from "../../../../lib/api/use-chat";
 import { chatMessage, STORY_SELF_ID } from "../../../../storybook/chat";
 import { seedChat, seedEntities } from "../../../../storybook/seed";
+import { exactToasts } from "../../../../storybook/toasts";
+import { useChatStore } from "../../store/chat-store";
 import { ChatInput } from "./chat-pane";
 
 function sent() {
@@ -14,13 +16,14 @@ function sent() {
 type Args = NonNullable<Parameters<typeof ChatInput>[0]>;
 
 const question = chatMessage("m1", "alpha-2", "Can you confirm the contact at grid 4471?", 120);
+const followUp = chatMessage("m3", "bravo-6", "Second vehicle moving north on route 9", 40);
 
 const meta = {
   title: "Core/Aware/Panes/ChatInput",
   component: ChatInput,
   tags: ["!autodocs"],
   args: { onSend: fn() },
-  beforeEach: () => seedEntities([], { isConnected: true }),
+  beforeEach: () => seedEntities([], { stream: { kind: "connected" } }),
   decorators: [
     (Story) => (
       <View className="w-96">
@@ -43,7 +46,7 @@ export const Default: Story = {
 };
 
 export const Connecting: Story = {
-  beforeEach: () => seedEntities([], { isConnected: false }),
+  beforeEach: () => seedEntities([], { stream: { kind: "connecting", error: null } }),
   play: async ({ canvas }) => {
     await expect(canvas.getByPlaceholderText("Connecting...")).toHaveAttribute("readonly");
     await expect(canvas.getByLabelText("Send message")).toHaveAttribute("aria-disabled", "true");
@@ -51,7 +54,8 @@ export const Connecting: Story = {
 };
 
 export const ConnectionLost: Story = {
-  beforeEach: () => seedEntities([], { isConnected: false, error: new Error("Stream closed") }),
+  beforeEach: () =>
+    seedEntities([], { stream: { kind: "retrying", error: new Error("Stream closed") } }),
   play: async ({ canvas }) => {
     await expect(canvas.getByPlaceholderText("Connection lost")).toHaveAttribute("readonly");
   },
@@ -135,8 +139,8 @@ export const SendPending: Story = {
     mocked(useSendChat).mockReturnValue({
       sendMessage: fn().mockName("sendMessage"),
       sendReply: fn().mockName("sendReply"),
+      state: { phase: "sending" },
       isPending: true,
-      error: null,
     });
   },
   play: async ({ args, canvas }) => {
@@ -145,6 +149,55 @@ export const SendPending: Story = {
     await userEvent.type(canvas.getByPlaceholderText("Message..."), "Moving to checkpoint{Enter}");
     await expect(sent().sendMessage).not.toHaveBeenCalled();
     await expect(args.onSend).not.toHaveBeenCalled();
+  },
+};
+
+export const RestoresTextWhenSendFails: Story = {
+  play: async ({ canvas }) => {
+    const field = canvas.getByPlaceholderText("Message...");
+
+    mocked(sent().sendMessage).mockRejectedValueOnce(new Error("Server rejected chat message"));
+    await userEvent.type(field, "Moving to checkpoint{Enter}");
+
+    const [notSent] = await exactToasts(1);
+
+    await expect(notSent).toContain("Message not sent");
+    await expect(notSent).toContain("Server rejected chat message");
+    await expect(field).toHaveValue("Moving to checkpoint");
+  },
+};
+
+export const RestoresReplyWhenSendFails: Story = {
+  beforeEach: () => seedChat([question, followUp], { replyTo: question }),
+  play: async ({ canvas, step }) => {
+    const field = canvas.getByPlaceholderText("Message...");
+
+    await step("the failed reply comes back with its reply bar", async () => {
+      mocked(sent().sendReply).mockRejectedValueOnce(new Error("Server rejected chat message"));
+      await userEvent.type(field, "Confirmed{Enter}");
+      await exactToasts(1);
+
+      await expect(field).toHaveValue("Confirmed");
+      await expect(canvas.getByText("Can you confirm the contact at grid 4471?")).toBeVisible();
+    });
+
+    await step("a draft and reply started while sending outlive the failure", async () => {
+      const { promise, reject } = Promise.withResolvers<void>();
+
+      mocked(sent().sendReply).mockReturnValueOnce(promise);
+      await userEvent.type(field, "{Enter}");
+      await waitFor(() => expect(field).toHaveValue(""));
+      await userEvent.type(field, "Holding at the bridge");
+      useChatStore.getState().setReplyTo(followUp);
+      reject(new Error("Server rejected chat message"));
+
+      const [, notSent] = await exactToasts(2);
+
+      await expect(notSent).toContain("Message not sent");
+      await expect(field).toHaveValue("Holding at the bridge");
+      await expect(canvas.getByText("Second vehicle moving north on route 9")).toBeVisible();
+      await expect(canvas.queryByText("Can you confirm the contact at grid 4471?")).toBeNull();
+    });
   },
 };
 

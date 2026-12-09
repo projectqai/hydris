@@ -69,7 +69,7 @@ const preview: Preview = {
       return (
         <DeviceFrame
           centered={parameters.layout === "centered"}
-          scheme={globals.scheme}
+          scheme={globals.scheme === "light" ? "light" : "dark"}
           onScheme={(scheme) => updateGlobals({ scheme })}
         >
           <Story />

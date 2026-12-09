@@ -1,0 +1,67 @@
+diff --git a/android/src/main/java/com/ReactNativeBlobUtil/ReactNativeBlobUtilBody.java b/android/src/main/java/com/ReactNativeBlobUtil/ReactNativeBlobUtilBody.java
+index 7990dd55068bbd5f9188eb344d11c5b086c58651..977dbb38c6e0ee2bd398faeb96a7d99269f38122 100644
+--- a/android/src/main/java/com/ReactNativeBlobUtil/ReactNativeBlobUtilBody.java
++++ b/android/src/main/java/com/ReactNativeBlobUtil/ReactNativeBlobUtilBody.java
+@@ -1,5 +1,6 @@
+ package com.ReactNativeBlobUtil;
+ 
++import android.content.res.AssetFileDescriptor;
+ import android.net.Uri;
+ import android.util.Base64;
+ 
+@@ -15,6 +16,7 @@ import com.facebook.react.modules.core.DeviceEventManagerModule;
+ import java.io.ByteArrayInputStream;
+ import java.io.File;
+ import java.io.FileInputStream;
++import java.io.FileNotFoundException;
+ import java.io.FileOutputStream;
+ import java.io.IOException;
+ import java.io.InputStream;
+@@ -70,7 +72,8 @@ class ReactNativeBlobUtilBody extends RequestBody {
+         try {
+             switch (requestType) {
+                 case SingleFile:
+-                    contentLength = getRequestStream().available();
++                    contentLength = -1;
++                    contentLength = getSingleFileLength();
+                     break;
+                 case AsIs:
+                     contentLength = this.rawBody.getBytes().length;
+@@ -163,6 +166,37 @@ class ReactNativeBlobUtilBody extends RequestBody {
+         return true;
+     }
+ 
++    private long getSingleFileLength() throws IOException {
++        // available() is an int-sized read estimate, not a file length. OkHttp uses
++        // chunked transfer for -1 when a provider cannot report the full length.
++        if (rawBody.startsWith(ReactNativeBlobUtilConst.CONTENT_PREFIX)) {
++            String path = rawBody.substring(ReactNativeBlobUtilConst.CONTENT_PREFIX.length());
++            try (AssetFileDescriptor descriptor = ReactNativeBlobUtilImpl.RCTContext
++                    .getContentResolver().openAssetFileDescriptor(Uri.parse(path), "r")) {
++                return descriptor == null ? -1 : descriptor.getLength();
++            }
++        }
++
++        if (rawBody.startsWith(ReactNativeBlobUtilConst.FILE_PREFIX)) {
++            String path = ReactNativeBlobUtilUtils.normalizePath(
++                    rawBody.substring(ReactNativeBlobUtilConst.FILE_PREFIX.length()));
++            if (ReactNativeBlobUtilUtils.isAsset(path)) {
++                String assetName = path.replace(ReactNativeBlobUtilConst.FILE_PREFIX_BUNDLE_ASSET, "");
++                try (AssetFileDescriptor descriptor = ReactNativeBlobUtilImpl.RCTContext
++                        .getAssets().openFd(assetName)) {
++                    return descriptor.getLength();
++                } catch (FileNotFoundException ex) {
++                    // Compressed APK assets cannot be opened as file descriptors.
++                    return -1;
++                }
++            }
++            File file = new File(path);
++            return file.isFile() ? file.length() : -1;
++        }
++
++        return Base64.decode(rawBody, 0).length;
++    }
++
+     private InputStream getRequestStream() throws Exception {
+ 
+         // upload from storage

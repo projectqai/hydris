@@ -2,7 +2,6 @@ package simcam
 
 import (
 	"image"
-	"runtime"
 	"sync"
 	"time"
 )
@@ -99,7 +98,7 @@ func (r *renderer) render(in *frameInput) *image.RGBA {
 	r.lastView = v
 	r.prepareTris(v, r.meshFor(in, v))
 
-	bands := min(runtime.GOMAXPROCS(0), maxBands, max(r.h/minBandRows, 1))
+	bands := min(renderCores, maxBands, max(r.h/minBandRows, 1))
 	if bands <= 1 {
 		r.drawBand(v, 0, r.h, r.lookups[0])
 	} else {

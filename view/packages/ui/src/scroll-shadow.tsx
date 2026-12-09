@@ -19,6 +19,8 @@ import { cn } from "./lib/utils";
 
 type ScrollShadowSize = "sm" | "default" | "lg";
 
+type ScrollShadowSurface = "card" | "background";
+
 type ScrollableProps = {
   horizontal?: boolean | null;
   scrollEventThrottle?: number;
@@ -38,14 +40,19 @@ const SIZE_STYLES: Record<ScrollShadowSize, Record<Axis, string>> = {
   lg: { vertical: "h-12", horizontal: "w-12" },
 };
 
+const SURFACE_COLOR: Record<ScrollShadowSurface, "card" | "background"> = {
+  card: "card",
+  background: "background",
+};
+
 // a quarter of each size, so an edge is fully shown after a short scroll
 const FADE_DISTANCE: Record<ScrollShadowSize, number> = { sm: 6, default: 8, lg: 12 };
 
 const EDGE_STYLES = StyleSheet.create({
-  verticalStart: { position: "absolute", top: 0, left: 0, right: 0, pointerEvents: "none" },
-  verticalEnd: { position: "absolute", bottom: 0, left: 0, right: 0, pointerEvents: "none" },
-  horizontalStart: { position: "absolute", top: 0, bottom: 0, left: 0, pointerEvents: "none" },
-  horizontalEnd: { position: "absolute", top: 0, bottom: 0, right: 0, pointerEvents: "none" },
+  verticalStart: { position: "absolute", top: -1, left: 0, right: 0, pointerEvents: "none" },
+  verticalEnd: { position: "absolute", bottom: -1, left: 0, right: 0, pointerEvents: "none" },
+  horizontalStart: { position: "absolute", top: 0, bottom: 0, left: -1, pointerEvents: "none" },
+  horizontalEnd: { position: "absolute", top: 0, bottom: 0, right: -1, pointerEvents: "none" },
 });
 
 const GRADIENT_START = { x: 0, y: 0 };
@@ -60,7 +67,7 @@ const EASE_IN_OUT = Easing.bezier(0.42, 0, 0.58, 1);
 // enough stops that the eased curve shows no banding
 const FADE_STEPS = 13;
 
-const FADE_LOCATIONS: readonly [number, number, ...number[]] = [
+export const FADE_LOCATIONS: readonly [number, number, ...number[]] = [
   0,
   1 / FADE_STEPS,
   ...Array.from({ length: FADE_STEPS - 1 }, (_, step) => (step + 2) / FADE_STEPS),
@@ -71,7 +78,7 @@ function withAlpha(rgb: string, alpha: number) {
   return rgb.replace("rgb(", "rgba(").replace(")", `, ${alpha})`);
 }
 
-function fadeColors(color: string): readonly [string, string, ...string[]] {
+export function fadeColors(color: string): readonly [string, string, ...string[]] {
   const fadeAt = (location: number) => withAlpha(color, 1 - EASE_IN_OUT(location));
   const [first, second, ...rest] = FADE_LOCATIONS;
 
@@ -104,12 +111,14 @@ function ScrollShadowEdge({
   axis,
   visibility,
   size,
+  surface,
   metrics,
 }: {
   edge: ScrollEdge;
   axis: Axis;
   visibility: ScrollEdgeVisibility;
   size: ScrollShadowSize;
+  surface: ScrollShadowSurface;
   metrics: ScrollMetricValues;
 }) {
   const t = useThemeColors();
@@ -128,7 +137,7 @@ function ScrollShadowEdge({
   return (
     <Animated.View style={[position, fade]}>
       <LinearGradient
-        colors={fadeColors(t.card)}
+        colors={fadeColors(t[SURFACE_COLOR[surface]])}
         locations={FADE_LOCATIONS}
         start={isStart ? GRADIENT_START : GRADIENT_END[axis]}
         end={isStart ? GRADIENT_END[axis] : GRADIENT_START}
@@ -141,12 +150,14 @@ function ScrollShadowEdge({
 export function ScrollShadow({
   visibility = "auto",
   size = "default",
+  surface = "card",
   disabled = false,
   className,
   children,
 }: {
   visibility?: ScrollEdgeVisibility;
   size?: ScrollShadowSize;
+  surface?: ScrollShadowSurface;
   disabled?: boolean;
   className?: string;
   children: ReactElement<ScrollableProps, Scrollable>;
@@ -184,7 +195,7 @@ export function ScrollShadow({
   const metrics = { offset, viewport, content };
 
   return (
-    <View className={className}>
+    <View className={cn("overflow-hidden", className)}>
       {createElement(animatedScrollable(children.type), {
         ...props,
         key: children.key,
@@ -198,6 +209,7 @@ export function ScrollShadow({
         axis={axis}
         visibility={visibility}
         size={size}
+        surface={surface}
         metrics={metrics}
       />
       <ScrollShadowEdge
@@ -205,6 +217,7 @@ export function ScrollShadow({
         axis={axis}
         visibility={visibility}
         size={size}
+        surface={surface}
         metrics={metrics}
       />
     </View>

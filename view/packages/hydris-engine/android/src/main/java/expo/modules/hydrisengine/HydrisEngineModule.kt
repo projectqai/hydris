@@ -1,6 +1,7 @@
 package expo.modules.hydrisengine
 
 import android.Manifest
+import android.app.Activity
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.ContextCompat
@@ -16,8 +17,7 @@ import kotlin.concurrent.withLock
 class HydrisEngineModule : Module() {
 
   companion object {
-    // HydrisManager uses codes starting at 9000 for HAL runtime requests.
-    // We use 8999 for the JS batch permission request to avoid collision.
+    // HydrisManager uses request codes from 9000 for HAL runtime requests, so this one stays below.
     private const val PERMISSIONS_REQUEST_CODE = 8999
 
     private val permissionLock = ReentrantLock()
@@ -25,8 +25,7 @@ class HydrisEngineModule : Module() {
 
     /**
      * Called from MainActivity.onRequestPermissionsResult to unblock
-     * [requestRequiredPermissions]. Safe to call with any request code —
-     * codes that don't match are ignored.
+     * [requestRequiredPermissions]. Other request codes are ignored.
      */
     fun onPermissionsResult(requestCode: Int) {
       if (requestCode == PERMISSIONS_REQUEST_CODE) {
@@ -35,11 +34,18 @@ class HydrisEngineModule : Module() {
     }
   }
 
+  // the UI has come up: returning to the app need not wait for it again
+  @Volatile private var uiUp = false
+
   override fun definition() = ModuleDefinition {
     Name("HydrisEngine")
 
     OnActivityEntersForeground {
       appContext.currentActivity?.let { HydrisManager.setActivity(it) }
+      // Permissions may have changed in the system settings meanwhile.
+      if (uiUp) {
+        appContext.reactContext?.let { HydrisManager.startService(it, uiReady = true) }
+      }
     }
 
     OnActivityEntersBackground {
@@ -50,26 +56,7 @@ class HydrisEngineModule : Module() {
       val activity = appContext.currentActivity
         ?: throw CodedException("No activity available")
 
-      permissionLock.withLock {
-        val needed = requiredPermissions().filter {
-          ContextCompat.checkSelfPermission(activity, it) != PackageManager.PERMISSION_GRANTED
-        }
-        if (needed.isEmpty()) return@AsyncFunction true
-
-        val latch = CountDownLatch(1)
-        permissionLatch = latch
-
-        activity.runOnUiThread {
-          activity.requestPermissions(needed.toTypedArray(), PERMISSIONS_REQUEST_CODE)
-        }
-
-        latch.await(60, TimeUnit.SECONDS)
-        permissionLatch = null
-
-        requiredPermissions().all {
-          ContextCompat.checkSelfPermission(activity, it) == PackageManager.PERMISSION_GRANTED
-        }
-      }
+      requestViaActivity(activity, requiredPermissions())
     }
 
     AsyncFunction("startEngineService") {
@@ -77,6 +64,22 @@ class HydrisEngineModule : Module() {
         ?: throw CodedException("React context not available")
       HydrisManager.startService(context)
       "started"
+    }
+
+    // Permission dialogs pause the activity: call once the UI is up.
+    AsyncFunction("uiReady") {
+      val context = appContext.reactContext
+        ?: throw CodedException("React context not available")
+      val activity = appContext.currentActivity ?: return@AsyncFunction false
+
+      val granted =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+          requestViaActivity(activity, listOf(Manifest.permission.POST_NOTIFICATIONS))
+      uiUp = true
+      // Posts the notification if just permitted, and lets the engine ask for
+      // what it needs, one dialog after the other.
+      HydrisManager.startService(context, uiReady = true)
+      granted
     }
 
     AsyncFunction("stopEngine") {
@@ -87,7 +90,32 @@ class HydrisEngineModule : Module() {
     }
 
     AsyncFunction("isRunning") {
-      HydrisManager.isRunning()
+      val context = appContext.reactContext
+        ?: throw CodedException("React context not available")
+      HydrisManager.isRunning(context)
+    }
+  }
+
+  /**
+   * Asks for whichever of [permissions] are missing, in one system dialog.
+   * Returns whether all of them are granted afterwards.
+   */
+  private fun requestViaActivity(activity: Activity, permissions: List<String>): Boolean {
+    fun granted(permission: String) =
+      ContextCompat.checkSelfPermission(activity, permission) == PackageManager.PERMISSION_GRANTED
+
+    return permissionLock.withLock {
+      val needed = permissions.filterNot(::granted)
+      if (needed.isEmpty()) return@withLock true
+
+      val latch = CountDownLatch(1)
+      permissionLatch = latch
+      activity.runOnUiThread {
+        activity.requestPermissions(needed.toTypedArray(), PERMISSIONS_REQUEST_CODE)
+      }
+      latch.await(60, TimeUnit.SECONDS)
+      permissionLatch = null
+      permissions.all(::granted)
     }
   }
 

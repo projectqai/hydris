@@ -1,3 +1,9 @@
+import {
+  type MapViewState,
+  type WireDelta,
+  writeWireEntity,
+} from "@hydris/map-engine/engine/map-delta";
+import { rectangleCorners } from "@hydris/map-engine/geometry/rectangle";
 import type {
   ActiveSensorSectors,
   Affiliation,
@@ -13,6 +19,7 @@ import {
   destination,
   destinationDegrees,
 } from "@hydris/map-engine/utils/geodesic-circle";
+import { isHiddenDetection } from "@hydris/map-engine/utils/shape-visibility";
 import type {
   PlanarCircle,
   PlanarGeometry,
@@ -34,23 +41,10 @@ export type ChangeSet = {
   version: number;
   updatedIds: Set<string>;
   deletedIds: Set<string>;
+  /** not in the shown world at the shown instant; history only, never a delete */
+  leftIds: Set<string>;
   geoChanged: boolean;
   fullClear?: boolean;
-  // written by this client rather than streamed in, so it skips the render throttle
-  local?: boolean;
-};
-
-export type SerializedEntityData = Omit<EntityData, "activeSectors"> & {
-  activeSectors?: string[];
-};
-
-export type SerializedDelta = {
-  version: number;
-  geoChanged: boolean;
-  entities: SerializedEntityData[];
-  removed: string[];
-  fullRebuild?: boolean;
-  local?: boolean;
 };
 
 const AFFILIATION: Record<TrackStatus, Affiliation> = {
@@ -135,7 +129,7 @@ function extractGeometry(geom: PlanarGeometry): ShapeGeometry | undefined {
 
   switch (plane.case) {
     case "polygon": {
-      const poly = plane.value as PlanarPolygon;
+      const poly = plane.value;
       if (!poly.outer) return undefined;
       return {
         type: "polygon",
@@ -145,9 +139,9 @@ function extractGeometry(geom: PlanarGeometry): ShapeGeometry | undefined {
       };
     }
     case "line":
-      return { type: "polyline", points: ringToPositions(plane.value as PlanarRing), lineStyle };
+      return { type: "polyline", points: ringToPositions(plane.value), lineStyle };
     case "circle": {
-      const circle = plane.value as PlanarCircle;
+      const circle = plane.value;
       if (!circle.center || !circle.radiusM) return undefined;
       const center: GeoPosition = { lat: circle.center.latitude, lng: circle.center.longitude };
       const shape = circleToPolygon(center, circle.radiusM, circle.innerRadiusM);
@@ -232,9 +226,69 @@ function readLineKind(entity: Entity, pointCount: number): "range" | "freeform" 
   return hasLength && !hasBearing ? "freeform" : "range";
 }
 
-export function readDrawing(entity: Entity): DrawnShape | undefined {
-  if (!isDrawn(entity)) return undefined;
+type DrawnRead =
+  | { kind: "drawing"; drawing: DrawnShape }
+  | { kind: "plain polygon" }
+  | { kind: "unreadable" };
 
+const CORNER_TOLERANCE_DEG = 1e-7;
+
+// the two depth edges leave their endpoints at right angles; the far edge
+// closes between them, so on a long shape its corners are not square.
+function isToolRectangle(corners: readonly GeoPosition[], holeCount: number): boolean {
+  const [first, second, third, fourth, closing] = corners;
+
+  if (corners.length !== 5 || holeCount > 0 || !first || !second || !third || !fourth || !closing) {
+    return false;
+  }
+
+  const near = (a: GeoPosition, b: GeoPosition) =>
+    Math.abs(a.lat - b.lat) < CORNER_TOLERANCE_DEG &&
+    Math.abs(a.lng - b.lng) < CORNER_TOLERANCE_DEG;
+
+  const [, , rebuiltThird, rebuiltFourth] = rectangleCorners(first, second, third);
+
+  return near(third, rebuiltThird) && near(fourth, rebuiltFourth) && near(closing, first);
+}
+
+export function readDrawing(entity: Entity): DrawnShape | undefined {
+  const read = isDrawn(entity) ? readDrawn(entity) : undefined;
+
+  return read?.kind === "drawing" ? read.drawing : undefined;
+}
+
+function readDrawn(entity: Entity): DrawnRead {
+  const plane = entity.shape?.geometry?.planar?.plane;
+
+  if (plane?.case === "polygon") return readPolygon(plane.value);
+
+  const drawing = readToolShape(entity);
+
+  return drawing ? { kind: "drawing", drawing } : { kind: "unreadable" };
+}
+
+function readPolygon(polygon: PlanarPolygon): DrawnRead {
+  const corners = polygon.outer?.points ?? [];
+  const vertices = corners.length < 4 ? undefined : readPlanarPoints(corners);
+
+  if (!vertices) return { kind: "unreadable" };
+
+  const positions = vertices.map((vertex) =>
+    vertex.type === "coordinate" ? vertex.position : vertex.lastKnownPosition,
+  );
+
+  if (!isToolRectangle(positions, polygon.holes.length)) return { kind: "plain polygon" };
+
+  return {
+    kind: "drawing",
+    drawing: {
+      kind: "rectangle",
+      points: positions.slice(0, 3).map((position) => ({ type: "coordinate", position })),
+    },
+  };
+}
+
+function readToolShape(entity: Entity): DrawnShape | undefined {
   const plane = entity.shape?.geometry?.planar?.plane;
   switch (plane?.case) {
     case "line": {
@@ -300,25 +354,6 @@ export function readDrawing(entity: Entity): DrawnShape | undefined {
         ],
       };
     }
-    case "polygon": {
-      // the rectangle tool is the only thing that draws a polygon, so one that
-      // is ours is a rectangle. its three placed corners rebuild it exactly.
-      // the two depth edges leave their endpoints at right angles; the far edge
-      // closes between them, so on a long shape its corners are not square.
-      const corners = plane.value.outer?.points ?? [];
-      if (corners.length < 4) return undefined;
-      const vertices = readPlanarPoints(corners);
-      if (!vertices) return undefined;
-      const positions = vertices
-        .slice(0, 3)
-        .map((vertex) =>
-          vertex.type === "coordinate" ? vertex.position : vertex.lastKnownPosition,
-        );
-      return {
-        kind: "rectangle",
-        points: positions.map((position) => ({ type: "coordinate", position })),
-      };
-    }
     default:
       return undefined;
   }
@@ -340,7 +375,8 @@ function imageBbox(center: GeoPosition, widthM: number, heightM: number) {
 
 export function transformEntity(entity: Entity): Omit<EntityData, "activeSectors"> | null {
   const drawnEntity = isDrawn(entity);
-  const drawn = readDrawing(entity);
+  const read = drawnEntity ? readDrawn(entity) : undefined;
+  const drawn = read?.kind === "drawing" ? read.drawing : undefined;
   const anchored = drawn?.points.some((point) => point.type === "entity") ?? false;
   // a ring set is labelled ring by ring, and only a path carries labels
   const labelledByPath = drawn?.rings !== undefined;
@@ -352,7 +388,9 @@ export function transformEntity(entity: Entity): Omit<EntityData, "activeSectors
   const pathKind = pathPoints ? drawn?.kind : undefined;
   const pathRings = pathPoints ? drawn?.rings : undefined;
   const pathRadiusM = pathPoints ? drawn?.radiusM : undefined;
-  const shape = drawsOnlyAsPath || (drawnEntity && !drawn) ? undefined : extractShape(entity);
+
+  const shape = drawsOnlyAsPath || read?.kind === "unreadable" ? undefined : extractShape(entity);
+
   const hasPosition = hasGeo(entity);
   const layerComponent = entity.mapLayer;
   let mapLayer: EntityData["mapLayer"];
@@ -439,11 +477,11 @@ function computeDetectorSectors(
 
     const detectorId = entity.detection?.detectorEntityId;
     const azimuth = entity.bearing?.azimuth;
-    const elevation = entity.bearing?.elevation;
+    const width = entity.bearing?.azimuthExtentDeg ?? 0;
 
-    if (detectorId === undefined || azimuth === undefined || elevation === undefined) continue;
+    if (detectorId === undefined || azimuth === undefined) continue;
 
-    const sectors: ActiveSensorSectors = degreesToSectors([{ mid: azimuth, width: elevation }]);
+    const sectors: ActiveSensorSectors = degreesToSectors([{ mid: azimuth, width }]);
 
     if (sectors.size > 0) {
       const existing = detectorSectors.get(detectorId) ?? new Set();
@@ -457,164 +495,224 @@ function computeDetectorSectors(
   return detectorSectors;
 }
 
-function serializeEntity(
-  e: Omit<EntityData, "activeSectors">,
-  activeSectors?: ActiveSensorSectors,
-): SerializedEntityData {
-  return {
-    ...e,
-    activeSectors: activeSectors ? Array.from(activeSectors) : undefined,
-  };
-}
+type DrawnEntity = Pick<EntityData, "id" | "shape" | "isDetection">;
 
-export function deserializeEntity(e: SerializedEntityData): EntityData {
-  return {
-    ...e,
-    activeSectors: e.activeSectors
-      ? (new Set(e.activeSectors) as EntityData["activeSectors"])
-      : undefined,
-  };
-}
+// the ids an entity draws as its own parts, which the map shows even when it hides them on their own
+function* partIds(
+  entity: Pick<EntityData, "assemblyOutlineIds" | "coverageEntityIds" | "pathPoints">,
+): Generator<string> {
+  yield* entity.assemblyOutlineIds ?? [];
+  yield* entity.coverageEntityIds ?? [];
 
-let isFirstBuild = true;
-const accumulatedUpdatedIds = new Set<string>();
-const accumulatedDeletedIds = new Set<string>();
-let accumulatedGeoChanged = false;
-let accumulatedVersion = 0;
-let accumulatedFullClear = false;
-let accumulatedLocal = false;
-let cachedDelta: SerializedDelta | null = null;
-let cachedVersion = -1;
-
-export function accumulateChanges(change: ChangeSet): void {
-  if (change.fullClear) {
-    accumulatedUpdatedIds.clear();
-    accumulatedDeletedIds.clear();
-    accumulatedFullClear = true;
-    for (const id of change.updatedIds) {
-      accumulatedUpdatedIds.add(id);
-    }
-  } else {
-    if (change.local) accumulatedLocal = true;
-    for (const id of change.updatedIds) {
-      accumulatedUpdatedIds.add(id);
-      accumulatedDeletedIds.delete(id);
-    }
-    for (const id of change.deletedIds) {
-      accumulatedDeletedIds.add(id);
-      accumulatedUpdatedIds.delete(id);
-    }
+  for (const point of entity.pathPoints ?? []) {
+    if (point.type === "entity") yield point.entityId;
   }
-  accumulatedGeoChanged = accumulatedGeoChanged || change.geoChanged;
-  accumulatedVersion = change.version;
 }
 
-export function buildDelta(
-  entities: Map<string, Entity>,
-  detectionEntityIds: Set<string>,
-): SerializedDelta {
-  if (cachedDelta && cachedVersion === accumulatedVersion) {
-    return cachedDelta;
+function isHiddenOnMap(
+  entity: DrawnEntity,
+  view: MapViewState,
+  drawnAsPart: Pick<ReadonlySet<string>, "has">,
+): boolean {
+  return (
+    isHiddenDetection(entity, view.detectionsVisible, view.selectedId) &&
+    !drawnAsPart.has(entity.id)
+  );
+}
+
+function takeChangedSectors(
+  sentSectors: Map<string, string>,
+  detectorSectors: Map<string, ActiveSensorSectors>,
+): string[] {
+  const changed: string[] = [];
+
+  for (const [detectorId, sectors] of detectorSectors) {
+    const key = [...sectors].sort().join(",");
+
+    if (sentSectors.get(detectorId) === key) continue;
+
+    sentSectors.set(detectorId, key);
+    changed.push(detectorId);
   }
 
-  const detectorSectors = computeDetectorSectors(entities, detectionEntityIds);
-  let result: SerializedDelta;
+  for (const detectorId of sentSectors.keys()) {
+    if (detectorSectors.has(detectorId)) continue;
 
-  if (isFirstBuild || accumulatedFullClear) {
-    isFirstBuild = false;
-    accumulatedFullClear = false;
-    const version = accumulatedVersion;
-    accumulatedUpdatedIds.clear();
-    accumulatedDeletedIds.clear();
-    accumulatedGeoChanged = false;
+    sentSectors.delete(detectorId);
+    changed.push(detectorId);
+  }
 
-    const serialized: SerializedEntityData[] = [];
-    for (const entity of entities.values()) {
-      const transformed = transformEntity(entity);
-      if (transformed) {
-        serialized.push(serializeEntity(transformed, detectorSectors.get(entity.id)));
+  return changed;
+}
+
+export type DeltaBuilder = {
+  accumulate: (change: ChangeSet) => void;
+  rebuild: () => void;
+  setView: (view: MapViewState) => void;
+  build: (entities: Map<string, Entity>, detectionEntityIds: Set<string>) => WireDelta;
+};
+
+const sameView = (a: MapViewState, b: MapViewState) =>
+  a.detectionsVisible === b.detectionsVisible &&
+  a.selectedId === b.selectedId &&
+  a.trackedId === b.trackedId;
+
+// one per map, so a change one map takes is never hidden from another
+export function createDeltaBuilder(initialView: MapViewState): DeltaBuilder {
+  let fullRebuild = true;
+  const updatedIds = new Set<string>();
+  // deleted, or left the shown instant: the map drops both alike
+  const removedIds = new Set<string>();
+  let geoChanged = false;
+  const sentSectors = new Map<string, string>();
+  let view = initialView;
+  let sentView = initialView;
+  // grows until a full rebuild, so nothing the map draws as a part is ever withheld
+  const parts = new Set<string>();
+  // the map holds no state of these, so they go out with their current state once it shows them
+  const withheld = new Set<string>();
+
+  const clear = () => {
+    updatedIds.clear();
+    removedIds.clear();
+    geoChanged = false;
+  };
+
+  const remove = (id: string) => {
+    removedIds.add(id);
+    updatedIds.delete(id);
+  };
+
+  const rebuild = () => {
+    fullRebuild = true;
+    clear();
+  };
+
+  return {
+    accumulate: (change) => {
+      if (change.fullClear) rebuild();
+
+      if (fullRebuild) return;
+
+      for (const id of change.updatedIds) {
+        updatedIds.add(id);
+        removedIds.delete(id);
       }
-    }
-    result = {
-      version,
-      geoChanged: true,
-      entities: serialized,
-      removed: [],
-      fullRebuild: true,
-    };
-  } else {
-    const changed: SerializedEntityData[] = [];
-    const removed: string[] = Array.from(accumulatedDeletedIds);
 
-    const affectedDetectorIds = new Set<string>();
-    for (const [detectorId] of detectorSectors) {
-      affectedDetectorIds.add(detectorId);
-    }
+      for (const id of change.deletedIds) remove(id);
 
-    const idsToProcess = new Set(accumulatedUpdatedIds);
-    for (const detectorId of affectedDetectorIds) {
-      idsToProcess.add(detectorId);
-    }
+      for (const id of change.leftIds) remove(id);
 
-    for (const id of idsToProcess) {
-      const entity = entities.get(id);
-      if (entity) {
+      geoChanged = geoChanged || change.geoChanged;
+    },
+    rebuild,
+    setView: (next) => {
+      view = next;
+    },
+    build: (entities, detectionEntityIds) => {
+      const detectorSectors = computeDetectorSectors(entities, detectionEntityIds);
+      const rebuild = fullRebuild;
+      const removed = Array.from(removedIds);
+      let ids: Iterable<string>;
+
+      if (rebuild) {
+        fullRebuild = false;
+        sentSectors.clear();
+        parts.clear();
+        withheld.clear();
+        takeChangedSectors(sentSectors, detectorSectors);
+        ids = entities.keys();
+      } else {
+        for (const id of removedIds) withheld.delete(id);
+
+        ids = new Set([...updatedIds, ...takeChangedSectors(sentSectors, detectorSectors)]);
+      }
+
+      const changed = new Map<string, Omit<EntityData, "activeSectors">>();
+
+      for (const id of ids) {
+        const entity = entities.get(id);
+
+        if (!entity) continue;
+
         const transformed = transformEntity(entity);
+
         if (transformed) {
-          changed.push(serializeEntity(transformed, detectorSectors.get(id)));
-        } else if (accumulatedUpdatedIds.has(id)) {
+          changed.set(id, transformed);
+        } else if (updatedIds.has(id)) {
           removed.push(id);
+          withheld.delete(id);
         }
       }
-    }
 
-    const geoChanged = accumulatedGeoChanged || removed.length > 0;
-    const version = accumulatedVersion;
+      const viewChanged = rebuild || !sameView(view, sentView);
+      const revealed = new Set(viewChanged ? withheld : []);
 
-    accumulatedUpdatedIds.clear();
-    accumulatedDeletedIds.clear();
-    accumulatedGeoChanged = false;
+      for (const transformed of changed.values()) {
+        for (const id of partIds(transformed)) {
+          if (parts.has(id)) continue;
 
-    result = { version, geoChanged, entities: changed, removed, local: accumulatedLocal };
-  }
+          parts.add(id);
 
-  accumulatedLocal = false;
-  cachedDelta = result;
-  cachedVersion = result.version;
-  return result;
+          if (withheld.has(id)) revealed.add(id);
+        }
+      }
+
+      for (const id of revealed) {
+        const entity = entities.get(id);
+
+        if (changed.has(id) || !entity) continue;
+
+        const transformed = transformEntity(entity);
+
+        if (transformed) changed.set(id, transformed);
+      }
+
+      const delta: WireDelta = { geoChanged: rebuild || geoChanged, entities: [], removed };
+
+      if (rebuild) delta.fullRebuild = true;
+
+      if (viewChanged) delta.view = view;
+
+      for (const [id, transformed] of changed) {
+        if (!isHiddenOnMap(transformed, view, parts)) {
+          withheld.delete(id);
+          delta.entities.push(
+            writeWireEntity({ ...transformed, activeSectors: detectorSectors.get(id) }),
+          );
+        } else if (!withheld.has(id)) {
+          // the map may still draw an earlier state of it
+          if (!rebuild) removed.push(id);
+
+          withheld.add(id);
+        }
+      }
+
+      sentView = view;
+      clear();
+
+      return delta;
+    },
+  };
 }
 
-export function* buildDeltaChunked(
-  entities: Map<string, Entity>,
-  detectionEntityIds: Set<string>,
-  chunkSize: number,
-): Generator<SerializedDelta> {
-  const delta = buildDelta(entities, detectionEntityIds);
-
+export function* chunkDelta(delta: WireDelta, chunkSize: number): Generator<WireDelta> {
   if (delta.entities.length <= chunkSize) {
     yield delta;
     return;
   }
 
   for (let i = 0; i < delta.entities.length; i += chunkSize) {
+    const last = i + chunkSize >= delta.entities.length;
+
     yield {
-      version: delta.version,
       geoChanged: delta.geoChanged,
       entities: delta.entities.slice(i, i + chunkSize),
       removed: i === 0 ? delta.removed : [],
       fullRebuild: i === 0 ? delta.fullRebuild : undefined,
-      local: delta.local,
+      // with the last chunk, so the map shows the view only once it holds what the view reveals
+      view: last ? delta.view : undefined,
+      moreChunks: last ? undefined : true,
     };
   }
-}
-
-export function resetDeltaState(): void {
-  isFirstBuild = true;
-  accumulatedUpdatedIds.clear();
-  accumulatedDeletedIds.clear();
-  accumulatedGeoChanged = false;
-  accumulatedFullClear = false;
-  accumulatedLocal = false;
-  cachedDelta = null;
-  cachedVersion = -1;
 }

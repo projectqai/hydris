@@ -20,25 +20,29 @@ import (
 const entityTTL = 45 * time.Second // lifetime for discovered device entities
 
 func halConfigSchema() *structpb.Struct {
-	s, _ := structpb.NewStruct(map[string]interface{}{
-		"type": "object",
-		"properties": map[string]interface{}{
-			"serial": map[string]interface{}{
-				"type":    "boolean",
-				"title":   "Serial Ports",
-				"default": true,
-			},
-			"bluetooth": map[string]interface{}{
-				"type":    "boolean",
-				"title":   "Bluetooth",
-				"default": true,
-			},
-			"camera": map[string]interface{}{
-				"type":    "boolean",
-				"title":   "Cameras",
-				"default": false,
-			},
+	properties := map[string]interface{}{
+		"serial": map[string]interface{}{
+			"type":    "boolean",
+			"title":   "Serial Ports",
+			"default": true,
 		},
+		"bluetooth": map[string]interface{}{
+			"type":    "boolean",
+			"title":   "Bluetooth",
+			"default": true,
+		},
+		"camera": map[string]interface{}{
+			"type":    "boolean",
+			"title":   "Cameras",
+			"default": false,
+		},
+	}
+	if hal.LocationSupported() {
+		properties["location"] = locationSchema()
+	}
+	s, _ := structpb.NewStruct(map[string]interface{}{
+		"type":       "object",
+		"properties": properties,
 	})
 	return s
 }
@@ -79,7 +83,11 @@ func Run(ctx context.Context, logger *slog.Logger, _ string) error {
 
 		enableSerial := true
 		enableBLE := true
+		locationMode := locationAuto
 		if entity.Config != nil && entity.Config.Value != nil {
+			if v, ok := entity.Config.Value.Fields["location"]; ok {
+				locationMode = v.GetStringValue()
+			}
 			if v, ok := entity.Config.Value.Fields["serial"]; ok {
 				enableSerial = v.GetBoolValue()
 			}
@@ -108,6 +116,11 @@ func Run(ctx context.Context, logger *slog.Logger, _ string) error {
 			defer stop()
 		} else {
 			expireDevicesByClass(ctx, logger, worldClient, "ble")
+		}
+
+		if accuracy, ok := locationAccuracy(locationMode); ok {
+			logger.Info("self location enabled", "mode", locationMode, "accuracy", accuracy)
+			go watchLocation(ctx, logger, worldClient, accuracy)
 		}
 
 		// Poll local sensors (battery, CPU temp, barometer, etc.)
@@ -240,7 +253,7 @@ func pollSensors(ctx context.Context, logger *slog.Logger, client worldpb.WorldS
 }
 
 func pushSensorMetrics(ctx context.Context, logger *slog.Logger, client worldpb.WorldServiceClient) {
-	now := timestamppb.Now()
+	now := timestamppb.New(time.Now())
 
 	var metrics []*worldpb.Metric
 	for _, r := range hal.ReadSensors() {
@@ -295,6 +308,15 @@ func pushBLEEntities(ctx context.Context, logger *slog.Logger,
 			label = device.Address
 		}
 
+		var mfg []*worldpb.BleManufacturerData
+		for _, m := range device.ManufacturerData {
+			mfg = append(mfg, &worldpb.BleManufacturerData{CompanyId: uint32(m.CompanyID), Data: m.Data})
+		}
+		var svcData []*worldpb.BleServiceData
+		for _, sd := range device.ServiceData {
+			svcData = append(svcData, &worldpb.BleServiceData{Uuid: sd.UUID, Data: sd.Data})
+		}
+
 		e := &worldpb.Entity{
 			Id:    fmt.Sprintf("ble.device.%s", sanitizeID(device.Address)),
 			Label: proto.String(label),
@@ -309,6 +331,9 @@ func pushBLEEntities(ctx context.Context, logger *slog.Logger,
 					Address:      proto.String(device.Address),
 					Name:         proto.String(device.Name),
 					ServiceUuids: device.ServiceUUIDs,
+
+					ManufacturerData: mfg,
+					ServiceData:      svcData,
 				},
 			},
 		}
@@ -316,6 +341,17 @@ func pushBLEEntities(ctx context.Context, logger *slog.Logger,
 			rssi := int32(device.RSSI)
 			e.Link = &worldpb.LinkComponent{
 				RssiDbm: &rssi,
+			}
+		}
+		// Raw advertisement payload (manufacturer/service data) as AD structures.
+		if adv := device.AdvertisementBytes(); len(adv) > 0 {
+			e.Capture = &worldpb.CaptureComponent{
+				Payload:     adv,
+				ContentType: proto.String(hal.BLEAdvertisementContentType),
+				CapturedBy:  proto.String("hal.service"),
+			}
+			if !device.LastSeen.IsZero() {
+				e.Capture.CapturedAt = timestamppb.New(device.LastSeen)
 			}
 		}
 		entities = append(entities, e)

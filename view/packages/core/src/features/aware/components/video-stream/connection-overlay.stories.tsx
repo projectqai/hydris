@@ -59,9 +59,9 @@ export const Failed: Story = {
 };
 
 export const FailedWithError: Story = {
-  args: { state: "failed", error: "WHEP error: 404" },
+  args: { state: "failed", error: "Media session error: 404" },
   play: async ({ canvas }) => {
-    await expect(canvas.getByText("WHEP error: 404")).toBeVisible();
+    await expect(canvas.getByText("Media session error: 404")).toBeVisible();
     await expect(canvas.queryByText("Connection failed")).toBeNull();
   },
 };

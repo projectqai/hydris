@@ -1,59 +1,47 @@
 import { Code, ConnectError } from "@connectrpc/connect";
+import { toast } from "@hydris/ui/lib/sonner";
 import type { TaskExecutionTarget } from "@projectqai/proto/tasking";
 import { TaskStatus } from "@projectqai/proto/world";
 import { useRef, useState } from "react";
 
-import { useEntityStore } from "../../features/aware/store/entity-store";
-import { toast } from "../sonner";
+import {
+  assertShowingLive,
+  getLiveEntity,
+  useEntityStore,
+} from "../../features/aware/store/entity-store";
+import { errorMessage } from "./error-message";
 import { isFresherThan, toastOutcome } from "./task-outcomes";
 import { getTaskableLabel, timestampToMs } from "./use-track-utils";
 import { worldClient } from "./world-client";
 
-export function useRunTask({ successToast }: { successToast?: string } = {}) {
-  const [isPending, setIsPending] = useState(false);
-  const [error, setError] = useState<Error | null>(null);
+async function runTask(entityId: string, target?: TaskExecutionTarget, successToast?: string) {
+  assertShowingLive();
 
-  const runTask = async (entityId: string, target?: TaskExecutionTarget) => {
-    setIsPending(true);
-    setError(null);
+  const taskable = getLiveEntity(entityId);
+  const response = await worldClient.runTask({ entityId, target });
 
-    const taskable = useEntityStore.getState().entities.get(entityId);
+  if (response.status === TaskStatus.TaskStatusFailed) {
+    throw new Error(response.humanReadableReason || "Task failed");
+  }
 
-    try {
-      const response = await worldClient.runTask({ entityId, target });
+  if (response.status === TaskStatus.TaskStatusInvalid) {
+    throw new Error(response.humanReadableReason || "Invalid task request");
+  }
 
-      if (response.status === TaskStatus.TaskStatusFailed) {
-        throw new Error(response.humanReadableReason || "Task failed");
-      }
+  toastOutcome(response.executionId || entityId, {
+    label: taskable ? getTaskableLabel(taskable) : entityId,
+    since: taskable?.lifetime?.fresh,
+    successToast,
+  });
 
-      if (response.status === TaskStatus.TaskStatusInvalid) {
-        throw new Error(response.humanReadableReason || "Invalid task request");
-      }
-
-      toastOutcome(response.executionId || entityId, {
-        label: taskable ? getTaskableLabel(taskable) : entityId,
-        since: taskable?.lifetime?.fresh,
-        successToast,
-      });
-
-      return response;
-    } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      setError(error);
-      throw error;
-    } finally {
-      setIsPending(false);
-    }
-  };
-
-  return { runTask, isPending, error };
+  return response;
 }
 
-// The server's own message, without the status code prefix the client adds
-function errorMessage(err: unknown) {
-  if (err instanceof ConnectError) return err.rawMessage;
-
-  return err instanceof Error ? err.message : "";
+export function useRunTask({ successToast }: { successToast?: string } = {}) {
+  return {
+    runTask: (entityId: string, target?: TaskExecutionTarget) =>
+      runTask(entityId, target, successToast),
+  };
 }
 
 type StartedRun = { executionId: string; since: number };
@@ -61,60 +49,169 @@ type StartedRun = { executionId: string; since: number };
 // The request returns before its run reaches the store, so the run is awaited until it arrives.
 // A run that shows up and is removed later, e.g. cleared by an operator or dropped by the engine
 // to make room for newer runs, is not awaited forever.
-function useAwaitingRun(started: StartedRun | undefined) {
-  const [seen, setSeen] = useState<StartedRun>();
+type AwaitedRun = { run: StartedRun; seen: boolean };
 
-  const run = useEntityStore((s) => {
-    if (started === undefined) return "none";
+type RunPhase =
+  | { kind: "idle" }
+  | { kind: "requesting"; cancelHeld: boolean }
+  | ({ kind: "awaiting" } & AwaitedRun)
+  | {
+      kind: "cancelling";
+      executionId: string;
+      cancelledBeforeArrival: boolean;
+      awaiting?: AwaitedRun;
+    };
 
-    const entity = s.entities.get(started.executionId);
+type Sighting = "missing" | "stale" | "arrived";
+
+type RunEvent =
+  | { type: "request" }
+  | { type: "requestFailed" }
+  | { type: "requestAccepted"; run: StartedRun }
+  | { type: "cancelHeld" }
+  | { type: "cancelSent"; executionId: string }
+  | { type: "cancelFailed"; executionId: string }
+  | { type: "cancelAccepted"; executionId: string; inStore: boolean };
+
+const IDLE: RunPhase = { kind: "idle" };
+
+function awaitedRun(phase: RunPhase): AwaitedRun | undefined {
+  if (phase.kind === "awaiting") return phase;
+
+  return phase.kind === "cancelling" ? phase.awaiting : undefined;
+}
+
+function settle(awaited: AwaitedRun, sighting: Sighting | undefined): AwaitedRun | undefined {
+  if (sighting === "arrived") return undefined;
+
+  if (sighting === "missing") return awaited.seen ? undefined : awaited;
+
+  return awaited.seen ? awaited : { run: awaited.run, seen: true };
+}
+
+function awaitOrRest(awaited: AwaitedRun | undefined): RunPhase {
+  return awaited ? { kind: "awaiting", ...awaited } : IDLE;
+}
+
+// `underway` is the run the control shows as underway. Before this screen's own request reaches the
+// store, a cancel goes to the requested run. After that, it goes to `underway`.
+function cancelTarget(awaited: AwaitedRun | undefined, underway: string | undefined) {
+  return awaited?.run.executionId ?? underway;
+}
+
+function next(phase: RunPhase, event: RunEvent): RunPhase {
+  switch (event.type) {
+    case "request":
+      return { kind: "requesting", cancelHeld: false };
+
+    case "requestFailed":
+      return phase.kind === "requesting" ? IDLE : phase;
+
+    case "requestAccepted": {
+      const awaiting = { run: event.run, seen: false };
+
+      if (phase.kind === "requesting" && phase.cancelHeld) {
+        return {
+          kind: "cancelling",
+          executionId: event.run.executionId,
+          cancelledBeforeArrival: false,
+          awaiting,
+        };
+      }
+
+      return { kind: "awaiting", ...awaiting };
+    }
+
+    case "cancelHeld":
+      return phase.kind === "requesting" ? { kind: "requesting", cancelHeld: true } : phase;
+
+    case "cancelSent":
+      return {
+        kind: "cancelling",
+        executionId: event.executionId,
+        cancelledBeforeArrival: false,
+        awaiting: awaitedRun(phase),
+      };
+
+    case "cancelFailed":
+      if (phase.kind !== "cancelling" || phase.executionId !== event.executionId) return phase;
+
+      return awaitOrRest(phase.awaiting);
+
+    // A run cancelled before it reached the store arrives already ended, or not at all.
+    case "cancelAccepted":
+      if (phase.kind !== "cancelling" || phase.executionId !== event.executionId) return phase;
+
+      return {
+        kind: "cancelling",
+        executionId: phase.executionId,
+        cancelledBeforeArrival: !event.inStore,
+      };
+  }
+}
+
+function observe(
+  phase: RunPhase,
+  sighting: Sighting | undefined,
+  underway: string | undefined,
+): RunPhase | undefined {
+  if (phase.kind === "awaiting") {
+    const awaiting = settle(phase, sighting);
+
+    return awaiting === phase ? undefined : awaitOrRest(awaiting);
+  }
+
+  if (phase.kind !== "cancelling") return undefined;
+
+  const awaiting = phase.awaiting && settle(phase.awaiting, sighting);
+
+  if (!phase.cancelledBeforeArrival && phase.executionId !== cancelTarget(awaiting, underway)) {
+    return awaitOrRest(awaiting);
+  }
+
+  return awaiting === phase.awaiting ? undefined : { ...phase, awaiting };
+}
+
+function useSighting(awaited: AwaitedRun | undefined): Sighting | undefined {
+  return useEntityStore(() => {
+    if (awaited === undefined) return undefined;
+
+    const entity = getLiveEntity(awaited.run.executionId);
 
     if (!entity) return "missing";
 
-    return isFresherThan(entity, started.since) ? "arrived" : "stale";
+    return isFresherThan(entity, awaited.run.since) ? "arrived" : "stale";
   });
-
-  if (run !== "none" && run !== "missing" && seen !== started) setSeen(started);
-
-  return run === "stale" || (run === "missing" && seen !== started);
 }
 
-type Cancel =
-  // Tapped while the request is on its way, so it waits for the run's id
-  | { phase: "held" }
-  | { phase: "sent"; executionId: string }
-  // Accepted before the run reached the store. The run can still arrive, ended, until the engine
-  // drops it, and must not offer cancel again then.
-  | { phase: "accepted"; executionId: string };
-
-// `underway` is the run the control shows underway. A cancel goes to it once this screen's own
-// request has reached the store, and to the requested run before that.
 export function useRunTaskable(options?: { successToast?: string; underway?: string }) {
-  const { runTask, isPending } = useRunTask(options);
   const { cancel: cancelTask } = useCancelTask();
-  const [started, setStarted] = useState<StartedRun>();
-  const [cancel, setCancel] = useState<Cancel>();
+  const [stored, setPhase] = useState<RunPhase>(IDLE);
   // Resolves with the run's id once the engine has the run, or undefined if the request failed
   const request = useRef<Promise<string | undefined>>(undefined);
-  const awaiting = useAwaitingRun(started);
-  const cancelTarget = awaiting ? started?.executionId : options?.underway;
+  const underway = options?.underway;
+  const sighting = useSighting(awaitedRun(stored));
+  const observed = observe(stored, sighting, underway);
 
-  const aimed =
-    cancel !== undefined && cancel.phase !== "held" && cancel.executionId === cancelTarget;
+  if (observed) setPhase(observed);
 
-  const current = cancel?.phase === "held" || aimed ? cancel : undefined;
+  const phase = observed ?? stored;
+  const update = (event: RunEvent) => setPhase((current) => next(current, event));
+  const awaited = awaitedRun(phase);
+  const target = cancelTarget(awaited, underway);
 
-  if (cancel?.phase === "sent" && current === undefined) setCancel(undefined);
+  const cancelling =
+    (phase.kind === "requesting" && phase.cancelHeld) ||
+    (phase.kind === "cancelling" && phase.executionId === target);
 
-  const start = async (taskableId: string, target: TaskExecutionTarget | undefined) => {
-    const taskable = useEntityStore.getState().entities.get(taskableId);
-    const since = timestampToMs(taskable?.lifetime?.fresh);
+  const start = async (taskableId: string, taskTarget: TaskExecutionTarget | undefined) => {
+    const since = timestampToMs(getLiveEntity(taskableId)?.lifetime?.fresh);
 
     try {
-      const response = await runTask(taskableId, target);
+      const response = await runTask(taskableId, taskTarget, options?.successToast);
       const executionId = response.executionId || taskableId;
 
-      setStarted({ executionId, since });
+      update({ type: "requestAccepted", run: { executionId, since } });
 
       return executionId;
     } catch (err) {
@@ -124,63 +221,65 @@ export function useRunTaskable(options?: { successToast?: string; underway?: str
         toast.error(errorMessage(err) || "Task failed");
       }
 
+      update({ type: "requestFailed" });
+
       return undefined;
     }
   };
 
-  const run = async (taskableId: string, target?: TaskExecutionTarget) => {
-    setCancel(undefined);
-    request.current = start(taskableId, target);
+  const run = async (taskableId: string, taskTarget?: TaskExecutionTarget) => {
+    update({ type: "request" });
+    request.current = start(taskableId, taskTarget);
     await request.current;
   };
 
   const send = async (executionId: string) => {
-    setCancel({ phase: "sent", executionId });
-
     if (!(await cancelTask(executionId))) {
-      setCancel(undefined);
+      update({ type: "cancelFailed", executionId });
 
       return;
     }
 
-    if (!useEntityStore.getState().entities.has(executionId)) {
-      setCancel({ phase: "accepted", executionId });
-    }
+    const inStore = getLiveEntity(executionId) !== undefined;
 
-    // A run cancelled before it reached the store arrives already ended, or not at all
-    setStarted((previous) => (previous?.executionId === executionId ? undefined : previous));
+    update({ type: "cancelAccepted", executionId, inStore });
   };
 
   const requestCancel = async () => {
-    if (current !== undefined) return;
+    if (cancelling) return;
 
-    if (!isPending) {
-      if (cancelTarget !== undefined) await send(cancelTarget);
+    if (phase.kind === "requesting") {
+      update({ type: "cancelHeld" });
+
+      const executionId = await request.current;
+
+      if (executionId !== undefined) await send(executionId);
 
       return;
     }
 
-    setCancel({ phase: "held" });
+    if (target === undefined) return;
 
-    const executionId = await request.current;
-
-    if (executionId === undefined) setCancel(undefined);
-    else await send(executionId);
+    update({ type: "cancelSent", executionId: target });
+    await send(target);
   };
+
+  const isPending = phase.kind === "requesting";
 
   return {
     run,
     isPending,
     // True from the request until its run arrives, so the control stays underway instead of at rest
-    isStarting: isPending || awaiting,
+    isStarting: isPending || awaited !== undefined,
     cancel: requestCancel,
-    cancelling: current !== undefined,
+    cancelling,
   };
 }
 
 export function useCancelTask() {
   const cancel = async (executionId: string) => {
     try {
+      assertShowingLive();
       await worldClient.cancelTask({ executionId });
 
       return true;

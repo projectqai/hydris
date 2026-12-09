@@ -2,32 +2,18 @@ import { cn } from "@hydris/ui/lib/utils";
 import { Text, View } from "react-native";
 
 import { LIGHT_LAYERS } from "../../map-search";
-import { usePlacement } from "../../placement-context";
-import { useBullseyeStore } from "../../store/bullseye-store";
-import { useEditStore } from "../../store/edit-store";
 import { useMapEngineStore } from "../../store/map-engine-store";
+import { selectIsPlacing, useMapModeStore } from "../../store/map-mode-store";
 import { useMapStore } from "../../store/map-store";
-import { selectPathKind, selectPathPointCount, usePathStore } from "../../store/path-store";
 import { resolveMapStepLine } from "./resolve-map-step-line";
 
 export function MapStepLine() {
-  const { isPlacing } = usePlacement();
-  const editEntityId = useEditStore((state) => state.entityId);
-  const editKind = useEditStore((state) => state.kind);
   const isTouchInput = useMapEngineStore((state) => state.pointerType === "touch");
-  const isBullseyePlacing = useBullseyeStore((state) => state.isPlacing);
-  const pathKind = usePathStore(selectPathKind);
-  const pathPointCount = usePathStore(selectPathPointCount);
+
+  const line = useMapModeStore((state) =>
+    resolveMapStepLine({ isPlacing: selectIsPlacing(state), mode: state.mode }, isTouchInput),
+  );
   const baseLayer = useMapStore((state) => state.layer);
-  const line = resolveMapStepLine({
-    isPlacing,
-    editEntityId,
-    editKind,
-    isTouchInput,
-    isBullseyePlacing,
-    pathKind,
-    pathPointCount,
-  });
 
   if (!line) return null;
 

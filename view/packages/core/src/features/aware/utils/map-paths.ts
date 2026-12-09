@@ -109,10 +109,6 @@ export function placementEnds(path: MapPath): boolean {
   return closesRing(path.points.flatMap((p) => (p.type === "coordinate" ? [p.position] : [])));
 }
 
-export function removePath<T extends MapPath>(paths: T[], pathId: string | null): T[] {
-  return paths.filter((path) => path.id !== pathId);
-}
-
 export function translatePath(path: MapPath, from: GeoPosition, to: GeoPosition): MapPath {
   if (from.lat === to.lat && from.lng === to.lng) return path;
 

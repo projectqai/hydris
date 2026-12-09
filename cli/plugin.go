@@ -41,8 +41,15 @@ var pluginBuildTag string
 
 var pluginBuildCmd = &cobra.Command{
 	Use:   "build [dir]",
-	Short: "bundle a TypeScript or native plugin into an OCI image",
-	Args:  cobra.MaximumNArgs(1),
+	Short: "bundle a TypeScript or native plugin into an OCI image tarball",
+	Long: `Bundle a TypeScript or native plugin into an OCI image tarball, named
+after the tag (e.g. ghcr.io_org_name_1.0.0.tar), that hydris deploys as is:
+upload it as the plugin entity's artifact and run it as artifact://<entity>.
+No docker is needed.
+
+When docker is available the image is also loaded into it, for docker push;
+without docker the build still succeeds.`,
+	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		dir := "."
 		if len(args) > 0 {
@@ -127,16 +134,25 @@ var pluginBuildCmd = &cobra.Command{
 
 		slog.Info("image written", "ref", ref.String(), "file", outFile)
 
-		// Load into Docker daemon so `docker push` can find it.
-		loadCmd := exec.Command("docker", "load", "-i", outFile)
-		loadCmd.Stdout = os.Stdout
-		loadCmd.Stderr = os.Stderr
-		if err := loadCmd.Run(); err != nil {
-			return fmt.Errorf("docker load: %w", err)
-		}
-
+		loadIntoDocker(outFile)
 		return nil
 	},
+}
+
+// loadIntoDocker loads the image tarball into the docker daemon so `docker
+// push` can find it. Docker is optional: the tarball is the build output, so a
+// missing docker or a stopped daemon only warns.
+func loadIntoDocker(tarball string) {
+	if _, err := exec.LookPath("docker"); err != nil {
+		slog.Warn("docker not found, not loading the image into docker", "file", tarball)
+		return
+	}
+	out, err := exec.Command("docker", "load", "-i", tarball).CombinedOutput()
+	if err != nil {
+		slog.Warn("docker load failed, image is only in the tarball", "file", tarball, "error", err, "output", strings.TrimSpace(string(out)))
+		return
+	}
+	slog.Info("loaded image into docker", "output", strings.TrimSpace(string(out)))
 }
 
 // --- plugin run ---

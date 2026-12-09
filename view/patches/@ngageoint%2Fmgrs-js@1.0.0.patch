@@ -1,0 +1,15 @@
+diff --git a/dist/lib/MGRS.js b/dist/lib/MGRS.js
+index e8ee6704eaf4d7ee1be9f412eee17e9cdc83cfa8..abafac43c76a14eac7e64b6f3d2502040448200f 100644
+--- a/dist/lib/MGRS.js
++++ b/dist/lib/MGRS.js
+@@ -274,7 +274,9 @@ class MGRS {
+         // bottommost 100km square
+         // (100km square boundaries are aligned with 100km UTM northing
+         // intervals)
+-        const latBandNorthing = UTM_1.UTM.from(grid_js_1.Point.degrees(0, latBand)).getNorthing();
++        // a latitude has its lowest northing on the central meridian in the north and at the zone
++        // edge in the south, so take the lower of zone 31's meridian (3) and edge (0)
++        const latBandNorthing = Math.min(UTM_1.UTM.from(grid_js_1.Point.degrees(0, latBand)).getNorthing(), UTM_1.UTM.from(grid_js_1.Point.degrees(3, latBand)).getNorthing());
+         const nBand = Math.floor(latBandNorthing / 100000) * 100000;
+         // 100km grid square row letters repeat every 2,000km north; add enough
+         // 2,000km blocks to get

@@ -23,7 +23,10 @@ import { DeviceView } from "./views/device-view";
 import { DevicesWithoutServiceView } from "./views/devices-without-service-view";
 import { DiagnosticExportView } from "./views/diagnostic-export-view";
 import { DimensionView } from "./views/dimension-view";
-import { LocationSearchView } from "./views/location-search-view";
+import { ExperimentalView } from "./views/experimental-view";
+import { GoToView } from "./views/go-to-view";
+import { HistoryExportView } from "./views/history-export-view";
+import { HistoryImportView } from "./views/history-import-view";
 import { MissionExportView } from "./views/mission-export-view";
 import { MissionHealthView } from "./views/mission-health-view";
 import { OtherServicesView } from "./views/other-services-view";
@@ -42,7 +45,7 @@ type ModeOf = { [M in PaletteMode as M["kind"]]: M };
 export type TrailSegment = {
   label: string;
   index: number;
-  liveLabel?: (state: { entities: Map<string, Entity> }) => string | undefined;
+  liveLabel?: (state: Parameters<typeof selectDeviceGroups>[0]) => string | undefined;
 };
 
 type TrailLabel = Omit<TrailSegment, "index">;
@@ -65,6 +68,7 @@ export type ScreenProps = {
   commands: Command[];
   onClose: () => void;
   isWide: boolean;
+  isCompact: boolean;
   treeOpen: boolean;
   onTreeOpenChange: (open: boolean) => void;
 };
@@ -106,24 +110,25 @@ const SCREENS: { [K in Kind]: Screen<ModeOf[K]> } = {
       />
     ),
   },
-  "location-search": {
-    trail: () => ({ label: "Go to location" }),
-    search: () => "Search address or place...",
+  "go-to": {
+    trail: () => ({ label: "Go to" }),
     enter: "go to",
-    render: (_, { state, onClose }) => <LocationSearchView query={state.query} onClose={onClose} />,
+    render: (_, { onClose, isCompact }) => <GoToView onClose={onClose} autoFocus={!isCompact} />,
   },
   config: {
     trail: () => ({ label: "Configuration" }),
     search: () => "Search by id or name...",
     layout: "list-detail",
     enter: "select",
-    render: (mode, { state, isWide, treeOpen, onTreeOpenChange }) => (
+    render: (mode, { state, dispatch, isWide, isCompact, treeOpen, onTreeOpenChange }) => (
       <ConfigView
+        dispatch={dispatch}
         entityId={mode.entityId}
         focusCategory={mode.focusCategory}
         adding={mode.adding}
         query={state.query}
         isWide={isWide}
+        isCompact={isCompact}
         treeOpen={treeOpen}
         onTreeOpenChange={onTreeOpenChange}
       />
@@ -164,14 +169,27 @@ const SCREENS: { [K in Kind]: Screen<ModeOf[K]> } = {
   },
   "mission-health": {
     trail: () => ({ label: "Mission health" }),
+    keys: "none",
     render: (_, { onClose }) => <MissionHealthView onClose={onClose} />,
+  },
+  "history-import": {
+    trail: () => ({ label: "Import into history" }),
+    keys: "none",
+    render: (_, { onClose }) => <HistoryImportView onClose={onClose} />,
+  },
+  "history-export": {
+    trail: () => ({ label: "Export history" }),
+    keys: "none",
+    render: (_, { onClose }) => <HistoryExportView onClose={onClose} />,
   },
   "diagnostic-export": {
     trail: () => ({ label: "Report a bug" }),
+    keys: "none",
     render: (_, { onClose }) => <DiagnosticExportView onClose={onClose} />,
   },
   "mission-export": {
     trail: () => ({ label: "Export mission pack" }),
+    keys: "none",
     render: (_, { onClose }) => <MissionExportView onClose={onClose} />,
   },
   sources: {
@@ -244,6 +262,11 @@ const SCREENS: { [K in Kind]: Screen<ModeOf[K]> } = {
     trail: null,
     layout: "wizard",
     render: (mode, { dispatch }) => <SettingsView entityId={mode.entityId} dispatch={dispatch} />,
+  },
+  experimental: {
+    trail: null,
+    layout: "wizard",
+    render: (mode, { dispatch }) => <ExperimentalView enable={mode.enable} dispatch={dispatch} />,
   },
   "other-services": {
     trail: () => ({ label: OTHER_SERVICES }),

@@ -3,6 +3,7 @@ package tracing
 import (
 	"context"
 	"testing"
+	"time"
 
 	pb "github.com/projectqai/proto/go"
 	"go.opentelemetry.io/otel"
@@ -10,6 +11,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -236,7 +238,7 @@ func TestChangeKind(t *testing.T) {
 }
 
 func TestRootSamplerDropsRoutine(t *testing.T) {
-	s := rootSampler{base: sdktrace.AlwaysSample()}
+	s := rootSampler{base: sdktrace.AlwaysSample(), exporting: true}
 	drop := func(name string, attrs ...attribute.KeyValue) bool {
 		return s.ShouldSample(sdktrace.SamplingParameters{Name: name, Attributes: attrs}).Decision == sdktrace.Drop
 	}
@@ -255,17 +257,38 @@ func TestRootSamplerDropsRoutine(t *testing.T) {
 	if drop("icao:3c6444", AttrChangeKind.String("transponder")) || drop("federation.relay") {
 		t.Error("real work must be sampled")
 	}
-	all := rootSampler{base: sdktrace.AlwaysSample(), routine: true}
+	all := rootSampler{base: sdktrace.AlwaysSample(), routine: true, exporting: true}
 	if all.ShouldSample(sdktrace.SamplingParameters{Name: "world.WorldService/WatchEntities"}).Decision == sdktrace.Drop {
 		t.Error("HYDRIS_TRACE_ROUTINE keeps routine roots")
 	}
+	// a provider installed for the recorder alone keeps the first trace of
+	// each slot of its rate, by the same rules, and drops the rest
+	idle := rootSampler{base: sdktrace.AlwaysSample(), limit: rate.NewLimiter(rate.Every(time.Hour), 1)}
+	work := sdktrace.SamplingParameters{Name: "icao:3c6444", Attributes: []attribute.KeyValue{AttrChangeKind.String("transponder")}}
+	if idle.ShouldSample(sdktrace.SamplingParameters{Name: "world.WorldService/WatchEntities"}).Decision != sdktrace.Drop {
+		t.Error("without an exporter routine roots are dropped too")
+	}
+	if idle.ShouldSample(work).Decision != sdktrace.RecordAndSample {
+		t.Error("without an exporter the first trace is recorded")
+	}
+	if idle.ShouldSample(work).Decision != sdktrace.Drop {
+		t.Error("without an exporter traces over the rate are dropped")
+	}
+	if (rootSampler{base: sdktrace.AlwaysSample()}).ShouldSample(work).Decision != sdktrace.Drop {
+		t.Error("a rate of 0 records nothing")
+	}
+	SetRecordAll(true)
+	if idle.ShouldSample(sdktrace.SamplingParameters{Name: "world.WorldService/WatchEntities"}).Decision != sdktrace.RecordAndSample {
+		t.Error("RecordAll keeps every span, routine roots included")
+	}
+	SetRecordAll(false)
 
 	// The full sampler applies the same rules to spans continuing a derived
 	// trace (remote parent), so the decision matches the system that derived
 	// the ids.
 	t.Setenv("OTEL_TRACES_SAMPLER_ARG", "")
 	t.Setenv("HYDRIS_TRACE_ROUTINE", "")
-	full := newSampler()
+	full := newSampler(true)
 	version := Derive(vectorEntity, vectorFresh)
 	remote := trace.ContextWithRemoteSpanContext(context.Background(), version)
 	if full.ShouldSample(sdktrace.SamplingParameters{ParentContext: remote, TraceID: version.TraceID(), Name: vectorEntity, Attributes: []attribute.KeyValue{AttrChangeKind.String("metric")}}).Decision == sdktrace.RecordAndSample {

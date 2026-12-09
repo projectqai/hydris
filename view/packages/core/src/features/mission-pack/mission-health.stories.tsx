@@ -1,6 +1,10 @@
 import { create } from "@bufbuild/protobuf";
 import { timestampFromMs } from "@bufbuild/protobuf/wkt";
-import type { ListEntitiesResponse } from "@projectqai/proto/world";
+import type {
+  GetLocalNodeResponse,
+  ListEntitiesResponse,
+  MissionPack,
+} from "@projectqai/proto/world";
 import {
   ConfigurableState,
   GetLocalNodeResponseSchema,
@@ -43,13 +47,25 @@ const failed = setUpCamera(
   "401 Unauthorized",
 );
 
+function nodeWith(mission?: MissionPack): GetLocalNodeResponse {
+  return create(GetLocalNodeResponseSchema, {
+    nodeId: "node-7",
+    entity: entity("node-7", { device: { node: { mission } } }),
+  });
+}
+
+function serveMission(mission: MissionPack) {
+  seed(useMissionHealthStore, { status: { kind: "loaded", mission } });
+  mocked(worldClient.getLocalNode).mockResolvedValue(nodeWith(mission));
+}
+
 const meta = {
   title: "Core/Mission pack/MissionHealth",
   component: MissionHealth,
   tags: ["!autodocs"],
   beforeEach: [
-    () => seed(useMissionHealthStore, { mission: missionPack() }),
-    () => seedEntities(running, { hydrisVersion: "1.8.2", isConnected: true }),
+    () => serveMission(missionPack()),
+    () => seedEntities(running, { hydrisVersion: "1.8.2", stream: { kind: "connected" } }),
   ],
   decorators: [
     (Story) => (
@@ -76,22 +92,17 @@ export const Default: Story = {
 };
 
 export const NoMission: Story = {
-  beforeEach: () => seed(useMissionHealthStore, { mission: null }),
+  beforeEach: () => {
+    seed(useMissionHealthStore, useMissionHealthStore.getInitialState());
+    mocked(worldClient.getLocalNode).mockResolvedValue(nodeWith());
+  },
   play: async ({ canvas }) => {
-    await expect(canvas.getByText("No mission loaded")).toBeVisible();
+    await expect(await canvas.findByText("No mission loaded")).toBeVisible();
   },
 };
 
 export const LoadsMissionOnMount: Story = {
-  beforeEach: () => {
-    seed(useMissionHealthStore, { mission: null });
-    mocked(worldClient.getLocalNode).mockResolvedValue(
-      create(GetLocalNodeResponseSchema, {
-        nodeId: "node-7",
-        entity: entity("node-7", { device: { node: { mission: missionPack() } } }),
-      }),
-    );
-  },
+  beforeEach: () => seed(useMissionHealthStore, useMissionHealthStore.getInitialState()),
   play: async ({ canvas }) => {
     await expect(
       await canvas.findByRole("button", { name: /^Entities loaded\s*214$/ }),
@@ -100,8 +111,68 @@ export const LoadsMissionOnMount: Story = {
   },
 };
 
+export const Loading: Story = {
+  beforeEach: () => {
+    seed(useMissionHealthStore, useMissionHealthStore.getInitialState());
+    mocked(worldClient.getLocalNode).mockReturnValue(new Promise<GetLocalNodeResponse>(() => {}));
+  },
+  play: async ({ canvas }) => {
+    await expect(canvas.getByText("Loading mission…")).toBeVisible();
+    await expect(canvas.queryByText("No mission loaded")).toBeNull();
+  },
+};
+
+// Starts from the meta's loaded mission, so the failure has a mission to replace.
+export const EngineUnreachable: Story = {
+  beforeEach: () => {
+    mocked(worldClient.getLocalNode).mockRejectedValue(new Error("Engine unreachable"));
+  },
+  play: async ({ canvas, step }) => {
+    await step("the failed fetch replaces the loaded mission", async () => {
+      await expect(await canvas.findByText("Engine not reachable")).toBeVisible();
+      await expect(canvas.queryByRole("button", { name: /^Entities loaded/ })).toBeNull();
+    });
+
+    await step("it says how to recover, not that no mission is loaded", async () => {
+      await expect(
+        canvas.getByText(
+          "Mission status cannot be loaded. Check the connection to the engine, then reopen this view.",
+        ),
+      ).toBeVisible();
+      await expect(canvas.queryByText("No mission loaded")).toBeNull();
+    });
+  },
+};
+
+let answerReopen: (node: GetLocalNodeResponse) => void = () => {};
+
+export const ReopenedWhileUnreachable: Story = {
+  beforeEach: () => {
+    const { promise, resolve } = Promise.withResolvers<GetLocalNodeResponse>();
+
+    answerReopen = resolve;
+    seed(useMissionHealthStore, { status: { kind: "unreachable" } });
+    mocked(worldClient.getLocalNode).mockReturnValue(promise);
+  },
+  play: async ({ canvas, step }) => {
+    await step("the last answer stays while the new fetch runs", async () => {
+      await expect(canvas.getByText("Engine not reachable")).toBeVisible();
+      await expect(canvas.queryByText("Loading mission…")).toBeNull();
+      await expect(worldClient.getLocalNode).toHaveBeenCalledOnce();
+    });
+
+    await step("the mission shows once the engine answers", async () => {
+      answerReopen(nodeWith(missionPack()));
+      await expect(
+        await canvas.findByRole("button", { name: /^Entities loaded\s*214$/ }),
+      ).toBeVisible();
+      await expect(canvas.queryByText("Engine not reachable")).toBeNull();
+    });
+  },
+};
+
 export const SourceInactive: Story = {
-  beforeEach: () => seedEntities([...running, inactive], { isConnected: true }),
+  beforeEach: () => seedEntities([...running, inactive], { stream: { kind: "connected" } }),
   play: async ({ canvas }) => {
     await userEvent.click(canvas.getByRole("button", { name: /^Other services\s*2$/ }));
     await waitFor(() => expect(canvas.getByText("relay")).toBeVisible());
@@ -110,7 +181,7 @@ export const SourceInactive: Story = {
 };
 
 export const SourceScheduled: Story = {
-  beforeEach: () => seedEntities([...running, scheduled], { isConnected: true }),
+  beforeEach: () => seedEntities([...running, scheduled], { stream: { kind: "connected" } }),
   play: async ({ canvas }) => {
     await userEvent.click(canvas.getByRole("button", { name: /^Other services\s*2$/ }));
     await waitFor(() =>
@@ -120,7 +191,8 @@ export const SourceScheduled: Story = {
 };
 
 export const SourceFailed: Story = {
-  beforeEach: () => seedEntities([...running, startingFeed, failed], { isConnected: true }),
+  beforeEach: () =>
+    seedEntities([...running, startingFeed, failed], { stream: { kind: "connected" } }),
   play: async ({ canvas }) => {
     await expect(canvas.getAllByText("Failed")).toHaveLength(2);
     await expect(canvas.getByText("Dock camera")).toBeVisible();
@@ -130,10 +202,7 @@ export const SourceFailed: Story = {
 };
 
 export const WithLayouts: Story = {
-  beforeEach: () =>
-    seed(useMissionHealthStore, {
-      mission: missionPack({ layouts: { Sensors: "{}", Overview: "{}" } }),
-    }),
+  beforeEach: () => serveMission(missionPack({ layouts: { Sensors: "{}", Overview: "{}" } })),
   play: async ({ canvas }) => {
     await userEvent.click(canvas.getByRole("button", { name: /^Layouts loaded\s*2$/ }));
     await waitFor(() => expect(canvas.getByText("Overview")).toBeVisible());
@@ -142,14 +211,14 @@ export const WithLayouts: Story = {
 };
 
 export const NoArtifacts: Story = {
-  beforeEach: () => seed(useMissionHealthStore, { mission: missionPack({ artifactCount: 0 }) }),
+  beforeEach: () => serveMission(missionPack({ artifactCount: 0 })),
   play: async ({ canvas }) => {
     await expect(canvas.queryByText("Artifacts bundled")).toBeNull();
   },
 };
 
 export const VersionMismatch: Story = {
-  beforeEach: () => seed(useMissionHealthStore, { mission: missionPack({ packVersion: "1.7.0" }) }),
+  beforeEach: () => serveMission(missionPack({ packVersion: "1.7.0" })),
   play: async ({ canvas }) => {
     await userEvent.click(canvas.getByRole("button", { name: /^Version mismatch/ }));
     await waitFor(() =>
@@ -159,7 +228,7 @@ export const VersionMismatch: Story = {
 };
 
 export const EngineVersionUnknown: Story = {
-  beforeEach: () => seedEntities(running, { hydrisVersion: null, isConnected: true }),
+  beforeEach: () => seedEntities(running, { hydrisVersion: null, stream: { kind: "connected" } }),
   play: async ({ canvas }) => {
     await userEvent.click(canvas.getByRole("button", { name: /^Version mismatch/ }));
     await waitFor(() =>
@@ -169,7 +238,7 @@ export const EngineVersionUnknown: Story = {
 };
 
 export const NoPackVersion: Story = {
-  beforeEach: () => seed(useMissionHealthStore, { mission: missionPack({ packVersion: "" }) }),
+  beforeEach: () => serveMission(missionPack({ packVersion: "" })),
   play: async ({ canvas }) => {
     await userEvent.click(canvas.getByRole("button", { name: /^Version mismatch/ }));
     await waitFor(() =>

@@ -134,7 +134,7 @@ func runMissionBuild(worldPath, outPath, entity string, zoom []int, bbox []float
 				if err != nil {
 					return err
 				}
-				p.WriteArtifact(maps.TileBlobID(entity, z, x, y), bytes.NewReader(body))
+				p.WriteArtifact(maps.TileBlobID(entity, z, x, y), "", bytes.NewReader(body))
 				count++
 			}
 		}

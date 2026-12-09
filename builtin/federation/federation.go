@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"net/url"
 	"os"
 	"time"
 
 	"github.com/projectqai/hydris/builtin"
 	"github.com/projectqai/hydris/builtin/controller"
 	"github.com/projectqai/hydris/engine"
+	"github.com/projectqai/hydris/engine/behavior"
 	"github.com/projectqai/hydris/goclient"
 	"github.com/projectqai/hydris/pkg/timesync"
 	"github.com/projectqai/hydris/pkg/tracing"
@@ -20,7 +20,9 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -391,10 +393,9 @@ func discoverNode(ctx context.Context, client pb.WorldServiceClient) (string, *p
 // This lets the receiving side know who a sender ID refers to.
 func federateNodeEntity(ctx context.Context, dst pb.WorldServiceClient, node *pb.Entity, keepaliveTTL time.Duration, clockOffset time.Duration) {
 	e := proto.Clone(node).(*pb.Entity)
-	e.Lease = nil
-	e.Config = nil
+	behavior.ClearLocal(e)
 	e.Configurable = nil
-	now := timestamppb.Now()
+	now := timestamppb.New(time.Now())
 	e.Lifetime = &pb.Lifetime{
 		From:  now,
 		Fresh: now,
@@ -466,7 +467,7 @@ func filterForFederation(entity *pb.Entity, sourceNodeID string, keepaliveTTL ti
 	if entity.Lifetime == nil {
 		entity.Lifetime = &pb.Lifetime{}
 	}
-	now := timestamppb.Now()
+	now := timestamppb.New(time.Now())
 	keepaliveUntil := now.AsTime().Add(keepaliveTTL)
 	// Stamp the keepalive-based TTL, unless the entity already has a
 	// shorter lifetime.until (we don't want to extend entities that are
@@ -480,10 +481,28 @@ func filterForFederation(entity *pb.Entity, sourceNodeID string, keepaliveTTL ti
 	}
 
 	// Scrub fields that must never be distributed.
-	entity.Lease = nil
-	entity.Config = nil
+	behavior.ClearLocal(entity)
+	// Samples cross only on demand, with their own fresh (flows.go): a
+	// preview in head would arrive here as a new sample with the entity's
+	// fresh.
+	clearSampled(entity)
 
 	return true
+}
+
+// clearSampled removes the sampled components of an entity.
+func clearSampled(e *pb.Entity) {
+	m := e.ProtoReflect()
+	var sampled []protoreflect.FieldDescriptor
+	m.Range(func(fd protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
+		if behavior.IsSampled(int32(fd.Number())) {
+			sampled = append(sampled, fd)
+		}
+		return true
+	})
+	for _, fd := range sampled {
+		m.Clear(fd)
+	}
 }
 
 // runDownstream pulls from a remote node and selectively pushes back.
@@ -524,8 +543,35 @@ func (i *Instance) runDownstream(ctx context.Context) error {
 	federateNodeEntity(ctx, localClient, remoteNodeEntity, keepaliveTTL, 0)
 	federateNodeEntity(ctx, remoteClient, localNodeEntity, keepaliveTTL, i.ts.Offset())
 
+	self, err := remoteClient.GetSelf(ctx, &pb.GetSelfRequest{})
+	if err != nil {
+		return fmt.Errorf("discover own identity on the remote: %w", err)
+	}
+	return i.link(ctx, localConn, remoteConn, i.entityID, self.GetEntityId(), remoteNodeID)
+}
+
+// link runs the legs of a link between two connected sides until one
+// breaks: entities pulled, tasks pushed back, and samples on demand
+// (flows). localSelf and remoteSelf are the actors the link is on each side.
+func (i *Instance) link(ctx context.Context, localConn, remoteConn grpc.ClientConnInterface, localSelf, remoteSelf, remoteNodeID string) error {
+	return i.linkWith(ctx, localConn, remoteConn, localSelf, remoteSelf, remoteNodeID, nil)
+}
+
+// linkWith is link, handing its flows to started (for tests).
+func (i *Instance) linkWith(ctx context.Context, localConn, remoteConn grpc.ClientConnInterface, localSelf, remoteSelf, remoteNodeID string, started func(*flows)) error {
+	localClient := pb.NewWorldServiceClient(localConn)
+	remoteClient := pb.NewWorldServiceClient(remoteConn)
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	fl := newFlows(ctx, i.logger,
+		side{streams: pb.NewStreamServiceClient(localConn), self: localSelf},
+		side{streams: pb.NewStreamServiceClient(remoteConn), self: remoteSelf})
+	defer fl.stop()
+	if started != nil {
+		started(fl)
+	}
 
 	errc := make(chan error, 2)
 
@@ -554,15 +600,14 @@ func (i *Instance) runDownstream(ctx context.Context) error {
 			if event.Entity == nil {
 				continue
 			}
+			// who reads what on the remote, before the filter clears it
+			fl.observe(false, event.Entity, event.T == pb.EntityChange_EntityChangeUpdated)
 			// The version's trace is derived from the remote's own fresh,
 			// before we shift or bump it.
 			remoteFresh := event.Entity.GetLifetime().GetFresh()
 			shiftEntityTimestamps(event.Entity, -i.ts.Offset())
 			if !filterForFederation(event.Entity, remoteNodeID, keepaliveTTL) {
 				continue
-			}
-			if event.Entity.Camera != nil {
-				rewriteCameraURLs(event.Entity, "http://"+i.remote)
 			}
 			if err := i.relay(ctx, localClient, event.Entity, remoteFresh, "pull", remoteNodeID); err != nil {
 				i.logger.Error("downstream: failed to push to local", "targetEntity", event.Entity.Id, "error", err)
@@ -581,9 +626,6 @@ func (i *Instance) runDownstream(ctx context.Context) error {
 			return
 		}
 		i.logger.Info("downstream push started", "entityID", i.entityID)
-		// Every update to a vehicle repeats its last control frame; relay each
-		// frame once, or a lapsed command would be revived upstream.
-		relayedFrame := map[string]time.Time{}
 		for {
 			if ctx.Err() != nil {
 				errc <- ctx.Err()
@@ -595,12 +637,15 @@ func (i *Instance) runDownstream(ctx context.Context) error {
 				errc <- err
 				return
 			}
+			if event.Entity != nil {
+				fl.observe(true, event.Entity, event.T == pb.EntityChange_EntityChangeUpdated)
+			}
 			// Relay the TaskExecution of tasks issued against remote-owned
 			// entities back upstream. Always send a stub carrying ONLY the
 			// command component, never the full entity: defense in depth so a
 			// local controller can never clobber the remote's authoritative
 			// copy even if ownership ever gets misjudged.
-			if event.Entity == nil || (event.Entity.TaskExecution == nil && event.Entity.TargetManualControl == nil) {
+			if event.Entity == nil || event.Entity.TaskExecution == nil {
 				continue
 			}
 			ownedByRemote := event.Entity.Controller != nil &&
@@ -609,22 +654,10 @@ func (i *Instance) runDownstream(ctx context.Context) error {
 			if !ownedByRemote {
 				continue
 			}
-			frame := event.Entity.TargetManualControl
-			if frame != nil {
-				if at := frame.GetAt().AsTime(); at.Equal(relayedFrame[event.Entity.Id]) {
-					frame = nil
-				} else {
-					relayedFrame[event.Entity.Id] = at
-				}
-			}
-			if event.Entity.TaskExecution == nil && frame == nil {
-				continue
-			}
 			localFresh := event.Entity.GetLifetime().GetFresh()
 			stub := &pb.Entity{
-				Id:                  event.Entity.Id,
-				TaskExecution:       event.Entity.TaskExecution,
-				TargetManualControl: frame,
+				Id:            event.Entity.Id,
+				TaskExecution: event.Entity.TaskExecution,
 			}
 			shiftEntityTimestamps(stub, i.ts.Offset())
 			if err := i.relay(ctx, remoteClient, stub, localFresh, "push", remoteNodeID); err != nil {
@@ -634,42 +667,10 @@ func (i *Instance) runDownstream(ctx context.Context) error {
 		}
 	}()
 
-	err = <-errc
+	err := <-errc
 	cancel()
 	<-errc
 	return err
-}
-
-// rewriteCameraURLs points every federated camera stream at the immediate
-// upstream's media proxy, so a downstream viewer reaches the camera through the
-// upstream (which it can reach via the federation source) rather than the
-// camera's own address (which it usually cannot). Video goes to the RTSP relay,
-// image/MJPEG to the HTTP image proxy. In multi-hop federation each hop
-// re-points to its own immediate upstream. HLS/Iframe are left unchanged.
-func rewriteCameraURLs(entity *pb.Entity, origin string) {
-	if entity.Camera == nil || origin == "" {
-		return
-	}
-	originURL, err := url.Parse(origin)
-	if err != nil {
-		return
-	}
-	for idx, stream := range entity.Camera.Streams {
-		if stream.Url == "" {
-			continue
-		}
-		switch stream.Protocol {
-		case pb.MediaStreamProtocol_MediaStreamProtocolImage,
-			pb.MediaStreamProtocol_MediaStreamProtocolMjpeg:
-			stream.Url = fmt.Sprintf("%s/media/image/%s?stream=%d", origin, entity.Id, idx)
-		case pb.MediaStreamProtocol_MediaStreamProtocolHls,
-			pb.MediaStreamProtocol_MediaStreamProtocolIframe:
-			continue
-		default:
-			stream.Url = fmt.Sprintf("rtsp://%s/media/rtsp/%s?stream=%d", originURL.Host, entity.Id, idx)
-			stream.Protocol = pb.MediaStreamProtocol_MediaStreamProtocolRtsp
-		}
-	}
 }
 
 func init() {

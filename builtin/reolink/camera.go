@@ -2,8 +2,10 @@ package reolink
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"strings"
 	"time"
@@ -51,8 +53,8 @@ func lookupSpec(model string) *cameraSpec {
 
 // runCamera connects to a Reolink camera, pushes stream entities, and
 // if the camera has PTZ, watches TargetPoseComponent to drive it.
-func runCamera(ctx context.Context, logger *slog.Logger, entity *pb.Entity, ready func(), svcCfg serviceConfig) error {
-	cfg := parseCameraConfig(entity, svcCfg)
+func runCamera(ctx context.Context, logger *slog.Logger, entity *pb.Entity, ready func()) error {
+	cfg := parseCameraConfig(entity)
 
 	ip := ""
 	if entity.Device != nil && entity.Device.Ip != nil {
@@ -81,6 +83,12 @@ func runCamera(ctx context.Context, logger *slog.Logger, entity *pb.Entity, read
 
 	// Get device info via Reolink API.
 	manufacturer, model, serial, err := getDeviceInfo(ip, cfg.Username, cfg.Password)
+	if errors.Is(err, errLoginRejected) {
+		// Don't hot-retry: every attempt with the same wrong credentials
+		// counts towards the camera's account lockout. ErrConflict makes the
+		// framework show the error and wait for the camera's config to change.
+		return fmt.Errorf("%s: %w: check the camera's username/password (%w)", ip, err, controller.ErrConflict)
+	}
 	if err != nil {
 		return fmt.Errorf("get device info from %s: %w", ip, err)
 	}
@@ -117,6 +125,10 @@ func runCamera(ctx context.Context, logger *slog.Logger, entity *pb.Entity, read
 		})
 	}
 
+	// The encoder decides what the streams carry: despite its name,
+	// h264Preview_01_main is H265 when the camera encodes the main stream so.
+	enc := applyMainStreamMode(logger, ip, cfg)
+
 	// Build Reolink RTSP stream URIs.
 	// Reolink standard: rtsp://<user>:<pass>@<ip>/h264Preview_01_main
 	cameras := []*pb.MediaStream{
@@ -134,10 +146,19 @@ func runCamera(ctx context.Context, logger *slog.Logger, entity *pb.Entity, read
 		},
 		{
 			Label:    "Snapshot",
-			Url:      fmt.Sprintf("http://%s/cgi-bin/api.cgi?cmd=Snap&channel=0&user=%s&password=%s", ip, cfg.Username, cfg.Password),
+			Url:      fmt.Sprintf("%s/cgi-bin/api.cgi?cmd=Snap&channel=0&user=%s&password=%s", cameraBaseURL(ip, cfg.Username, cfg.Password), cfg.Username, cfg.Password),
 			Protocol: pb.MediaStreamProtocol_MediaStreamProtocolImage,
 			Role:     pb.MediaStreamRole_MediaStreamRoleSnapshot,
 		},
+	}
+
+	describeStream(cameras[0], enc.stream("subStream"))
+	describeStream(cameras[1], enc.stream("mainStream"))
+	if cfg.LatencyMs != 0 {
+		// the video's frames are stamped this much late: their time is
+		// taken back by it (the snapshot is timed by when it is fetched)
+		cameras[0].LatencyMs = proto.Int32(cfg.LatencyMs)
+		cameras[1].LatencyMs = proto.Int32(cfg.LatencyMs)
 	}
 
 	focalPointID := entity.Id + "~fp"
@@ -507,4 +528,92 @@ func reolinkZoomToRange(zoom float64, spec *cameraSpec) float64 {
 		zoomNorm = 1
 	}
 	return zoomNorm * rangeMax
+}
+
+// applyMainStreamMode makes the camera's main stream match the configured
+// mode and returns the encoder config in effect. Failures are logged and
+// leave the camera as it is: a stream we cannot switch is still worth
+// showing, and the codec reported for it stays truthful.
+func applyMainStreamMode(logger *slog.Logger, ip string, cfg cameraConfig) encoderState {
+	st, err := getEncoder(ip, cfg.Username, cfg.Password)
+	if err != nil {
+		logger.Warn("Reolink: read encoder config", "ip", ip, "error", err)
+		return encoderState{}
+	}
+	if cfg.MainStream == mainStreamCamera || cfg.MainStream == "" {
+		return st
+	}
+
+	opt, vType, ok := pickMainStream(st.options, cfg.MainStream)
+	if !ok {
+		logger.Warn("Reolink: camera offers no main stream for mode", "ip", ip, "mode", cfg.MainStream)
+		return st
+	}
+	cur := st.stream("mainStream")
+	if cur["size"] == opt.Size && cur["vType"] == vType {
+		return st
+	}
+
+	logger.Info("Reolink: switching main stream", "ip", ip, "mode", cfg.MainStream,
+		"from", fmt.Sprintf("%v %v", cur["size"], cur["vType"]), "to", opt.Size+" "+vType)
+	if err := setMainStream(ip, cfg.Username, cfg.Password, st, opt, vType); err != nil {
+		logger.Warn("Reolink: switch main stream", "ip", ip, "error", err)
+		return st
+	}
+	// The camera reboots to apply a new resolution (a few seconds), so
+	// reading it back now would return the old config; use what was set.
+	next := make(map[string]any, len(cur))
+	for k, v := range cur {
+		next[k] = v
+	}
+	next["size"], next["vType"], next["width"], next["height"] = opt.Size, vType, float64(opt.Width), float64(opt.Height)
+	st.enc = maps.Clone(st.enc)
+	st.enc["mainStream"] = next
+	return st
+}
+
+// pickMainStream chooses the main-stream resolution and codec for a mode:
+// the most pixels offered as H264 for "compatible", the most pixels at all
+// for "max" (H264 there if offered).
+func pickMainStream(options []encOption, mode string) (encOption, string, bool) {
+	var best encOption
+	found := false
+	for _, o := range options {
+		if mode == mainStreamCompatible && !o.has("h264") {
+			continue
+		}
+		if len(o.VTypes) == 0 || o.Size == "" {
+			continue
+		}
+		if !found || o.pixels() > best.pixels() {
+			best, found = o, true
+		}
+	}
+	if !found {
+		return encOption{}, "", false
+	}
+	if best.has("h264") {
+		return best, "h264", true
+	}
+	return best, best.VTypes[0], true
+}
+
+// describeStream records what the camera says a stream carries, so that
+// clients can tell an H265 stream they cannot play from one that is broken.
+func describeStream(s *pb.MediaStream, enc map[string]any) {
+	if enc == nil {
+		return
+	}
+	switch v, _ := enc["vType"].(string); v {
+	case "h264":
+		s.Codec = "H264"
+	case "h265":
+		s.Codec = "H265"
+	}
+	if w := int32(toFloat(enc["width"])); w > 0 {
+		s.Width = proto.Int32(w)
+	}
+	if h := int32(toFloat(enc["height"])); h > 0 {
+		s.Height = proto.Int32(h)
+	}
 }

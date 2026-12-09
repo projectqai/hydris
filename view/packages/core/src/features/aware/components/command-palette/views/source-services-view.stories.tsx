@@ -49,7 +49,7 @@ const meta = {
     dispatch: { control: false },
   },
   args: { source: "electroOptical", dispatch: fn() },
-  beforeEach: () => seedEntities(cameraServices, { isConnected: true }),
+  beforeEach: () => seedEntities(cameraServices, { stream: { kind: "connected" } }),
   decorators: [paletteView()],
 } satisfies Meta<typeof SourceServicesView>;
 
@@ -76,7 +76,7 @@ const sensorServices = [...cameraServices, weatherService, sensor("weather.wind"
 
 export const SensorsWithoutAKind: Story = {
   args: { source: "sensor" },
-  beforeEach: () => seedEntities(sensorServices, { isConnected: true }),
+  beforeEach: () => seedEntities(sensorServices, { stream: { kind: "connected" } }),
   play: async ({ args, canvas }) => {
     await userEvent.click(canvas.getByRole("button", { name: /^Weather station/ }));
     await expect(args.dispatch).toHaveBeenCalledWith({
@@ -99,7 +99,7 @@ export const OpensServiceOnceDeviceSetUp: Story = {
           config: {},
         }),
       ],
-      { isConnected: true },
+      { stream: { kind: "connected" } },
     ),
   play: async ({ args, canvas }) => {
     await userEvent.click(canvas.getByRole("button", { name: /^Weather station/ }));
@@ -122,7 +122,7 @@ export const NoServiceOfTheKind: Story = {
     });
 
     await step("the link opens the plugin service ready to add a plugin", async () => {
-      seedEntities([...cameraServices, customPlugins], { isConnected: true });
+      seedEntities([...cameraServices, customPlugins], { stream: { kind: "connected" } });
       await userEvent.click(await canvas.findByRole("link", { name: "add a plugin" }));
       await expect(args.dispatch).toHaveBeenCalledWith({
         type: "push",

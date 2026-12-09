@@ -50,23 +50,37 @@ type Detail struct {
 	StrokeWeight *WeightAttr  `xml:"strokeWeight,omitempty"`
 }
 
+// ChatDetail is ATAK's GeoChat detail. ATAK's ChatMessageParser reads
+// chatroom without a null check, and takes the conversation from id and the
+// message identity from messageId, so all three must be set.
 type ChatDetail struct {
 	XMLName        xml.Name  `xml:"__chat"`
+	Parent         string    `xml:"parent,attr,omitempty"`
+	GroupOwner     string    `xml:"groupOwner,attr,omitempty"`
+	MessageID      string    `xml:"messageId,attr,omitempty"`
+	Chatroom       string    `xml:"chatroom,attr"`
+	ID             string    `xml:"id,attr"`
 	SenderCallsign string    `xml:"senderCallsign,attr,omitempty"`
 	ChatGroup      ChatGroup `xml:"chatgrp"`
 }
 
 type ChatGroup struct {
-	UID0 string `xml:"uid0,attr"` // sender UID
-	UID1 string `xml:"uid1,attr"` // recipient UID or room name
+	UID0 string `xml:"uid0,attr"`         // sender UID
+	UID1 string `xml:"uid1,attr"`         // recipient UID or room name
+	ID   string `xml:"id,attr,omitempty"` // conversation id
 }
+
+// AllChatRooms is ATAK's broadcast chat room.
+const AllChatRooms = "All Chat Rooms"
 
 type Remarks struct {
 	XMLName xml.Name `xml:"remarks"`
 	Source  string   `xml:"source,attr,omitempty"`
-	To      string   `xml:"to,attr,omitempty"`
-	Time    string   `xml:"time,attr,omitempty"`
-	Text    string   `xml:",chardata"`
+	// SourceID is the sender's uid; ATAK prefers it over the event uid.
+	SourceID string `xml:"sourceID,attr,omitempty"`
+	To       string `xml:"to,attr,omitempty"`
+	Time     string `xml:"time,attr,omitempty"`
+	Text     string `xml:",chardata"`
 }
 
 type ForceDelete struct {
@@ -209,6 +223,11 @@ func EntityToCoT(entity *pb.Entity) ([]byte, error) {
 	if entity.Geo == nil && !expired {
 		return nil, nil
 	}
+	// An entity that is only a shape (no symbol) is drawn as that shape; a
+	// marker would be a meaningless "unknown ground" pin on top of it.
+	if entity.Symbol == nil && entity.GetShape().GetGeometry().GetPlanar() != nil && !expired {
+		return nil, nil
+	}
 
 	geo := entity.Geo
 	if geo == nil {
@@ -270,6 +289,8 @@ func EntityToCoT(entity *pb.Entity) ([]byte, error) {
 			Contact: Contact{Callsign: callsign},
 			Group:   Group{Name: "Hydris", Role: "Entity"},
 			Milsym:  milsym,
+			Links:   detectorLinks(entity),
+			Remarks: remarksFor(entity),
 		},
 	}
 
@@ -321,6 +342,9 @@ func deleteEvent(uid, now string) Event {
 	}
 }
 
+// sidcToCoTType derives a CoT atom type from a MIL-STD-2525C warfighting
+// SIDC, as the TAK type tree mirrors it: a-<affiliation>-<dimension>, then
+// one level per function ID character. SHGPEXN--- is a-h-G-E-X-N.
 func sidcToCoTType(sidc string) string {
 	if len(sidc) < 3 {
 		return "a-u-G"
@@ -328,63 +352,38 @@ func sidcToCoTType(sidc string) string {
 
 	sidc = strings.ToUpper(sidc)
 
-	// Map affiliation (position 1)
 	affiliation := "u"
 	switch sidc[1] {
-	case 'F':
+	case 'F', 'H', 'N', 'U', 'P', 'A', 'S', 'J', 'K':
+		affiliation = strings.ToLower(sidc[1:2])
+	case 'D', 'M': // exercise friend, exercise assumed friend
 		affiliation = "f"
-	case 'H':
-		affiliation = "h"
-	case 'N':
+	case 'L': // exercise neutral
 		affiliation = "n"
-	case 'U':
+	case 'G', 'W': // exercise pending, exercise unknown
 		affiliation = "u"
 	}
 
-	// Map dimension (position 2)
 	dimension := "G"
 	switch sidc[2] {
-	case 'P':
-		dimension = "P"
-	case 'A':
-		dimension = "A"
-	case 'G':
-		dimension = "G"
-	case 'S':
-		dimension = "S"
-	case 'U':
-		dimension = "U"
+	case 'P', 'A', 'G', 'S', 'U', 'F':
+		dimension = sidc[2:3]
 	}
 
-	// Check for equipment/sensor types (positions 4-6)
-	// SIDC format: S[affiliation][dimension][status][function]...
-	if len(sidc) >= 6 {
-		// Position 4 = function ID first character
-		// Position 5 = function ID second character
-		funcID := sidc[4:6]
-
-		// Equipment categories (position 4 = 'E' or 'I')
-		if sidc[4] == 'E' || sidc[4] == 'I' {
-			// Check specific equipment types
-			switch funcID {
-			case "ES": // Equipment/Sensor
-				return fmt.Sprintf("a-%s-%s-E-S", affiliation, dimension)
-			case "PE": // Equipment/Position Equipment
-				return fmt.Sprintf("a-%s-%s-E", affiliation, dimension)
-			default:
-				// Generic equipment
-				return fmt.Sprintf("a-%s-%s-E", affiliation, dimension)
-			}
-		}
-
-		// Check for units (position 4 = 'U')
-		if sidc[4] == 'U' {
-			return fmt.Sprintf("a-%s-%s-U", affiliation, dimension)
-		}
+	cotType := "a-" + affiliation + "-" + dimension
+	// Only warfighting symbols (scheme S) mirror the type tree; the function
+	// ID is positions 5-10, padded with '-' (or '*').
+	if sidc[0] != 'S' || len(sidc) < 5 {
+		return cotType
 	}
-
-	// Default to basic affiliation-dimension
-	return fmt.Sprintf("a-%s-%s", affiliation, dimension)
+	end := min(len(sidc), 10)
+	for _, c := range sidc[4:end] {
+		if c == '-' || c == '*' {
+			break
+		}
+		cotType += "-" + string(c)
+	}
+	return cotType
 }
 
 func padSIDC(sidc string) string {
@@ -420,7 +419,7 @@ func CoTChatToEntity(cotXML []byte, controllerName string, trackerID string) (*p
 			s := "tak." + uid0
 			senderUID = &s
 		}
-		if uid1 := event.Detail.Chat.ChatGroup.UID1; uid1 != "" && uid1 != "All Chat Rooms" {
+		if uid1 := event.Detail.Chat.ChatGroup.UID1; uid1 != "" && uid1 != AllChatRooms {
 			t := "tak." + uid1
 			to = &t
 		}
@@ -438,7 +437,7 @@ func CoTChatToEntity(cotXML []byte, controllerName string, trackerID string) (*p
 
 	hae := event.Point.Hae
 	entity := &pb.Entity{
-		Id:    event.UID,
+		Id:    chatEntityID(event),
 		Label: &callsign,
 		Controller: &pb.Controller{
 			Id:     &controllerName,
@@ -495,9 +494,17 @@ func EntityToChatCoT(entity *pb.Entity) ([]byte, error) {
 	if entity.Chat.Sender != nil {
 		senderUID = *entity.Chat.Sender
 	}
-	recipientUID := "All Chat Rooms"
+	recipientUID := AllChatRooms
 	if entity.Chat.To != nil && *entity.Chat.To != "" {
 		recipientUID = *entity.Chat.To
+	}
+	// A message that came from TAK ("[<controller>.]chat.<id>") keeps its
+	// id, so TAK peers see one message.
+	messageID := entity.Id
+	if strings.HasPrefix(messageID, chatIDPrefix) {
+		messageID = messageID[len(chatIDPrefix):]
+	} else if i := strings.Index(messageID, "."+chatIDPrefix); i >= 0 {
+		messageID = messageID[i+1+len(chatIDPrefix):]
 	}
 
 	var lat, lon, hae float64
@@ -513,10 +520,11 @@ func EntityToChatCoT(entity *pb.Entity) ([]byte, error) {
 		Version: "2.0",
 		Type:    "b-t-f",
 		How:     "h-g-i-g-o",
-		UID:     entity.Id,
-		Time:    now.Format(time.RFC3339),
-		Start:   startTime.Format(time.RFC3339),
-		Stale:   staleTime.Format(time.RFC3339),
+		// ATAK's own layout, which its parser falls back to
+		UID:   "GeoChat." + senderUID + "." + recipientUID + "." + messageID,
+		Time:  now.Format(time.RFC3339),
+		Start: startTime.Format(time.RFC3339),
+		Stale: staleTime.Format(time.RFC3339),
 		Point: Point{
 			Lat: lat,
 			Lon: lon,
@@ -527,16 +535,25 @@ func EntityToChatCoT(entity *pb.Entity) ([]byte, error) {
 		Detail: Detail{
 			Contact: Contact{Callsign: callsign},
 			Chat: &ChatDetail{
+				Parent:         "RootContactGroup",
+				GroupOwner:     "false",
+				MessageID:      messageID,
+				Chatroom:       recipientUID,
+				ID:             recipientUID,
 				SenderCallsign: callsign,
 				ChatGroup: ChatGroup{
 					UID0: senderUID,
 					UID1: recipientUID,
+					ID:   recipientUID,
 				},
 			},
+			Links: []Link{{UID: senderUID, Type: "a-f-G-U-C", Relation: "p-p"}},
 			Remarks: &Remarks{
-				Source: senderUID,
-				Time:   startTime.Format(time.RFC3339),
-				Text:   entity.Chat.Message,
+				Source:   senderUID,
+				SourceID: senderUID,
+				To:       recipientUID,
+				Time:     startTime.Format(time.RFC3339),
+				Text:     entity.Chat.Message,
 			},
 		},
 	}
@@ -547,6 +564,57 @@ func EntityToChatCoT(entity *pb.Entity) ([]byte, error) {
 	}
 
 	return append(xmlData, '\n'), nil
+}
+
+// chatIDPrefix marks chat entities made from TAK messages; the rest of the id
+// is the message's own id.
+const chatIDPrefix = "chat."
+
+// chatEntityID names a TAK chat message by its messageId. Its event uid
+// ("GeoChat.<sender>.All Chat Rooms.<id>") is no entity id: it has spaces.
+func chatEntityID(event Event) string {
+	if event.Detail.Chat != nil && event.Detail.Chat.MessageID != "" {
+		return chatIDPrefix + SafeID(event.Detail.Chat.MessageID)
+	}
+	return SafeID(event.UID)
+}
+
+// SafeID replaces what an entity id may not hold (anything but letters,
+// digits and -_.~@:) with '_'.
+func SafeID(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+			return r
+		case strings.ContainsRune("-_.~@:", r):
+			return r
+		}
+		return '_'
+	}, s)
+}
+
+// EventType returns the type of the first CoT event in data. Unlike a search
+// for `type="a-`, it is not fooled by a detail's type, such as the
+// <link type="a-f-G-U-C"> in every GeoChat.
+func EventType(data string) string {
+	i := strings.Index(data, "<event")
+	if i < 0 {
+		return ""
+	}
+	end := strings.Index(data[i:], ">")
+	if end < 0 {
+		return ""
+	}
+	tag := data[i : i+end]
+	j := strings.Index(tag, ` type="`)
+	if j < 0 {
+		return ""
+	}
+	rest := tag[j+len(` type="`):]
+	if k := strings.IndexByte(rest, '"'); k >= 0 {
+		return rest[:k]
+	}
+	return ""
 }
 
 // IsChatCoT returns true if the CoT XML data contains a GeoChat message.
@@ -574,18 +642,16 @@ func EntityToShapeCoT(entity *pb.Entity) ([]byte, error) {
 		staleTime = entity.Lifetime.Until.AsTime()
 	}
 
-	// Build association links from related components
-	var assocLinks []Link
-	if entity.Detection != nil && entity.Detection.GetDetectorEntityId() != "" {
-		assocLinks = append(assocLinks, Link{
-			UID:      entity.Detection.GetDetectorEntityId(),
-			Relation: "p-p",
-		})
+	assocLinks := detectorLinks(entity)
+	deco := shapeDecor{remarks: remarksFor(entity)}
+	if rgb, ok := affiliationColor(affiliation(entity)); ok {
+		deco.stroke = &ColorAttr{Value: argb(0xFF, rgb)}
+		deco.fill = &ColorAttr{Value: argb(shapeFillAlpha, rgb)}
 	}
 
 	var out []byte
 	for _, item := range flattenPlanar(shapeUIDBase(entity), entity.Shape.Geometry.Planar) {
-		xmlData, err := marshalPlanarCoT(item, callsign, now, staleTime, assocLinks)
+		xmlData, err := marshalPlanarCoT(item, callsign, now, staleTime, assocLinks, deco)
 		if err != nil {
 			return nil, err
 		}
@@ -656,18 +722,35 @@ func flattenPlanar(base string, geom *pb.PlanarGeometry) []planarItem {
 	return []planarItem{{uid: base, geom: geom}}
 }
 
-func marshalPlanarCoT(item planarItem, callsign string, now, stale time.Time, assocLinks []Link) ([]byte, error) {
+// shapeDecor is how a shape looks and what it tells, from its entity.
+type shapeDecor struct {
+	stroke, fill *ColorAttr
+	remarks      *Remarks
+}
+
+// shapeFillAlpha keeps a filled area translucent over the map.
+const shapeFillAlpha = 0x40
+
+func (d shapeDecor) apply(det *Detail, filled bool) {
+	det.StrokeColor = d.stroke
+	if filled {
+		det.FillColor = d.fill
+	}
+	det.Remarks = d.remarks
+}
+
+func marshalPlanarCoT(item planarItem, callsign string, now, stale time.Time, assocLinks []Link, deco shapeDecor) ([]byte, error) {
 	style := strokeStyleFor(item.geom)
 
 	switch g := item.geom.Plane.(type) {
 	case *pb.PlanarGeometry_Circle:
-		return marshalCircleCoT(item.uid, callsign, now, stale, g.Circle, style, assocLinks)
+		return marshalCircleCoT(item.uid, callsign, now, stale, g.Circle, style, assocLinks, deco)
 
 	case *pb.PlanarGeometry_Polygon:
-		return marshalPolygonCoT(item.uid, callsign, now, stale, g.Polygon.GetOuter(), true, style, assocLinks)
+		return marshalPolygonCoT(item.uid, callsign, now, stale, g.Polygon.GetOuter(), true, style, assocLinks, deco)
 
 	case *pb.PlanarGeometry_Line:
-		return marshalPolygonCoT(item.uid, callsign, now, stale, g.Line, isRingClosed(g.Line), style, assocLinks)
+		return marshalPolygonCoT(item.uid, callsign, now, stale, g.Line, isRingClosed(g.Line), style, assocLinks, deco)
 
 	case *pb.PlanarGeometry_Point:
 		return marshalShapePointCoT(item.uid, callsign, now, stale, g.Point, assocLinks)
@@ -729,7 +812,7 @@ func marshalShapePointCoT(uid, callsign string, now, stale time.Time, pt *pb.Pla
 	return append(xmlData, '\n'), nil
 }
 
-func marshalCircleCoT(uid, callsign string, now, stale time.Time, circle *pb.PlanarCircle, style *StrokeStyle, assocLinks []Link) ([]byte, error) {
+func marshalCircleCoT(uid, callsign string, now, stale time.Time, circle *pb.PlanarCircle, style *StrokeStyle, assocLinks []Link, deco shapeDecor) ([]byte, error) {
 	if circle == nil || circle.Center == nil {
 		return nil, nil
 	}
@@ -768,6 +851,7 @@ func marshalCircleCoT(uid, callsign string, now, stale time.Time, circle *pb.Pla
 			},
 		},
 	}
+	deco.apply(&event.Detail, true)
 
 	xmlData, err := xml.MarshalIndent(event, "", "  ")
 	if err != nil {
@@ -776,7 +860,7 @@ func marshalCircleCoT(uid, callsign string, now, stale time.Time, circle *pb.Pla
 	return append(xmlData, '\n'), nil
 }
 
-func marshalPolygonCoT(uid, callsign string, now, stale time.Time, ring *pb.PlanarRing, closed bool, style *StrokeStyle, assocLinks []Link) ([]byte, error) {
+func marshalPolygonCoT(uid, callsign string, now, stale time.Time, ring *pb.PlanarRing, closed bool, style *StrokeStyle, assocLinks []Link, deco shapeDecor) ([]byte, error) {
 	if ring == nil || len(ring.Points) < 2 {
 		return nil, nil
 	}
@@ -826,6 +910,7 @@ func marshalPolygonCoT(uid, callsign string, now, stale time.Time, ring *pb.Plan
 			StrokeWeight: &WeightAttr{Value: shapeStrokeWeight},
 		},
 	}
+	deco.apply(&event.Detail, closed)
 
 	xmlData, err := xml.MarshalIndent(event, "", "  ")
 	if err != nil {

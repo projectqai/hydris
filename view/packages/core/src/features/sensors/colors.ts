@@ -1,5 +1,4 @@
-import { useThemeColors } from "@hydris/ui/lib/theme";
-import { useColorScheme } from "nativewind";
+import { useActiveColorScheme, useThemeColors } from "@hydris/ui/lib/theme";
 import { Platform } from "react-native";
 
 import { convertUnit } from "../aware/utils/format-metrics";
@@ -34,8 +33,7 @@ const BOOSTS = {
 
 export function useGlowColors(): GlowColors {
   const t = useThemeColors();
-  const { colorScheme } = useColorScheme();
-  const theme = colorScheme === "light" ? "light" : "dark";
+  const theme = useActiveColorScheme();
   const platform = Platform.OS === "web" ? "web" : "native";
 
   return {

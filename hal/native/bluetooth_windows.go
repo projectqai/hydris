@@ -10,6 +10,12 @@ func bleAdapter() (*bluetooth.Adapter, error) {
 	return bluetooth.DefaultAdapter, nil
 }
 
+// bleWatchDisconnect is a no-op on Windows: the tinygo backend does not
+// surface connection-status changes, so drops are not reported.
+func bleWatchDisconnect(_ bluetooth.Address, _ func()) (stop func()) {
+	return func() {}
+}
+
 // bleProbeServices connects briefly to a device to discover its GATT
 // service UUIDs. On Windows the BLE stack does not surface service
 // UUIDs for devices that only expose them via scan response or that

@@ -7,6 +7,7 @@ import { Platform, ScrollView, View } from "react-native";
 import { expect, mocked, screen, userEvent, waitFor, within } from "storybook/test";
 
 import { worldClient } from "../../../../lib/api/world-client";
+import { STORY_NOW } from "../../../../storybook/clock";
 import {
   artifact,
   camera,
@@ -15,18 +16,18 @@ import {
   type EntityInit,
   hostileTrack,
   metric,
+  rtsp,
   track,
-  webrtc,
 } from "../../../../storybook/entities";
 import { cameraInPane, coreProviders } from "../../../../storybook/providers";
-import { seedEntities } from "../../../../storybook/seed";
+import { rewindTo, seedEntities } from "../../../../storybook/seed";
 import { OverviewTab } from "./overview-tab";
 
 const radar = entity("radar-1", { label: "Radar North", bearing: { azimuth: 0 } });
 
 const hostile = hostileTrack({ kinematics: { velocityEnu: { east: 3, north: 4, up: -1.4 } } });
 
-const gate = camera("cam-1", [webrtc("Main", "/whep/cam-1")], { label: "Gate north" });
+const gate = camera("cam-1", [rtsp("Main", "rtsp://10.0.4.17/cam-1")], { label: "Gate north" });
 
 const meta = {
   title: "Core/Aware/Entity details/OverviewTab",
@@ -56,7 +57,12 @@ type Story = StoryObj<typeof meta>;
 export const Default: Story = {
   play: async ({ canvas }) => {
     await expect(canvas.getByText("hub-north")).toBeVisible();
-    await expect(canvas.getByText("52.5309° N, 13.3847° E")).toBeVisible();
+    await expect(canvas.getByText("Lat / Long").parentElement).toHaveTextContent(
+      "Lat / Long52.530900° N, 3.884700° E",
+    );
+    await expect(canvas.getByText("MGRS").parentElement).toHaveTextContent(
+      /MGRS\d{1,2}[A-Z] [A-Z]{2} \d{5} \d{5}$/,
+    );
     await expect(canvas.getByText("34m")).toBeVisible();
     await expect(canvas.getByText("110°")).toBeVisible();
     await expect(canvas.getByText("5 m/s")).toBeVisible();
@@ -68,8 +74,10 @@ export const Default: Story = {
 
 export const CopyCoordinatesShowsToast: Story = {
   play: async ({ canvas }) => {
-    await userEvent.click(canvas.getByRole("button", { name: "Copy coordinates" }));
-    await expect(setStringAsync).toHaveBeenCalledWith("52.530900, 13.384700, 34");
+    const latLongRow = canvas.getByText("Lat / Long").parentElement!;
+
+    await userEvent.click(within(latLongRow).getByRole("button", { name: "Copy to clipboard" }));
+    await expect(setStringAsync).toHaveBeenCalledWith("52.530900, 3.884700, 34");
     await expect(await screen.findByText("Copied to clipboard")).toBeInTheDocument();
   },
 };
@@ -86,7 +94,9 @@ export const FullKinematics: Story = {
     }),
   },
   play: async ({ canvas }) => {
-    await expect(canvas.getByText("33.8568° S, 151.2153° W")).toBeVisible();
+    await expect(canvas.getByText("Lat / Long").parentElement).toHaveTextContent(
+      "Lat / Long33.856800° S, 151.215300° W",
+    );
     await expect(canvas.getByText("N/A")).toBeVisible();
     await expect(canvas.getByText("+0.5 m/s")).toBeVisible();
     await expect(canvas.getByText("323°")).toBeVisible();
@@ -160,10 +170,53 @@ export const RetriesFailedEvidence: Story = {
       await expect(worldClient.getEntity).toHaveBeenLastCalledWith({ id: "missing-1" });
     });
 
+    await step("the artifact loads again after it leaves the store", async () => {
+      mocked(worldClient.getEntity).mockResolvedValueOnce(
+        create(GetEntityResponseSchema, {
+          entity: artifact("missing-1", "application/pdf", 20_480n, { label: "Site report" }),
+        }),
+      );
+      seedEvidence();
+
+      await waitFor(() => expect(worldClient.getEntity).toHaveBeenCalledTimes(3));
+      await expect(
+        await canvas.findByRole("button", { name: "Collapse Site report" }),
+      ).toBeVisible();
+    });
+
     await step("the loaded artifact collapses", async () => {
       await userEvent.click(canvas.getByRole("button", { name: "Collapse Site report" }));
       await expect(canvas.getByRole("button", { name: "Expand Site report" })).toBeVisible();
     });
+  },
+};
+
+const bravo = detection("det-0", "radar-1", { label: "Contact BRAVO" });
+
+const frame = artifact("clip-1", "image/jpeg", 482_133n, { label: "Frame 0412" });
+
+const recordedEcho = detection("det-11", "radar-1", {
+  label: "Contact ECHO",
+  detection: { detectorEntityId: "radar-1", evidence: ["det-0", "clip-1"] },
+});
+
+export const EvidenceNotInRecordedInstant: Story = {
+  args: { entity: recordedEcho },
+  beforeEach: [
+    () => seedEntities([radar, recordedEcho, bravo, frame]),
+    () => {
+      mocked(worldClient.getEntity).mockImplementation(async ({ id }) =>
+        create(GetEntityResponseSchema, { entity: id === bravo.id ? bravo : frame }),
+      );
+    },
+    () => rewindTo([radar, recordedEcho], STORY_NOW - 3_600_000),
+  ],
+  parameters: { a11y: { test: "todo" } },
+  play: async ({ canvas }) => {
+    await expect(await canvas.findByText("Not in this recorded instant")).toBeVisible();
+    await expect(canvas.getByRole("button", { name: "Collapse det-0" })).toBeVisible();
+    await expect(canvas.getByRole("button", { name: /^Collapse Frame 0412/ })).toBeVisible();
+    await expect(canvas.queryByText("Loading artifact…")).toBeNull();
   },
 };
 
@@ -185,6 +238,33 @@ export const OwnArtifactBeforeEvidence: Story = {
   play: async ({ canvas, canvasElement }) => {
     await expect(canvas.getByRole("button", { name: /^Collapse Snapshot 0007/ })).toBeVisible();
     await expect(canvasElement).toHaveTextContent(/ArtifactSnapshot 0007.*Evidence1Frame 0412/);
+  },
+};
+
+const cited = Array.from({ length: 11 }, (_, i) =>
+  detection(`ev-${i}`, "radar-1", { label: `Contact ${i}` }),
+);
+
+// its own id comes last, past the first page of evidence
+const manyCited = detection("det-12", "radar-1", {
+  label: "Snapshot 0012",
+  artifact: { contentType: "image/png" },
+  detection: { detectorEntityId: "radar-1", evidence: [...cited.map((e) => e.id), "det-12"] },
+});
+
+export const EvidencePagesWithoutOwnArtifact: Story = {
+  args: { entity: manyCited },
+  beforeEach: () => seedEntities([radar, manyCited, ...cited]),
+  parameters: { a11y: { test: "todo" } },
+  play: async ({ canvas, canvasElement }) => {
+    await expect(canvasElement).toHaveTextContent(/Evidence11Contact 0/);
+    await expect(canvas.queryByText("Contact 10")).toBeNull();
+
+    await userEvent.click(canvas.getByRole("button", { name: "Show 1 more of 1" }));
+
+    await expect(canvas.getByText("Contact 10")).toBeVisible();
+    await expect(canvasElement).toHaveTextContent(/Evidence11Contact 0/);
+    await expect(canvas.queryByRole("button", { name: /^Show \d+ more/ })).toBeNull();
   },
 };
 

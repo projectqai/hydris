@@ -26,28 +26,39 @@ import * as SplashScreen from "expo-splash-screen";
 import { StatusBar } from "expo-status-bar";
 import { cssInterop, useColorScheme } from "nativewind";
 import { useEffect } from "react";
-import { Appearance, View } from "react-native";
+import { Appearance, AppState, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
 import { AppToaster } from "../components/app-toaster";
 
-SplashScreen.preventAutoHideAsync();
+void SplashScreen.preventAutoHideAsync();
+
+const UI_READY_DELAY_MS = 5000;
 
 if (process.env.EXPO_OS !== "web") {
-  activateKeepAwakeAsync();
+  void activateKeepAwakeAsync();
 }
 
 cssInterop(LinearGradient, { className: "style" });
 
 import { useThemeStore } from "@hydris/core/features/aware/store/theme-store";
 import * as HydrisEngine from "@hydris/engine";
-import { useThemeColors } from "@hydris/ui/lib/theme";
+import { FieldToolbarRoot } from "@hydris/ui/field-toolbar";
+import { ColorSchemeProvider, useThemeColors } from "@hydris/ui/lib/theme";
 import { PressOutsideRoot } from "@hydris/ui/press-outside";
 import Constants from "expo-constants";
 
 export default function RootLayout() {
+  return (
+    <ColorSchemeProvider>
+      <RootContent />
+    </ColorSchemeProvider>
+  );
+}
+
+function RootContent() {
   const { colorScheme, setColorScheme } = useColorScheme();
   const t = useThemeColors();
   const [fontsLoaded] = useFonts(
@@ -85,7 +96,7 @@ export default function RootLayout() {
 
   useEffect(() => {
     if (process.env.EXPO_OS === "android") {
-      NavigationBar.setVisibilityAsync("hidden");
+      void NavigationBar.setVisibilityAsync("hidden");
     }
   }, []);
 
@@ -105,13 +116,26 @@ export default function RootLayout() {
   useEffect(() => {
     const hasRemoteBackend = !!Constants.expoConfig?.extra?.PUBLIC_HYDRIS_API_URL;
     if (process.env.EXPO_OS === "android" && !hasRemoteBackend) {
-      HydrisEngine.startEngineService();
+      HydrisEngine.startEngineService().catch(console.warn);
     }
   }, []);
 
+  // Permission dialogs pause the app, and panes mounting under them never get
+  // their size, so these wait for the UI to come up.
+  useEffect(() => {
+    const hasRemoteBackend = !!Constants.expoConfig?.extra?.PUBLIC_HYDRIS_API_URL;
+    if (process.env.EXPO_OS !== "android" || hasRemoteBackend || !fontsLoaded) return;
+    const timer = setTimeout(() => {
+      if (AppState.currentState === "active") {
+        HydrisEngine.uiReady().catch(console.warn);
+      }
+    }, UI_READY_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [fontsLoaded]);
+
   useEffect(() => {
     if (fontsLoaded) {
-      SplashScreen.hideAsync();
+      void SplashScreen.hideAsync();
     }
   }, [fontsLoaded]);
 
@@ -122,20 +146,22 @@ export default function RootLayout() {
       <KeyboardProvider>
         <SafeAreaProvider>
           <PressOutsideRoot>
-            <View className="flex-1 bg-background">
-              <Stack
-                screenOptions={{
-                  headerShown: false,
-                  contentStyle: { backgroundColor: t.background },
-                  animation: "none",
-                }}
-              >
-                <Stack.Screen name="index" />
-                <Stack.Screen name="aware" />
-              </Stack>
-              <StatusBar hidden style={colorScheme === "dark" ? "light" : "dark"} />
-              <AppToaster />
-            </View>
+            <FieldToolbarRoot>
+              <View className="flex-1 bg-background">
+                <Stack
+                  screenOptions={{
+                    headerShown: false,
+                    contentStyle: { backgroundColor: t.background },
+                    animation: "none",
+                  }}
+                >
+                  <Stack.Screen name="index" />
+                  <Stack.Screen name="aware" />
+                </Stack>
+                <StatusBar hidden style={colorScheme === "dark" ? "light" : "dark"} />
+                <AppToaster />
+              </View>
+            </FieldToolbarRoot>
           </PressOutsideRoot>
           <AlarmOverlay />
         </SafeAreaProvider>

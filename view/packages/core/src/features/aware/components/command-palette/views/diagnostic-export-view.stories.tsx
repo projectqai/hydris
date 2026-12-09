@@ -1,9 +1,8 @@
 import type { Meta, StoryObj } from "@storybook/react-native-web-vite";
 import { expect, fn, mocked, screen, userEvent, waitFor } from "storybook/test";
 
-import { downloadFromEndpoint } from "../../../../../lib/download";
+import { streamDownload } from "../../../../../lib/download";
 import { paletteView } from "../../../../../storybook/palette-view";
-import { downloadNeverFinishes } from "../../../../../storybook/requests";
 import { DiagnosticExportView } from "./diagnostic-export-view";
 
 const meta = {
@@ -33,12 +32,11 @@ export const ExportFails: Story = {
       "Tiles missing after restart",
     );
     await userEvent.click(canvas.getByText("Export diagnostic"));
-    await expect(
-      await screen.findByText("downloadFromEndpoint called from a story"),
-    ).toBeInTheDocument();
-    await expect(downloadFromEndpoint).toHaveBeenCalledWith(
+    await expect(await screen.findByText("streamDownload called from a story")).toBeInTheDocument();
+    await expect(streamDownload).toHaveBeenCalledWith(
       expect.objectContaining({
         url: "http://storybook.invalid/diagnostic/export",
+        method: "POST",
         body: JSON.stringify({ user_note: "Tiles missing after restart" }),
       }),
     );
@@ -49,20 +47,46 @@ export const ExportFails: Story = {
 
 export const Exports: Story = {
   beforeEach: () => {
-    mocked(downloadFromEndpoint).mockResolvedValue();
+    mocked(streamDownload).mockResolvedValue({ kind: "saved", name: "dump.mcap" });
   },
   play: async ({ args, canvas }) => {
     await userEvent.click(canvas.getByText("Export diagnostic"));
-    await expect(await screen.findByText("Sent to downloads")).toBeInTheDocument();
+    await expect(await screen.findByText("Saved as dump.mcap")).toBeInTheDocument();
     await expect(args.onClose).toHaveBeenCalledOnce();
+  },
+};
+
+export const SecondPressBeforeTheDownloadStarts: Story = {
+  parameters: { a11y: { test: "todo" } },
+  // The save dialog is open, so the download has not started.
+  beforeEach: () => {
+    mocked(streamDownload).mockReturnValue(new Promise(() => {}));
+  },
+  play: async ({ canvas }) => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+
+    await user.click(canvas.getByText("Export diagnostic"));
+    await expect(canvas.getByRole("button", { name: "Export diagnostic" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    await user.click(canvas.getByText("Export diagnostic"));
+    await expect(streamDownload).toHaveBeenCalledOnce();
   },
 };
 
 export const Exporting: Story = {
   parameters: { a11y: { test: "todo" } },
-  beforeEach: downloadNeverFinishes,
+  beforeEach: () => {
+    mocked(streamDownload).mockImplementation((opts) => {
+      opts.onStart?.();
+      opts.onProgress?.(12_345_678);
+
+      return new Promise(() => {});
+    });
+  },
   play: async ({ canvas }) => {
     await userEvent.click(canvas.getByText("Export diagnostic"));
-    await expect(await canvas.findByText("Exporting…")).toBeVisible();
+    await expect(await canvas.findByText("Cancel · 12.3 MB")).toBeVisible();
   },
 };

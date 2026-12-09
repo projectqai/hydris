@@ -72,7 +72,7 @@ export const CountsTracks: Story = {
 export const SourceStartsFailing: Story = {
   beforeEach: () =>
     seedEntities([...webcams(), dockWebcam(ConfigurableState.ConfigurableStateActive)], {
-      isConnected: true,
+      stream: { kind: "connected" },
     }),
   play: async ({ canvas }) => {
     await expect(canvas.getByRole("button", { name: /^Sources/ })).toHaveTextContent(
@@ -82,7 +82,7 @@ export const SourceStartsFailing: Story = {
     seedEntities(
       [...webcams(), dockWebcam(ConfigurableState.ConfigurableStateFailed, "no frames")],
       {
-        isConnected: true,
+        stream: { kind: "connected" },
       },
     );
     await waitFor(() =>

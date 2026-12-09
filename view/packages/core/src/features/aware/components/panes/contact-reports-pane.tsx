@@ -1,12 +1,12 @@
 "use no memo";
 
-import { Badge } from "@hydris/ui/badge";
 import { Empty, EmptyDescription, EmptyMedia, EmptyTitle } from "@hydris/ui/empty-state";
+import { useThemeColors } from "@hydris/ui/lib/theme";
 import type { Entity } from "@projectqai/proto/world";
 import { FlashList } from "@shopify/flash-list";
-import { Clock, Compass, Radar, Radio } from "lucide-react-native";
+import { Clock, Compass, Radar, Radio, Trash2 } from "lucide-react-native";
 import { memo, useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 
 import {
   formatTime,
@@ -16,6 +16,7 @@ import {
 } from "../../../../lib/api/use-track-utils";
 import { ENTITY_NAV_PARAMS, useUrlParams } from "../../../../lib/use-url-params";
 import { EntityCardParts } from "../../entity-track-card";
+import { useClearDetections } from "../../hooks/use-clear-detections";
 import { selectDetections, useEntityStore } from "../../store/entity-store";
 import { useMapEngine } from "../../store/map-engine-store";
 import { useSelectionStore } from "../../store/selection-store";
@@ -30,12 +31,14 @@ type ContactCardProps = {
 };
 
 function ContactCard({ entity, isSelected, onPress }: ContactCardProps) {
-  const entities = useEntityStore((s) => s.entities);
   const classification = entity.detection?.classification;
   const detectionLabel = getDetectionLabel(entity);
   const detectorId = entity.detection?.detectorEntityId;
-  const detector = detectorId ? entities.get(detectorId) : undefined;
-  const detectorName = detector ? getEntityName(detector) : undefined;
+  const detectorName = useEntityStore((s) => {
+    const detector = detectorId ? s.entities.get(detectorId) : undefined;
+
+    return detector ? getEntityName(detector) : undefined;
+  });
   const azimuth = entity.bearing?.azimuth;
   const time = formatTime(getLastSeen(entity));
   const title = detectionLabel?.text || classification || getEntityName(entity);
@@ -57,6 +60,7 @@ function ContactCard({ entity, isSelected, onPress }: ContactCardProps) {
 }
 
 const PAGE_SIZE = 200;
+const FOLLOW_NEWEST_THRESHOLD = 40;
 
 function ContactReportsPaneComponent() {
   const detections = useEntityStore(selectDetections);
@@ -65,7 +69,10 @@ function ContactReportsPaneComponent() {
   const mapEngine = useMapEngine();
   const { clearParams } = useUrlParams();
   const [displayCount, setDisplayCount] = useState(PAGE_SIZE);
+  const [atTop, setAtTop] = useState(true);
   const listRef = useRef<any>(null);
+  const { request: requestClear, dialog: clearDialog } = useClearDetections();
+  const t = useThemeColors();
 
   const displayed = detections.slice(0, displayCount);
   const hasMore = displayed.length < detections.length;
@@ -93,10 +100,21 @@ function ContactReportsPaneComponent() {
   return (
     <View className="flex-1 select-none">
       <View className="border-foreground/5 flex-row items-center justify-between border-b px-3 pt-2 pb-2">
-        <Text className="font-sans-medium text-foreground/70 text-sm">Contact Reports</Text>
-        <Badge variant="neutral" size="sm">
-          {detections.length}
-        </Badge>
+        <Text numberOfLines={1} className="font-sans-medium text-foreground/70 shrink text-sm">
+          Contact Reports
+        </Text>
+        {detections.length > 0 && (
+          <Pressable
+            onPress={requestClear}
+            accessibilityRole="button"
+            aria-label="Clear contact reports"
+            hitSlop={6}
+            className="hover:bg-glass-hover active:bg-surface-overlay/12 -my-1 -mr-1.5 flex-row items-center gap-1.5 rounded px-1.5 py-1"
+          >
+            <Trash2 aria-hidden size={14} strokeWidth={1.5} color={t.iconSubtle} />
+            <Text className="font-sans-medium text-foreground/70 text-sm">Clear</Text>
+          </Pressable>
+        )}
       </View>
       {detections.length === 0 ? (
         <Empty>
@@ -118,12 +136,20 @@ function ContactReportsPaneComponent() {
           )}
           keyExtractor={(item) => item.id}
           drawDistance={500}
+          // Holding position at the top would push new reports above the viewport.
+          maintainVisibleContentPosition={{ disabled: atTop }}
+          onScroll={(e) => {
+            const next = e.nativeEvent.contentOffset.y < FOLLOW_NEWEST_THRESHOLD;
+
+            if (next !== atTop) setAtTop(next);
+          }}
           contentContainerStyle={{ paddingVertical: 8, paddingHorizontal: 12 }}
           showsVerticalScrollIndicator
           onEndReached={hasMore ? () => setDisplayCount((c) => c + PAGE_SIZE) : undefined}
           onEndReachedThreshold={0.5}
         />
       )}
+      {clearDialog}
     </View>
   );
 }

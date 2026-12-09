@@ -118,6 +118,11 @@ export const IncrementClampsToMax: Story = {
 export const TypedValueClampsToMax: Story = {
   play: async ({ args, canvas }) => {
     await userEvent.type(canvas.getByLabelText("Altitude"), "7");
+    // An out-of-range value can be a step on the way to a valid one, so it clamps only when focus
+    // leaves the field.
+    await expect(args.onValueChange).not.toHaveBeenCalled();
+
+    await userEvent.tab();
     await expect(args.onValueChange).toHaveBeenCalledOnce();
     await expect(args.onValueChange).toHaveBeenCalledWith(5000);
   },

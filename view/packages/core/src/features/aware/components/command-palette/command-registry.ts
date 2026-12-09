@@ -1,11 +1,14 @@
 import type { PaletteMode } from "@hydris/ui/command-palette/palette-reducer";
 import type { LayoutNode } from "@hydris/ui/layout/types";
+import { toast } from "@hydris/ui/lib/sonner";
 import type { LucideIcon } from "lucide-react-native";
 import {
   Activity,
   Blocks,
   Download,
   Eye,
+  FlaskConical,
+  History,
   Layout,
   Link2,
   ListChecks,
@@ -24,8 +27,11 @@ import {
   ZoomOut,
 } from "lucide-react-native";
 
-import { toast } from "../../../../lib/sonner";
+import { errorMessage } from "../../../../lib/api/error-message";
+import { HISTORY_IMPORT_AVAILABLE } from "../../../mission-pack/history-features";
 import { PRESET_KEYBINDS, PRESETS } from "../../presets";
+import { setExperimental } from "../../store/experimental";
+import { clearHistory } from "../../store/history-store";
 import { mapEngineActions } from "../../store/map-engine-store";
 import { useMapStore } from "../../store/map-store";
 import { useMissionKitStore } from "../../store/mission-kit-store";
@@ -69,20 +75,29 @@ export type LayoutActions = {
 
 export type MissionPackActions = {
   importFromPicker: () => Promise<void>;
+  importIntoHistoryFromPicker: () => Promise<void>;
   importMbtilesFromPicker: () => Promise<void>;
 };
 
 export const MISSION_IMPORT_COMMAND_ID = "world-mission-import";
 
+const EXPERIMENTAL_OFF_COMMAND_ID = "experimental-off";
+
 // shown at the top of the commands list, in this order
 export const PINNED_COMMAND_IDS = [
+  EXPERIMENTAL_OFF_COMMAND_ID,
   MISSION_IMPORT_COMMAND_ID,
   "manage-plugins",
   "configuration",
   "world-reset",
 ];
 
-export function buildCommands(layout: LayoutActions, missionPack: MissionPackActions): Command[] {
+export function buildCommands(
+  layout: LayoutActions,
+  missionPack: MissionPackActions,
+  canFollowSelection: boolean,
+  experimental: boolean,
+): Command[] {
   const commands: Command[] = [
     {
       id: "configuration",
@@ -128,11 +143,12 @@ export function buildCommands(layout: LayoutActions, missionPack: MissionPackAct
     {
       id: "display-lock-screen",
       label: "Toggle screen lock",
-      description: "Block touch input to prevent accidental interaction",
+      description: "Block touch and keyboard input to prevent accidental interaction",
       icon: Lock,
       category: "display",
       action: () => {
         const locked = layout.toggleScreenLock();
+
         if (locked) {
           toast.info("Screen locked", { description: "Open command menu to unlock" });
         } else {
@@ -158,13 +174,13 @@ export function buildCommands(layout: LayoutActions, missionPack: MissionPackAct
     },
     // Map
     {
-      id: "map-go-to-location",
-      label: "Search for a location",
-      description: "Fly to an address or place",
+      id: "map-go-to",
+      label: "Go to",
+      description: "Fly to an address, MGRS reference or coordinates",
       icon: MapPin,
       category: "map",
       action: () => {},
-      mode: { kind: "location-search" },
+      mode: { kind: "go-to" },
     },
     {
       id: "map-dark",
@@ -304,12 +320,12 @@ export function buildCommands(layout: LayoutActions, missionPack: MissionPackAct
       action: () => layout.presetSelect("inspect"),
     },
     {
-      id: "preset-overview",
-      label: "Switch to Overview",
+      id: "preset-review",
+      label: "Switch to Review",
       icon: Layout,
-      shortcut: PRESET_KEYBINDS.overview,
+      shortcut: PRESET_KEYBINDS.review,
       category: "preset",
-      action: () => layout.presetSelect("overview"),
+      action: () => layout.presetSelect("review"),
     },
     {
       id: "preset-survey",
@@ -336,13 +352,6 @@ export function buildCommands(layout: LayoutActions, missionPack: MissionPackAct
       category: "selection",
       action: () => useSelectionStore.getState().clearSelection(),
     },
-    {
-      id: "selection-follow",
-      label: "Toggle follow mode",
-      icon: Eye,
-      category: "selection",
-      action: () => useSelectionStore.getState().toggleFollow(),
-    },
 
     // Sharing
     {
@@ -358,13 +367,28 @@ export function buildCommands(layout: LayoutActions, missionPack: MissionPackAct
     {
       id: MISSION_IMPORT_COMMAND_ID,
       label: "Load mission pack",
-      description: "Load a mission pack from a file",
+      description: "Load a mission pack (.zip) or diagnostic dump (.mcap) from a file",
       icon: Upload,
       category: "world",
       action: () => {
         void missionPack.importFromPicker();
       },
     },
+    ...(HISTORY_IMPORT_AVAILABLE
+      ? [
+          {
+            id: "history-import",
+            label: "Import into history",
+            description:
+              "Merge recordings (.mcap) into the recorded history, keeping what is there; the live world is untouched",
+            icon: History,
+            category: "world" as const,
+            action: () => {
+              void missionPack.importIntoHistoryFromPicker();
+            },
+          },
+        ]
+      : []),
     {
       id: "world-mbtiles-import",
       label: "Import offline map",
@@ -385,6 +409,16 @@ export function buildCommands(layout: LayoutActions, missionPack: MissionPackAct
       mode: { kind: "mission-export" },
     },
   ];
+
+  if (canFollowSelection) {
+    commands.push({
+      id: "selection-follow",
+      label: "Toggle follow mode",
+      icon: Eye,
+      category: "selection",
+      action: () => useSelectionStore.getState().toggleFollow(),
+    });
+  }
 
   commands.push({
     id: "world-mission-health",
@@ -409,7 +443,7 @@ export function buildCommands(layout: LayoutActions, missionPack: MissionPackAct
   commands.push({
     id: "world-diagnostic-export",
     label: "Report a bug",
-    description: "Export diagnostic with world state, logs, and system info",
+    description: "Export a diagnostic dump (.mcap): world state, recorded history, logs, artifacts",
     icon: Download,
     category: "world",
     action: () => {},
@@ -426,11 +460,36 @@ export function buildCommands(layout: LayoutActions, missionPack: MissionPackAct
     action: () => {
       resetWorld()
         .then(() => toast.success("All world data cleared"))
-        .catch((err) => toast.error(err instanceof Error ? err.message : "World reset failed"));
+        .catch((err) => toast.error(errorMessage(err) || "World reset failed"));
+    },
+  });
+
+  commands.push({
+    id: "history-export",
+    label: "Export history",
+    description: "Download the recorded history (.mcap), to import into a history elsewhere",
+    icon: Download,
+    category: "world",
+    action: () => {},
+    mode: { kind: "history-export" },
+  });
+
+  commands.push({
+    id: "history-clear",
+    label: "Clear history",
+    description: "Deletes the recorded history (Reset world keeps it); recording continues",
+    icon: History,
+    category: "world",
+    holdToConfirm: true,
+    action: () => {
+      clearHistory()
+        .then(() => toast.success("Recorded history cleared"))
+        .catch((err) => toast.error(errorMessage(err) || "Clearing history failed"));
     },
   });
 
   const pending = useMissionKitStore.getState().pendingLayout;
+
   if (pending) {
     for (const preset of PRESETS) {
       commands.push({
@@ -440,13 +499,21 @@ export function buildCommands(layout: LayoutActions, missionPack: MissionPackAct
         category: "save-shared-view",
         action: () => {
           const p = useMissionKitStore.getState().pendingLayout;
+
           if (!p) return;
           useMissionKitStore
             .getState()
             .save(preset.id, preset.name, p.tree)
-            .then(() => {
+            .then((outcome) => {
+              if (outcome === "no-node") {
+                toast.error("Could not save layout: local node unknown");
+
+                return;
+              }
+
               layout.saveCustomTree(preset.id, p.tree);
               layout.presetSelect(preset.id);
+
               if (preset.id !== p.presetId) {
                 layout.clearCustomTree(p.presetId);
               }
@@ -454,12 +521,26 @@ export function buildCommands(layout: LayoutActions, missionPack: MissionPackAct
               toast.dismiss("shared-layout");
               toast.success(`Layout saved to ${preset.name}`);
             })
-            .catch((err) =>
-              toast.error(err instanceof Error ? err.message : "Failed to save layout"),
-            );
+            .catch((err) => toast.error(errorMessage(err) || "Failed to save layout"));
         },
       });
     }
+  }
+
+  if (experimental) {
+    commands.push({
+      id: EXPERIMENTAL_OFF_COMMAND_ID,
+      label: "Turn off experimental mode",
+      description: "Hides the drawing tools, and stops the engine's experiments",
+      icon: FlaskConical,
+      category: "configuration",
+      holdToConfirm: true,
+      action: () => {
+        setExperimental(false)
+          .then(() => toast.success("Experimental mode off"))
+          .catch((err) => toast.error(errorMessage(err) || "Turning off experimental mode failed"));
+      },
+    });
   }
 
   return commands;

@@ -20,6 +20,10 @@ import java.util.concurrent.ConcurrentHashMap
  * by watching the current activity's events on their way through, and a pad does
  * nothing while the app is in the background. Reports the layout documented on
  * hal.JoystickState.
+ *
+ * The engine runs in a process of its own, without a window: there, states
+ * come from the app's process ([setRemoteState]), where an instance attached
+ * to the activity reports them ([onState]).
  */
 class KotlinJoystick(context: Context) : hydris.PlatformJoystick {
 
@@ -34,6 +38,35 @@ class KotlinJoystick(context: Context) : hydris.PlatformJoystick {
     }
 
     private val pads = ConcurrentHashMap<Int, PadState>()
+
+    /** Called with a pad's stable id and its state (JSON) whenever it changes. */
+    @Volatile
+    var onState: ((String, String) -> Unit)? = null
+
+    /** States reported from another process, by stable id. */
+    private val remote = ConcurrentHashMap<String, String>()
+
+    fun setRemoteState(id: String, state: String) {
+        remote[id] = state
+    }
+
+    /** Forgets the states of another process: it is gone, and its pads with it. */
+    fun clearRemoteStates() = remote.clear()
+
+    /** Forgets what is held, for when the window stops getting the pads' input. */
+    fun reset() = pads.clear()
+
+    private fun report(deviceId: Int) {
+        val cb = onState ?: return
+        val device = inputManager.getInputDevice(deviceId) ?: return
+        val pad = pads[deviceId] ?: return
+        cb(stableId(device), stateJSON(pad))
+    }
+
+    private fun stateJSON(pad: PadState): String = JSONObject().apply {
+        put("Axes", JSONArray().apply { pad.axes.forEach { put(it.toDouble()) } })
+        put("Buttons", JSONArray().apply { pad.buttons.forEach { put(it) } })
+    }.toString()
 
     /** Starts capturing input from this activity's window. */
     fun attach(activity: Activity) {
@@ -75,6 +108,7 @@ class KotlinJoystick(context: Context) : hydris.PlatformJoystick {
         pad.axes[AXIS_RIGHT_TRIGGER] = e.getAxisValue(MotionEvent.AXIS_RTRIGGER) * 2 - 1
         pad.axes[6] = e.getAxisValue(MotionEvent.AXIS_HAT_X)
         pad.axes[7] = e.getAxisValue(MotionEvent.AXIS_HAT_Y)
+        report(e.deviceId)
     }
 
     private fun onKey(e: KeyEvent) {
@@ -82,6 +116,7 @@ class KotlinJoystick(context: Context) : hydris.PlatformJoystick {
         val index = BUTTON_KEYS.indexOf(e.keyCode)
         if (index < 0) return
         pads.getOrPut(e.deviceId) { PadState() }.buttons[index] = e.action == KeyEvent.ACTION_DOWN
+        report(e.deviceId)
     }
 
     private fun padIds(): List<Int> =
@@ -113,11 +148,8 @@ class KotlinJoystick(context: Context) : hydris.PlatformJoystick {
         for (deviceId in padIds()) {
             val device = inputManager.getInputDevice(deviceId) ?: continue
             if (stableId(device) != id) continue
-            val pad = pads.getOrPut(deviceId) { PadState() }
-            return JSONObject().apply {
-                put("Axes", JSONArray().apply { pad.axes.forEach { put(it.toDouble()) } })
-                put("Buttons", JSONArray().apply { pad.buttons.forEach { put(it) } })
-            }.toString()
+            remote[id]?.let { return it }
+            return stateJSON(pads.getOrPut(deviceId) { PadState() })
         }
         return ""
     }

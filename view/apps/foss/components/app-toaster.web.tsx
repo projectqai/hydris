@@ -1,23 +1,40 @@
-import { useThemeColors } from "@hydris/ui/lib/theme";
-import { useColorScheme } from "nativewind";
+import { useActiveColorScheme, useThemeColors } from "@hydris/ui/lib/theme";
+import { type ToastTone, toastTones } from "@hydris/ui/lib/toast-tones";
+import type { CSSProperties } from "react";
 import { Toaster } from "sonner";
+
+type ToneVariables = CSSProperties & Record<`--${string}`, string>;
+
+function variables(type: string, { background, border, text }: ToastTone): ToneVariables {
+  return { [`--${type}-bg`]: background, [`--${type}-border`]: border, [`--${type}-text`]: text };
+}
 
 export function AppToaster() {
   const t = useThemeColors();
-  const { colorScheme } = useColorScheme();
+  const colorScheme = useActiveColorScheme();
+  const tones = toastTones(t, colorScheme);
+  const neutral = { background: t.card, border: t.border, text: t.foreground };
+
+  // sonner colours each toast type from these variables once richColors is on
+  const style: ToneVariables = {
+    ...variables("normal", neutral),
+    ...variables("info", neutral),
+    ...variables("success", tones.success),
+    ...variables("error", tones.error),
+    ...variables("warning", tones.warning),
+  };
 
   return (
     <Toaster
       position="top-center"
       offset={68}
-      theme={colorScheme ?? "dark"}
+      theme={colorScheme}
+      richColors
+      style={style}
       toastOptions={{
         style: {
-          backgroundColor: t.card,
-          borderColor: t.border,
           borderWidth: 1,
           borderRadius: 4,
-          color: t.foreground,
           whiteSpace: "pre-line",
         },
         actionButtonStyle: {
@@ -28,7 +45,7 @@ export function AppToaster() {
           fontWeight: 600,
         },
         cancelButtonStyle: {
-          backgroundColor: t.mutedForeground,
+          backgroundColor: t.foreground,
           color: t.background,
           borderRadius: 4,
           fontSize: 13,

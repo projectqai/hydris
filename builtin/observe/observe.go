@@ -7,10 +7,12 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/projectqai/hydris/builtin"
 	"github.com/projectqai/hydris/builtin/controller"
 	"github.com/projectqai/hydris/goclient"
+	"github.com/projectqai/hydris/pkg/attitude"
 	pb "github.com/projectqai/proto/go"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -285,6 +287,28 @@ func pushTrackTaskables(ctx context.Context, logger *slog.Logger, client pb.Worl
 	}
 }
 
+// trackPushEvery is how often at most the track taskables are re-published:
+// each push carries every track to every camera, so pushing per track made a
+// burst of tracks (a feed connecting) quadratic.
+const trackPushEvery = 500 * time.Millisecond
+
+// throttle lets the first change of a quiet spell through at once and holds
+// the rest of a burst for one push when the interval has passed.
+type throttle struct {
+	every time.Duration
+	last  time.Time
+}
+
+// now reports whether a change at t is pushed now; if not, wait is how long
+// until it may be.
+func (th *throttle) now(t time.Time) (push bool, wait time.Duration) {
+	if next := th.last.Add(th.every); t.Before(next) {
+		return false, next.Sub(t)
+	}
+	th.last = t
+	return true, 0
+}
+
 func watchCameras(ctx context.Context, logger *slog.Logger, client pb.WorldServiceClient, cfg aimConfig) error {
 	localNodeResp, err := client.GetLocalNode(ctx, &pb.GetLocalNodeRequest{})
 	if err != nil {
@@ -311,7 +335,44 @@ func watchCameras(ctx context.Context, logger *slog.Logger, client pb.WorldServi
 	cancels := make(map[string]context.CancelFunc)
 	tracks := make(map[string]bool)
 
+	// Pushes of the track taskables run in this loop, so a held one reads
+	// the cameras as they are when it fires and never revives one expired.
+	pushTracks := throttle{every: trackPushEvery}
+	var heldPush <-chan time.Time
+	tracksChanged := func() {
+		if heldPush != nil {
+			return
+		}
+		push, wait := pushTracks.now(time.Now())
+		if push {
+			pushTrackTaskables(ctx, logger, client, cameras, tracks)
+		} else {
+			heldPush = time.After(wait)
+		}
+	}
+
+	type recv struct {
+		event *pb.EntityChangeEvent
+		err   error
+	}
+	events := make(chan recv)
+	recvCtx, stopRecv := context.WithCancel(ctx)
+	go func() {
+		for {
+			event, err := stream.Recv()
+			select {
+			case events <- recv{event, err}:
+			case <-recvCtx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
 	defer func() {
+		stopRecv()
 		for _, cancel := range cancels {
 			cancel()
 		}
@@ -323,7 +384,18 @@ func watchCameras(ctx context.Context, logger *slog.Logger, client pb.WorldServi
 	}()
 
 	for {
-		event, err := stream.Recv()
+		var r recv
+		select {
+		case r = <-events:
+		case <-heldPush:
+			heldPush = nil
+			pushTracks.last = time.Now()
+			pushTrackTaskables(ctx, logger, client, cameras, tracks)
+			continue
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		event, err := r.event, r.err
 		if err != nil {
 			return fmt.Errorf("camera watch: %w", err)
 		}
@@ -337,7 +409,7 @@ func watchCameras(ctx context.Context, logger *slog.Logger, client pb.WorldServi
 			if ent.Track != nil {
 				if !tracks[ent.Id] {
 					tracks[ent.Id] = true
-					pushTrackTaskables(ctx, logger, client, cameras, tracks)
+					tracksChanged()
 				}
 				continue
 			}
@@ -398,7 +470,7 @@ func watchCameras(ctx context.Context, logger *slog.Logger, client pb.WorldServi
 		case pb.EntityChange_EntityChangeExpired, pb.EntityChange_EntityChangeUnobserved:
 			if tracks[event.Entity.Id] {
 				delete(tracks, event.Entity.Id)
-				pushTrackTaskables(ctx, logger, client, cameras, tracks)
+				tracksChanged()
 				continue
 			}
 			camID := event.Entity.Id
@@ -665,12 +737,10 @@ func pushExecState(ctx context.Context, client pb.WorldServiceClient, entityID s
 	})
 }
 
+// quaternionToYaw returns the compass bearing (degrees, [0, 360)) of an
+// orientation.
 func quaternionToYaw(q *pb.Quaternion) float64 {
-	siny := 2 * (q.W*q.Z + q.X*q.Y)
-	cosy := 1 - 2*(q.Y*q.Y+q.Z*q.Z)
-	yawRad := math.Atan2(siny, cosy)
-	bearingDeg := -yawRad * 180.0 / math.Pi
-	return math.Mod(bearingDeg+360, 360)
+	return attitude.Heading(q) * 180.0 / math.Pi
 }
 
 func latLngToAzimuthRange(lat1, lon1, lat2, lon2 float64) (azimuth, distance float64) {

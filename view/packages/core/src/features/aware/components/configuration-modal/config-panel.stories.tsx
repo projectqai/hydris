@@ -1,15 +1,30 @@
+import { create } from "@bufbuild/protobuf";
 import { KeyboardProvider } from "@hydris/ui/keyboard";
+import { fmtClock } from "@hydris/ui/lib/time-format";
 import type { Canvas } from "@hydris/ui/storybook/queries";
 import { shownAlertDialog, toasts, wholeText } from "@hydris/ui/storybook/queries";
 import { MetricKind, MetricUnit } from "@projectqai/proto/metrics";
-import { ConfigurableState, DeviceState, LinkStatus } from "@projectqai/proto/world";
+import {
+  ConfigurableState,
+  DeviceState,
+  type Entity,
+  EntityChangeResponseSchema,
+  type ExpireEntityResponse,
+  ExpireEntityResponseSchema,
+  LinkStatus,
+} from "@projectqai/proto/world";
 import type { Meta, StoryObj } from "@storybook/react-native-web-vite";
 import type { ComponentProps } from "react";
 import { View } from "react-native";
-import { expect, fn, screen, userEvent, waitFor, within } from "storybook/test";
+import { expect, fireEvent, fn, mocked, screen, userEvent, waitFor, within } from "storybook/test";
 
 import { worldClient } from "../../../../lib/api/world-client";
-import { elapseHeldTimeouts, holdTimeouts, STORY_NOW } from "../../../../storybook/clock";
+import {
+  elapseHeldTimeouts,
+  holdTimeouts,
+  nextFrame,
+  STORY_NOW,
+} from "../../../../storybook/clock";
 import { answeredWith, streamSchema, WAITING } from "../../../../storybook/config";
 import {
   CONFIG_SCHEMA,
@@ -21,9 +36,11 @@ import {
 } from "../../../../storybook/entities";
 import { placementFrom } from "../../../../storybook/providers";
 import { acceptPushes } from "../../../../storybook/requests";
-import { seedEntities } from "../../../../storybook/seed";
+import { rewindTo, seedEntities } from "../../../../storybook/seed";
+import { exactToasts } from "../../../../storybook/toasts";
 import { HANDSHAKE_TIMEOUT_MS } from "../../hooks/use-config-handshake";
 import type { PlacementContextValue } from "../../placement-context";
+import { useEntityStore } from "../../store/entity-store";
 import { ConfigPanel } from "./config-panel";
 
 type Args = ComponentProps<typeof ConfigPanel> & {
@@ -127,6 +144,20 @@ async function editHostAndSave(canvas: Canvas) {
   await userEvent.click(canvas.getByLabelText("Save configuration"));
 }
 
+function answerPushLater() {
+  let answer: (accepted: boolean) => void = () => {};
+
+  mocked(worldClient.push).mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        answer = (accepted) =>
+          resolve(create(EntityChangeResponseSchema, { accepted, debug: "host unreachable" }));
+      }),
+  );
+
+  return { accept: () => answer(true), reject: () => answer(false) };
+}
+
 const meta = {
   title: "Core/Aware/Configuration modal/ConfigPanel",
   component: ConfigPanel,
@@ -155,6 +186,63 @@ export const Default: Story = {
     await expect(canvas.getByText("Radar 1")).toBeVisible();
     await expect(canvas.getByText("2 minutes ago")).toBeVisible();
     await expect(canvas.getByLabelText("Host")).toHaveValue("10.0.0.12");
+  },
+};
+
+const RECORDED_AT = STORY_NOW - 3_600_000;
+
+function rewoundTo(recorded: Entity[]) {
+  return () => rewindTo(recorded, RECORDED_AT);
+}
+
+export const ShowsTheRecordedConfigWhileRewound: Story = {
+  beforeEach: rewoundTo([
+    configDevice("radar-1", ConfigurableState.ConfigurableStateActive, {
+      label: "Radar 1",
+      config: { value: { host: "10.0.0.99", port: 8554 }, version: 2n },
+    }),
+  ]),
+  play: async ({ canvas }) => {
+    await expect(canvas.getByLabelText("Host")).toHaveValue("10.0.0.99");
+    await expect(canvas.getByLabelText("Host")).toHaveAttribute("readonly");
+    await expect(canvas.getByText(`Recorded at ${fmtClock(RECORDED_AT)}`)).toBeVisible();
+    await expect(canvas.queryByLabelText("Save configuration")).toBeNull();
+
+    await userEvent.click(canvas.getByRole("button", { name: "Go live to edit" }));
+    await expect(await canvas.findByDisplayValue("10.0.0.12")).not.toHaveAttribute("readonly");
+    await expect(canvas.getByLabelText("Save configuration")).toBeVisible();
+  },
+};
+
+export const LiveDeviceNotRecorded: Story = {
+  beforeEach: rewoundTo(otherDevices),
+  play: async ({ canvas }) => {
+    await expect(canvas.getByText("Not in this recorded instant")).toBeVisible();
+  },
+};
+
+export const RecordedOnlyDevice: Story = {
+  args: select("radar-9"),
+  beforeEach: () => {
+    seedEntities(entities, { stream: { kind: "connecting", error: null } });
+
+    return rewindTo(
+      [configDevice("radar-9", ConfigurableState.ConfigurableStateActive, { label: "Radar 9" })],
+      RECORDED_AT,
+    );
+  },
+  play: async ({ canvas, step }) => {
+    await step("waits while the live stream reconnects", async () => {
+      await expect(canvas.getByText(`Recorded at ${fmtClock(RECORDED_AT)}`)).toBeVisible();
+      await expect(canvas.queryByText("Not in the live world")).toBeNull();
+    });
+
+    await step("says it is not live once the stream is back", async () => {
+      useEntityStore.setState({ stream: { kind: "connected" } });
+
+      await expect(await canvas.findByText("Not in the live world")).toBeVisible();
+      await expect(canvas.queryByRole("button", { name: "Go live to edit" })).toBeNull();
+    });
   },
 };
 
@@ -292,21 +380,42 @@ export const Cooldown: Story = {
 
 export const AbortsCooldown: Story = {
   args: select("relay-2"),
-  play: async ({ canvas }) => {
-    await userEvent.click(canvas.getByLabelText("Abort cooldown"));
-    await expect(
-      await screen.findByText("worldClient.push called from a story"),
-    ).toBeInTheDocument();
-    await expect(worldClient.push).toHaveBeenCalledWith({
-      changes: [
-        expect.objectContaining({
-          id: "relay-2",
-          config: expect.objectContaining({
-            value: { ...CONFIG_VALUE, cooldown: false },
-            version: 4n,
+  beforeEach: () => holdTimeouts(HANDSHAKE_TIMEOUT_MS),
+  play: async ({ canvas, step }) => {
+    const { accept } = answerPushLater();
+    const abort = () => canvas.getByLabelText("Abort cooldown");
+
+    await userEvent.click(abort());
+
+    await step("the button holds while the push is on its way", async () => {
+      await expect(await within(abort()).findByRole("progressbar")).toBeVisible();
+      await expect(abort()).toHaveAttribute("aria-disabled", "true");
+      await expect(worldClient.push).toHaveBeenCalledWith({
+        changes: [
+          expect.objectContaining({
+            id: "relay-2",
+            config: expect.objectContaining({
+              value: { ...CONFIG_VALUE, cooldown: false },
+              version: 4n,
+            }),
           }),
-        }),
-      ],
+        ],
+      });
+    });
+
+    await step("and while the device has not answered", async () => {
+      accept();
+      await nextFrame();
+      await expect(abort()).toHaveAttribute("aria-disabled", "true");
+    });
+
+    await step("after 30 s the operator can abort again", async () => {
+      await waitFor(() => {
+        elapseHeldTimeouts();
+
+        return expect(abort()).not.toHaveAttribute("aria-disabled", "true");
+      });
+      await expect(canvas.getByText(wholeText(`${WAITING} (Active)`))).toBeVisible();
     });
   },
 };
@@ -338,6 +447,8 @@ export const AwaitsDeviceThenApplies: Story = {
     return holdTimeouts(HANDSHAKE_TIMEOUT_MS);
   },
   play: async ({ canvas, step }) => {
+    const waiting = wholeText(`${WAITING} (Starting)`);
+
     await editHostAndSave(canvas);
     await expect(
       await within(canvas.getByLabelText("Save configuration")).findByRole("progressbar"),
@@ -351,12 +462,24 @@ export const AwaitsDeviceThenApplies: Story = {
       radar1Answers(ConfigurableState.ConfigurableStateStarting, undefined, 3n);
       elapseHeldTimeouts();
 
-      await expect(await canvas.findByText(wholeText(`${WAITING} (Starting)`))).toBeVisible();
+      await expect(await canvas.findByText(waiting)).toBeVisible();
       await expect(toasts().queryByText("Starting")).toBeNull();
       await expect(canvas.getByLabelText("Remove configuration")).not.toHaveAttribute(
         "aria-disabled",
         "true",
       );
+    });
+
+    await step("the line stays while a second save is on its way and fails", async () => {
+      const { reject } = answerPushLater();
+
+      await editHostAndSave(canvas);
+      await within(canvas.getByLabelText("Save configuration")).findByRole("progressbar");
+      await expect(canvas.getByText(waiting)).toBeVisible();
+
+      reject();
+      await expect(await toasts().findByText("host unreachable")).toBeInTheDocument();
+      await expect(canvas.getByText(waiting)).toBeVisible();
     });
 
     await step("a failure hides the line and the backend error shows", async () => {
@@ -369,7 +492,7 @@ export const AwaitsDeviceThenApplies: Story = {
       await expect(canvas.queryByText(new RegExp(`^${WAITING}`))).toBeNull();
     });
 
-    await step("a late apply still reports success", async () => {
+    await step("a late apply of the first save still reports success", async () => {
       radar1Answers(ConfigurableState.ConfigurableStateActive);
       await expect(await toasts().findByText("Config applied")).toBeInTheDocument();
       await expect(canvas.queryByText(new RegExp(`^${WAITING}`))).toBeNull();
@@ -505,18 +628,44 @@ export const CreateDeviceFails: Story = {
 
 export const DeletesChildDevice: Story = {
   args: select("radar-3"),
-  play: async ({ canvas }) => {
+  play: async ({ canvas, step }) => {
+    const { promise, resolve } = Promise.withResolvers<ExpireEntityResponse>();
+
+    const dialogCloses = () =>
+      waitFor(() => expect(screen.queryByRole("alert", { name: "Delete device" })).toBeNull());
+
+    mocked(worldClient.expireEntity).mockReturnValueOnce(promise);
     await userEvent.click(canvas.getByLabelText("Delete"));
 
     const dialog = await shownAlertDialog("Delete device");
 
     await expect(dialog.getByText('Delete "Radar 3"? This cannot be undone.')).toBeVisible();
 
-    await userEvent.click(dialog.getByLabelText("Delete"));
-    await expect(
-      await screen.findByText("worldClient.expireEntity called from a story"),
-    ).toBeInTheDocument();
-    await expect(worldClient.expireEntity).toHaveBeenCalledWith({ id: "radar-3" });
-    await waitFor(() => expect(screen.queryByRole("alert", { name: "Delete device" })).toBeNull());
+    await step("a double press deletes once and its late answer spares a new dialog", async () => {
+      const confirm = dialog.getByLabelText("Delete");
+
+      void fireEvent.click(confirm);
+      void fireEvent.click(confirm);
+      await dialogCloses();
+      await expect(worldClient.expireEntity).toHaveBeenCalledWith({ id: "radar-3" });
+
+      await userEvent.click(canvas.getByLabelText("Delete"));
+      await shownAlertDialog("Delete device");
+      resolve(create(ExpireEntityResponseSchema));
+
+      const [deleted] = await exactToasts(1);
+
+      await expect(deleted).toContain("Deleted Radar 3");
+      await expect(worldClient.expireEntity).toHaveBeenCalledOnce();
+      await expect(screen.getByRole("alert", { name: "Delete device" })).toBeVisible();
+    });
+
+    await step("a failed delete shows the error and closes the dialog", async () => {
+      await userEvent.click((await shownAlertDialog("Delete device")).getByLabelText("Delete"));
+      await expect(
+        await screen.findByText("worldClient.expireEntity called from a story"),
+      ).toBeInTheDocument();
+      await dialogCloses();
+    });
   },
 };

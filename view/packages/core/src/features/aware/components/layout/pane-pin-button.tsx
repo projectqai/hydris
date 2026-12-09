@@ -18,6 +18,7 @@ export function PinButton({
   return (
     <Pressable
       onPress={onPress}
+      role="button"
       aria-label={pinned ? "Change pinned entity" : "Pin an entity"}
       hitSlop={{ top: 10, right: 10, bottom: 6, left: 4 }}
       className="hover:bg-glass-hover active:bg-surface-overlay/12 -m-1 rounded p-1"

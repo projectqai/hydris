@@ -2,13 +2,12 @@ package federation
 
 import (
 	"context"
-	"time"
-
 	"github.com/projectqai/hydris/pkg/timesync"
 	pb "github.com/projectqai/proto/go"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"time"
 )
 
 const (

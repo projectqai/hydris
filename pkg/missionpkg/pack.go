@@ -47,7 +47,8 @@ func (p *Packer) WriteLogs(src io.WriterTo) {
 	}
 }
 
-func (p *Packer) WriteArtifact(id string, body io.Reader) {
+// WriteArtifact adds an artifact blob; a zip has no place for its media type.
+func (p *Packer) WriteArtifact(id, _ string, body io.Reader) {
 	name := "artifacts/" + id
 	w := p.create(name)
 	if w == nil {

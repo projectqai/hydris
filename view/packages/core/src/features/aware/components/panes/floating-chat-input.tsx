@@ -10,7 +10,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { Z } from "../../constants";
 import { useChatStore } from "../../store/chat-store";
-import { chatFocusProgress, floatingTextInputRef } from "./chat-input-shared";
+import { chatFocusProgress, floatingTextInputRef, floatingTextInputTag } from "./chat-input-shared";
 import { ChatInput } from "./chat-pane";
 
 export function FloatingChatInput() {
@@ -26,6 +26,7 @@ function FloatingChatInputInner() {
   const keyboardHeight = useSharedValue(0);
   const peakKeyboardHeight = useSharedValue(0);
   const isClosing = useSharedValue(false);
+  const isChatFocused = useSharedValue(false);
 
   useKeyboardHandler(
     {
@@ -33,7 +34,9 @@ function FloatingChatInputInner() {
         "worklet";
         if (e.height > 0) {
           isClosing.value = false;
-          chatFocusProgress.value = withSpring(1);
+          isChatFocused.value = e.target === floatingTextInputTag.value;
+
+          if (isChatFocused.value) chatFocusProgress.value = withSpring(1);
         } else {
           isClosing.value = true;
         }
@@ -41,7 +44,8 @@ function FloatingChatInputInner() {
       onMove: (e) => {
         "worklet";
         keyboardHeight.value = e.height;
-        if (isClosing.value && peakKeyboardHeight.value > 0) {
+
+        if (isChatFocused.value && isClosing.value && peakKeyboardHeight.value > 0) {
           chatFocusProgress.value = e.height / peakKeyboardHeight.value;
         }
       },
@@ -53,6 +57,7 @@ function FloatingChatInputInner() {
         } else {
           chatFocusProgress.value = 0;
           isClosing.value = false;
+          isChatFocused.value = false;
         }
       },
     },

@@ -4,32 +4,23 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"sync"
 
 	"github.com/projectqai/hydris/builtin"
 	"github.com/projectqai/hydris/builtin/controller"
-	"github.com/projectqai/hydris/goclient"
 	pb "github.com/projectqai/proto/go"
 	"google.golang.org/protobuf/proto"
 )
 
 const controllerName = "reolink"
 
-var (
-	svcCfgMu sync.RWMutex
-	svcCfg   serviceConfig
-)
-
-func getServiceConfig() serviceConfig {
-	svcCfgMu.RLock()
-	defer svcCfgMu.RUnlock()
-	return svcCfg
-}
-
 func init() {
 	builtin.Register(controllerName, Run)
 }
 
+// Run publishes the Reolink service and, while discovery is enabled, finds
+// Reolink cameras (without credentials) and offers them as unconfigured
+// children. A camera is only connected once the user configures it with its
+// credentials.
 func Run(ctx context.Context, logger *slog.Logger, _ string) error {
 	serviceEntityID := controllerName + ".service"
 
@@ -53,7 +44,6 @@ func Run(ctx context.Context, logger *slog.Logger, _ string) error {
 				},
 			},
 		},
-		Config: &pb.ConfigurationComponent{},
 		Interactivity: &pb.InteractivityComponent{
 			Icon: proto.String("camera"),
 		},
@@ -61,102 +51,43 @@ func Run(ctx context.Context, logger *slog.Logger, _ string) error {
 		return fmt.Errorf("push service entity: %w", err)
 	}
 
-	go watchNetscanForCameras(ctx, logger)
-	go watchDiscoveredCameras(ctx, logger)
-
-	// Watch service config for credentials.
+	// The default config comes from defaults.yaml so a user's choice is
+	// never overwritten on startup.
 	go controller.Run(ctx, controllerName, serviceEntityID, func(ctx context.Context, entity *pb.Entity, ready func()) error { //nolint:errcheck // fire-and-forget goroutine
 		cfg := parseServiceConfig(entity)
-		svcCfgMu.Lock()
-		svcCfg = cfg
-		svcCfgMu.Unlock()
-
-		logger.Info("service config updated",
-			"username", cfg.Username,
-			"autoProbe", cfg.AutoProbe,
-		)
+		logger.Info("service config updated", "discover", cfg.Discover)
 		ready()
 
-		if cfg.AutoProbe {
-			return runAutoProbe(ctx, logger)
+		if !cfg.Discover {
+			<-ctx.Done()
+			return nil
 		}
-		<-ctx.Done()
-		return nil
+
+		// Either watcher exiting on its own is a failure: stop the other and
+		// let the framework restart both.
+		wctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		done := make(chan struct{}, 2)
+		go func() { watchNetscanForCameras(wctx, logger); done <- struct{}{} }()
+		go func() { watchDiscoveredCameras(wctx, logger); done <- struct{}{} }()
+		<-done
+		cancel()
+		<-done
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("discovery watchers stopped")
 	})
 
 	classes := []controller.DeviceClass{
-		{Class: "camera", Label: "Reolink Camera", Schema: cameraSchema()},
+		{Class: "camera", Label: cameraLabel, Schema: cameraSchema()},
 	}
 
 	return controller.WatchChildren(ctx, controllerName, serviceEntityID, controllerName, classes, func(ctx context.Context, entityID string) error {
 		return controller.Run(ctx, controllerName, entityID, func(ctx context.Context, entity *pb.Entity, ready func()) error {
-			return runCamera(ctx, logger, entity, ready, getServiceConfig())
+			return runCamera(ctx, logger, entity, ready)
 		})
 	})
 }
 
-func runAutoProbe(ctx context.Context, logger *slog.Logger) error {
-	grpcConn, err := builtin.BuiltinClientConn("reolink")
-	if err != nil {
-		return fmt.Errorf("auto-probe: grpc connect: %w", err)
-	}
-	defer func() { _ = grpcConn.Close() }()
-
-	client := pb.NewWorldServiceClient(grpcConn)
-
-	serviceEntityID := controllerName + ".service"
-	stream, err := goclient.WatchEntitiesWithRetry(ctx, client, &pb.ListEntitiesRequest{
-		Filter: &pb.EntityFilter{
-			Component: []uint32{50}, // DeviceComponent
-			Device: &pb.DeviceFilter{
-				Parent: &serviceEntityID,
-			},
-			Controller: &pb.ControllerFilter{
-				Id: proto.String(controllerName),
-			},
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("auto-probe: watch: %w", err)
-	}
-
-	autoConfigured := make(map[string]struct{})
-
-	for {
-		event, err := stream.Recv()
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return fmt.Errorf("auto-probe: stream error: %w", err)
-		}
-
-		if event.Entity == nil || event.T != pb.EntityChange_EntityChangeUpdated {
-			continue
-		}
-
-		entity := event.Entity
-
-		if _, done := autoConfigured[entity.Id]; done {
-			continue
-		}
-
-		if entity.Config != nil && entity.Config.Value != nil {
-			autoConfigured[entity.Id] = struct{}{}
-			continue
-		}
-
-		logger.Info("auto-probing camera", "entityID", entity.Id)
-
-		if _, err := client.Push(ctx, &pb.EntityChangeRequest{
-			Changes: []*pb.Entity{{
-				Id:     entity.Id,
-				Config: &pb.ConfigurationComponent{},
-			}},
-		}); err != nil {
-			logger.Error("auto-probe: push config", "entityID", entity.Id, "error", err)
-		} else {
-			autoConfigured[entity.Id] = struct{}{}
-		}
-	}
-}
+const cameraLabel = "Reolink Camera"

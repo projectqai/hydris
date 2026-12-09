@@ -20,7 +20,6 @@ import { getMissionState, getOwnState, getSourcesState } from "../mission/provid
 import { getReportedSourceKinds, groupDevices } from "../mission/sources";
 import {
   computeStatic,
-  formatBytes,
   getDoneAction,
   getSourceRow,
   getSourcesSections,
@@ -463,15 +462,6 @@ describe("computeStatic", () => {
 
   it("defaults to 0 / 0 B when the pack records no artifacts", () => {
     expect(computeStatic(pack(), "0.1.0").artifacts).toEqual({ count: 0, size: "0 B" });
-  });
-});
-
-describe("formatBytes", () => {
-  it("formats across unit boundaries", () => {
-    expect(formatBytes(512)).toBe("512 B");
-    expect(formatBytes(1500)).toBe("1.5 kB");
-    expect(formatBytes(5_000_000)).toBe("5.0 MB");
-    expect(formatBytes(3_000_000_000)).toBe("3.0 GB");
   });
 });
 

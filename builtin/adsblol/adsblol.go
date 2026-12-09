@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/projectqai/hydris/pkg/attitude"
 	pb "github.com/projectqai/proto/go"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -207,7 +208,7 @@ func ADSBAircraftToEntity(aircraft ADSBAircraft, controllerName string, trackerI
 		Id:    entityID,
 		Label: &label,
 		Lifetime: &pb.Lifetime{
-			From:  timestamppb.Now(),
+			From:  timestamppb.New(time.Now()),
 			Until: timestamppb.New(time.Now().Add(expires * 2 * time.Second)),
 		},
 		Geo: geo,
@@ -241,17 +242,7 @@ func ADSBAircraftToEntity(aircraft ADSBAircraft, controllerName string, trackerI
 
 	if aircraft.Track != nil {
 		rad := *aircraft.Track * math.Pi / 180.0
-		halfRad := rad / 2.0
-		sz := math.Sin(halfRad)
-		cz := math.Cos(halfRad)
-		entity.Orientation = &pb.OrientationComponent{
-			Orientation: &pb.Quaternion{
-				X: 0,
-				Y: 0,
-				Z: sz,
-				W: cz,
-			},
-		}
+		entity.Orientation = &pb.OrientationComponent{Orientation: attitude.FromHeading(rad)}
 
 		if aircraft.GroundSpeed != nil {
 			speedMs := *aircraft.GroundSpeed * 0.514444

@@ -6,7 +6,7 @@ import { View } from "react-native";
 import { useEntityTaskables } from "../../hooks/use-entity-taskables";
 import { PaletteContext } from "../../palette-context";
 import { selectEntity, useEntityStore } from "../../store/entity-store";
-import { useSelectionStore } from "../../store/selection-store";
+import { canFollow, useSelectionStore } from "../../store/selection-store";
 import { ActionsSection } from "./actions-section";
 
 export function EntityActionButtons() {
@@ -17,7 +17,7 @@ export function EntityActionButtons() {
   const toggleFollowEntity = useSelectionStore((s) => s.toggleFollow);
   const taskables = useEntityTaskables(selectedEntityId);
 
-  const isTrack = !!selectedEntity?.track;
+  const offersFollow = !!selectedEntity?.track && canFollow(selectedEntity);
   const isDevice = !!selectedEntity?.device;
 
   return (
@@ -35,7 +35,7 @@ export function EntityActionButtons() {
           accessibilityLabel="Configure device"
         />
       )}
-      {isTrack && (
+      {offersFollow && (
         <ControlButton
           onPress={toggleFollowEntity}
           icon={Eye}
@@ -53,7 +53,7 @@ export function EntityActionButtons() {
         <ActionsSection
           entityId={selectedEntityId}
           taskables={taskables}
-          className={isDevice || isTrack ? "mt-2.5" : undefined}
+          className={isDevice || offersFollow ? "mt-2.5" : undefined}
         />
       )}
     </View>

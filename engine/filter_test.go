@@ -708,3 +708,28 @@ func TestMatchesEntityFilter_Capture(t *testing.T) {
 		t.Error("empty capture filter should match any capture")
 	}
 }
+
+func TestDetectionFilter(t *testing.T) {
+	w := NewWorldServer()
+	det := func(detector string) *pb.Entity {
+		return &pb.Entity{Id: "d", Detection: &pb.DetectionComponent{DetectorEntityId: proto.String(detector)}}
+	}
+	f := &pb.EntityFilter{Detection: &pb.DetectionFilter{Detector: proto.String("radar1")}}
+	if !w.matchesEntityFilter(det("radar1"), f) {
+		t.Fatal("detection of radar1 not matched")
+	}
+	if w.matchesEntityFilter(det("radar2"), f) {
+		t.Fatal("detection of another detector matched")
+	}
+	if w.matchesEntityFilter(&pb.Entity{Id: "x"}, f) {
+		t.Fatal("entity without detection matched")
+	}
+	if !w.matchesEntityFilter(det("any"), &pb.EntityFilter{Detection: &pb.DetectionFilter{}}) {
+		t.Fatal("empty detection filter must match any detection")
+	}
+	// a detector's output: its detections or the tracks it maintains
+	or := &pb.EntityFilter{Or: []*pb.EntityFilter{f, {Track: &pb.TrackFilter{Tracker: proto.String("radar1")}}}}
+	if !w.matchesEntityFilter(&pb.Entity{Id: "t", Track: &pb.TrackComponent{Tracker: proto.String("radar1")}}, or) {
+		t.Fatal("track of radar1 not matched by the or filter")
+	}
+}

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform } from "react-native";
 
 import { useKeyboardShortcut } from "../keyboard";
+import { isScrollTarget, type ScrollTarget } from "./scroll-target";
 
 const alwaysTrue = () => true;
 
@@ -38,6 +39,7 @@ export function useListNav<T>({
   stateKey,
   initialIndex,
   enabled = true,
+  guard,
 }: {
   items: readonly T[];
   isSelectable?: (item: T) => boolean;
@@ -46,6 +48,7 @@ export function useListNav<T>({
   stateKey?: string;
   initialIndex?: number;
   enabled?: boolean;
+  guard?: () => boolean;
 }) {
   const checkSelectable = isSelectable ?? alwaysTrue;
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
@@ -53,7 +56,7 @@ export function useListNav<T>({
   const listRef = useRef<any>(null);
   const highlightedIndexRef = useRef(highlightedIndex);
   highlightedIndexRef.current = highlightedIndex;
-  const highlightedElRef = useRef<HTMLElement | null>(null);
+  const highlightedElRef = useRef<ScrollTarget | null>(null);
   const scrollOffsetRef = useRef(0);
   const isFirstMount = useRef(true);
   const isRestoringRef = useRef(false);
@@ -73,6 +76,7 @@ export function useListNav<T>({
 
   useEffect(() => {
     mountedRef.current = true;
+
     return () => {
       mountedRef.current = false;
     };
@@ -92,6 +96,7 @@ export function useListNav<T>({
   useEffect(() => {
     if (isFirstMount.current) {
       isFirstMount.current = false;
+
       if (stateKey && savedStates.has(stateKey)) {
         const saved = savedStates.get(stateKey)!;
         isRestoringRef.current = true;
@@ -103,6 +108,7 @@ export function useListNav<T>({
           if (!mountedRef.current) return;
           listRef.current?.scrollToOffset?.({ offset: saved.scrollOffset, animated: false });
         });
+
         return;
       }
     }
@@ -115,43 +121,49 @@ export function useListNav<T>({
   useKeyboardShortcut(
     "ArrowDown",
     useCallback(() => {
-      if (!enabled) return false;
+      if (!enabled || guard?.()) return false;
 
       setHighlightedIndex((prev) => {
         const pos = selectableIndices.indexOf(prev);
         const next = pos + 1;
+
         return next < selectableIndices.length ? selectableIndices[next]! : prev;
       });
+
       return true;
-    }, [selectableIndices, enabled]),
+    }, [selectableIndices, enabled, guard]),
     { priority: 200 },
   );
 
   useKeyboardShortcut(
     "ArrowUp",
     useCallback(() => {
-      if (!enabled) return false;
+      if (!enabled || guard?.()) return false;
 
       setHighlightedIndex((prev) => {
         const pos = selectableIndices.indexOf(prev);
         const next = pos - 1;
+
         return next >= 0 ? selectableIndices[next]! : prev;
       });
+
       return true;
-    }, [selectableIndices, enabled]),
+    }, [selectableIndices, enabled, guard]),
     { priority: 200 },
   );
 
   useKeyboardShortcut(
     "Enter",
     useCallback(() => {
-      if (!enabled || focusedControlOwnsEnter()) return false;
+      if (!enabled || guard?.() || focusedControlOwnsEnter()) return false;
+
       if (highlightedIndex >= 0 && highlightedIndex < items.length) {
         onActivate(items[highlightedIndex]!);
+
         return true;
       }
       return false;
-    }, [highlightedIndex, items, onActivate, enabled]),
+    }, [highlightedIndex, items, onActivate, enabled, guard]),
     { priority: 200 },
   );
 
@@ -161,8 +173,8 @@ export function useListNav<T>({
   }, []);
 
   // Callback ref — views attach this to the highlighted row's root element
-  const setHighlightedEl = useCallback((node: any) => {
-    highlightedElRef.current = node;
+  const setHighlightedEl = useCallback((node: unknown) => {
+    highlightedElRef.current = isScrollTarget(node) ? node : null;
   }, []);
 
   // Scroll highlighted item into view using native DOM behavior.
@@ -176,7 +188,7 @@ export function useListNav<T>({
       return;
     }
     if (highlightedIndex >= 0) {
-      (highlightedElRef.current as HTMLElement)?.scrollIntoView?.({ block: "nearest" });
+      highlightedElRef.current?.scrollIntoView({ block: "nearest" });
     }
   }, [highlightedIndex]);
 

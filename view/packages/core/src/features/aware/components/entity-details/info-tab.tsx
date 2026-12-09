@@ -1,5 +1,6 @@
 import { Empty, EmptyTitle } from "@hydris/ui/empty-state";
 import { InfoRow } from "@hydris/ui/info-row";
+import { toast } from "@hydris/ui/lib/sonner";
 import { useThemeColors } from "@hydris/ui/lib/theme";
 import { cn } from "@hydris/ui/lib/utils";
 import type { Entity } from "@projectqai/proto/world";
@@ -15,22 +16,27 @@ import {
   Copy,
   Cpu,
   Fingerprint,
+  HardDrive,
+  Hash,
+  ListTodo,
   type LucideIcon,
   Network,
+  Package,
   Plug,
   Settings2,
   Signal,
+  Tag,
   Wifi,
 } from "lucide-react-native";
 import { Pressable, Text, View } from "react-native";
 
 import { formatTime } from "../../../../lib/api/use-track-utils";
-import { toast } from "../../../../lib/sonner";
 import {
   formatConfigurableState,
   formatDeviceState,
   formatDuration,
   formatLinkStatus,
+  formatSoftwareState,
 } from "../../utils/format-entity";
 import { EntityLinkRow } from "./entity-link-row";
 
@@ -153,6 +159,43 @@ function DeviceSection({ entity }: { entity: Entity }) {
   );
 }
 
+function SoftwareSection({ entity }: { entity: Entity }) {
+  const entries = entity.device?.software?.software ?? [];
+
+  if (entries.length === 0) return null;
+
+  return (
+    <View className="border-foreground/10 border-t px-3 pt-3 pb-2">
+      <Text className="text-foreground/75 text-11 mb-1 font-mono tracking-widest uppercase">
+        Software
+      </Text>
+      {entries.map((entry, i) => (
+        <View key={i} className={cn(i > 0 && "border-foreground/10 mt-1 border-t pt-1")}>
+          <StateRow icon={Package} label="State" state={formatSoftwareState(entry.state)} />
+          {!!entry.software?.version && (
+            <InfoRow icon={Tag} label="Version" value={entry.software.version} mono />
+          )}
+          {!!entry.slot && <InfoRow icon={HardDrive} label="Slot" value={entry.slot} mono />}
+          {!!entry.software?.compatible && (
+            <InfoRow icon={Cpu} label="Compatible" value={entry.software.compatible} mono />
+          )}
+          {!!entry.software?.digest && (
+            <InfoRow
+              icon={Hash}
+              label="Digest"
+              value={entry.software.digest}
+              mono
+              tailLength={8}
+              onCopy
+            />
+          )}
+          {!!entry.task && <InfoRow icon={ListTodo} label="Task" value={entry.task} mono />}
+        </View>
+      ))}
+    </View>
+  );
+}
+
 export function InfoTab({ entity }: InfoTabProps) {
   const t = useThemeColors();
   const copyMilSymbol = async () => {
@@ -215,6 +258,7 @@ export function InfoTab({ entity }: InfoTabProps) {
       <LinkSection entity={entity} />
       <PowerSection entity={entity} />
       <DeviceSection entity={entity} />
+      <SoftwareSection entity={entity} />
     </View>
   );
 }

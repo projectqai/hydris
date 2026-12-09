@@ -8,6 +8,7 @@ import {
   Gauge,
   Globe,
   HeartPulse,
+  History,
   Info,
   Leaf,
   List,
@@ -36,6 +37,7 @@ const LAYOUT_WIDGETS: WidgetOption[] = [
   { id: "entityDetails", label: "Details", description: "Selected entity", icon: Info },
   { id: "entityList", label: "List", description: "Entity browser", icon: List },
   { id: "mapPane", label: "Map", description: "Live entity map", icon: Map },
+  { id: "scrubber", label: "History", description: "Scrub recorded history", icon: History },
 ];
 
 const MONITORING_WIDGETS: WidgetOption[] = [
@@ -123,6 +125,8 @@ export function WidgetPickerModal({
   const currentComponentId =
     currentContent?.type === "component" ? currentContent.componentId : null;
 
+  const tabWidgets = TAB_WIDGETS[activeTab];
+
   if (!visible) return null;
 
   return (
@@ -187,7 +191,7 @@ export function WidgetPickerModal({
         </>
       )}
 
-      <ScrollView style={{ flex: 1 }}>
+      <ScrollView style={{ flex: 1 }} keyboardShouldPersistTaps="handled">
         {pendingEntityPicker?.group.EntityPicker ? (
           <pendingEntityPicker.group.EntityPicker
             widgetId={pendingEntityPicker.widgetId}
@@ -199,9 +203,9 @@ export function WidgetPickerModal({
           />
         ) : (
           <>
-            {TAB_WIDGETS[activeTab] && (
+            {tabWidgets && (
               <WidgetGrid
-                widgets={TAB_WIDGETS[activeTab]!}
+                widgets={tabWidgets}
                 currentComponentId={currentComponentId}
                 onSelect={handleSelectWidget}
               />

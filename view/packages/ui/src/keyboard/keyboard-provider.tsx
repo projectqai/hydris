@@ -1,14 +1,18 @@
 import { type ReactNode, useEffect, useMemo, useRef } from "react";
+import { BackHandler } from "react-native";
 
-import { KeyboardContext, type ShortcutRegistration } from "./keyboard-context";
+import {
+  type KeyBlock,
+  KeyboardContext,
+  type KeyPress,
+  type ShortcutRegistration,
+} from "./keyboard-context";
 
 type KeyboardProviderProps = {
   children: ReactNode;
 };
 
-type WebKeyboardEvent = {
-  key: string;
-  target: EventTarget | null;
+type WebKeyboardEvent = KeyPress & {
   preventDefault: () => void;
   stopPropagation: () => void;
 };
@@ -80,6 +84,7 @@ declare const window:
 export function KeyboardProvider({ children }: KeyboardProviderProps) {
   const registryRef = useRef<Map<string, ShortcutRegistration>>(new Map());
   const layersRef = useRef<string[]>([]);
+  const blocksRef = useRef<Set<KeyBlock>>(new Set());
 
   const value = useMemo(
     () => ({
@@ -97,34 +102,71 @@ export function KeyboardProvider({ children }: KeyboardProviderProps) {
           layersRef.current = layersRef.current.filter((l) => l !== layer);
         };
       },
+      block: (isBlocked: KeyBlock) => {
+        blocksRef.current.add(isBlocked);
+
+        return () => {
+          blocksRef.current.delete(isBlocked);
+        };
+      },
     }),
     [],
   );
+
+  const dispatchRef = useRef((press: KeyPress): "blocked" | "handled" | "unhandled" => {
+    for (const isBlocked of blocksRef.current) {
+      if (isBlocked(press)) return "blocked";
+    }
+
+    const topLayer = layersRef.current.at(-1);
+    const kept = focusedControlKeeps(press.target, press.key);
+
+    const handlers = Array.from(registryRef.current.values())
+      .filter(
+        (s) =>
+          s.key === press.key && (!s.layer || s.layer === topLayer) && !(kept && s.yieldToFocus),
+      )
+      .sort((a, b) => b.priority - a.priority);
+
+    for (const shortcut of handlers) {
+      if (shortcut.handler() === true) return "handled";
+    }
+
+    return "unhandled";
+  });
 
   useEffect(() => {
     if (process.env.EXPO_OS !== "web" || typeof window === "undefined") return;
 
     const handleKeyDown = (e: WebKeyboardEvent) => {
-      const topLayer = layersRef.current.at(-1);
-      const kept = focusedControlKeeps(e.target, e.key);
-      const handlers = Array.from(registryRef.current.values())
-        .filter(
-          (s) => s.key === e.key && (!s.layer || s.layer === topLayer) && !(kept && s.yieldToFocus),
-        )
-        .sort((a, b) => b.priority - a.priority);
+      const result = dispatchRef.current(e);
 
-      for (const shortcut of handlers) {
-        const result = shortcut.handler();
-        if (result === true) {
-          e.preventDefault();
-          e.stopPropagation();
-          break;
-        }
-      }
+      // window capture comes before every bubbling keydown listener, so stopping here blocks them too
+      if (result !== "unhandled") e.stopPropagation();
+
+      if (result === "handled") e.preventDefault();
     };
 
     window.addEventListener("keydown", handleKeyDown, true);
     return () => window.removeEventListener("keydown", handleKeyDown, true);
+  }, []);
+
+  useEffect(() => {
+    if (process.env.EXPO_OS === "web") return;
+
+    const subscription = BackHandler.addEventListener(
+      "hardwareBackPress",
+      () =>
+        dispatchRef.current({
+          key: "Escape",
+          altKey: false,
+          metaKey: false,
+          ctrlKey: false,
+          target: null,
+        }) !== "unhandled",
+    );
+
+    return () => subscription.remove();
   }, []);
 
   return <KeyboardContext.Provider value={value}>{children}</KeyboardContext.Provider>;
