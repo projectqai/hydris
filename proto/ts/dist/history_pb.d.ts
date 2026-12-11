@@ -462,11 +462,15 @@ export declare type HistoryBucket = Message<"world.HistoryBucket"> & {
   late: number;
 
   /**
-   * the changes by their entity's affiliation: its
-   * classification.identity, else its symbol's standard identity. The
-   * changes with neither are not counted here. On the accepted timeline a
-   * late change is counted here where it happened, not where it arrived.
-   * Files recorded before this was counted have none.
+   * the entities that changed, by affiliation: its classification.identity,
+   * else its symbol's standard identity. An entity is counted once in each
+   * 10s (the recorder's bucket width) it changed in, so a wider bucket sums
+   * them: an entity changing throughout a minute counts 6. An entity of
+   * neither is not counted here; one whose affiliation changed within 10s
+   * is counted in each it had. On the accepted timeline a late change is
+   * counted here where it happened, not where it arrived. Files recorded
+   * before entities were counted count their changes instead; files
+   * recorded before that have none.
    *
    * @generated from field: world.HistoryAffiliationCounts affiliation = 5;
    */
@@ -480,7 +484,8 @@ export declare type HistoryBucket = Message<"world.HistoryBucket"> & {
 export declare const HistoryBucketSchema: GenMessage<HistoryBucket>;
 
 /**
- * Changes counted by affiliation, as ClassificationIdentity.
+ * Entities (or, in older files, changes) counted by affiliation, as
+ * ClassificationIdentity.
  *
  * @generated from message world.HistoryAffiliationCounts
  */
